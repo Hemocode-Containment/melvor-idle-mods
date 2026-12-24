@@ -1,0 +1,3 @@
+{
+  "extends": ["github>Hemocode-Containment/renovate-config:manual"]
+}
