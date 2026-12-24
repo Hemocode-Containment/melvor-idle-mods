@@ -1,0 +1,38 @@
+# Melvor Idle Mods
+
+This monorepo hosts a standalone, client-side Cape of Completion estimator for Melvor Idle v1.3.1, plus the shared packages that power it. The web app runs entirely in the browser, so exported save strings never leave the visitor's device.
+
+## Repository layout
+
+```text
+melvor-idle-mods/
+├── .agents/references/    # Melvor Idle v1.3.1 mechanics references
+├── .github/workflows/     # CI and GitHub Pages deployment
+└── packages/
+    ├── estimator-core/    # Shared Base Game Cape of Completion simulation engine
+    ├── save-parser/       # Browser-safe save decoder and bank capacity math
+    └── web/               # Static GitHub Pages web app (Vite, Web Worker)
+```
+
+## Commands
+
+Run these from the repository root:
+
+```bash
+npm install
+npm run typecheck
+npm test
+npm run build:web
+npm run -w @melvor-idle-mods/web dev
+npm run -w @melvor-idle-mods/web preview
+```
+
+See [packages/web/README.md](packages/web/README.md) for the catalog format and web app architecture.
+
+## GitHub Pages
+
+The `Deploy Web App to GitHub Pages` workflow publishes `packages/web/dist` on every push to `main`. Enable it once under `Settings -> Pages -> Build and deployment -> Source: GitHub Actions` so the deploy job has permission to publish.
+
+## License
+
+This repository is licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE) for the full text.
