@@ -1,0 +1,958 @@
+import type { CombatXpSegment } from "./combat-sim.ts";
+
+export type HintMetric = "netTimeSaved" | "roi";
+export type SimulationFidelity = "auto" | "full" | "fast";
+
+export interface EstimatorConfig {
+  enabled: boolean;
+  allowManualBossClears: boolean;
+  dailyUptimeHours: number;
+  defaultHintMetric: HintMetric;
+  roadmapOrder?: HintMetric;
+  simulationFidelity?: SimulationFidelity;
+}
+
+export const DEFAULT_ESTIMATOR_CONFIG: EstimatorConfig = {
+  enabled: true,
+  allowManualBossClears: true,
+  dailyUptimeHours: 24,
+  defaultHintMetric: "netTimeSaved",
+  roadmapOrder: "roi",
+  simulationFidelity: "auto",
+};
+
+export interface NavTarget {
+  kind: "skill" | "shop" | "combat" | "dungeon" | "slayer" | "township";
+  skillId?: string;
+  pageId?: string;
+  label: string;
+}
+
+export interface RngRangeHours {
+  expectedHours: number;
+  p50Hours: number;
+  p90Hours: number;
+}
+
+export interface ModEffectSpec {
+  modifierId: string;
+  value: number;
+  skillId?: string;
+  currencyId?: string;
+  categoryId?: string;
+  actionId?: string;
+  itemId?: string;
+  damageTypeId?: string;
+  realmId?: string;
+  subcategoryId?: string;
+  effectGroupId?: string;
+}
+
+export interface SpecialAttackSpec {
+  id?: string;
+  chance: number;
+  attackCount: number;
+  attackIntervalMs: number;
+  cantMiss: boolean;
+  lifestealPct: number;
+  isDragonbreath: boolean;
+  stunChance: number;
+  stunTurns: number;
+  healPct: number;
+  damageEntries: Array<{
+    kind: string;
+    minPct: number;
+    maxPct: number;
+    fixedValue: number;
+    roll: boolean;
+    character: string;
+  }>;
+}
+
+export interface MasteryActionSnapshot {
+  id: string;
+  name: string;
+  levelReq: number;
+  masteryLevel: number;
+  masteryXp: number;
+  baseIntervalMs: number;
+  baseXp: number;
+  productId?: string;
+  productQty: number;
+  inputs: Array<{ itemId: string; quantity: number }>;
+  category?: string;
+  /** Thieving NPC perception & GP. */
+  perception?: number;
+  /** Mining rock respawn interval. */
+  respawnMs?: number;
+  /** Farming growth duration in ms. */
+  growthMs?: number;
+  /** Live modified interval (ms) at the action's current mastery level, when the skill exposes `modifyInterval`. */
+  currentIntervalMs?: number;
+  /** Herblore potion tier item ids (I..IV). */
+  potionIds?: string[];
+  /** Live Thieving max currency GP & expected loot GP per pickpocket. */
+  maxCurrencyGp?: number;
+  expectedLootGp?: number;
+  /** Mining rock gives gems. */
+  giveGems?: boolean;
+  /** Cooking food base healing (unscaled). */
+  healsFor?: number;
+  perfectProductId?: string;
+  perfectChancePct?: number;
+  /** Farming seed cost. */
+  seedCostQty?: number;
+  seedItemId?: string;
+  /** Summoning tier (1..3). */
+  tier?: number;
+  /** Firemaking bonfire XP bonus (%). */
+  bonfireXpBonusPct?: number;
+  /** Cooking recipe live success chance (%) and mastery flag. */
+  successChancePct?: number;
+  hasMastery?: boolean;
+}
+
+export interface SkillSnapshot {
+  id: string;
+  name: string;
+  level: number;
+  virtualLevel: number;
+  xp: number;
+  unlocked: boolean;
+  isCombat: boolean;
+  hasMastery: boolean;
+  masteryPoolXp: number;
+  baseMasteryPoolCap: number;
+  effectiveMasteryPoolCap: number;
+  masteryActions: MasteryActionSnapshot[];
+  /** Skill-specific modifiers resolved from current game state. */
+  xpModPct: number;
+  masteryXpModPct: number;
+  intervalModPct: number;
+  flatIntervalModMs: number;
+  preservationPct: number;
+  preservationCapPct: number;
+  doublingPct: number;
+  flatPrimaryQty: number;
+  primaryQtyPct: number;
+  petLocationChancePct: number;
+  /** Realm-wide mastery counts used by the game's mastery XP formula (include loaded expansion actions). */
+  realmTotalMasteryActions: number;
+  realmUnlockedMasteryActions: number;
+  realmCurrentMasteryLevels: number;
+  /** Chance (%) per action of rolling a Mastery Token. */
+  masteryTokenChancePct: number;
+  /**
+   * Live `SkillWithMastery.masteryModifiedInterval` (ms) when the skill defines it as a constant
+   * (v1.3.1: Smithing 1700, Fletching 1300, Crafting 1650, Runecrafting 1700, Herblore 1700,
+   * Summoning 4850). Firemaking and Cooking derive it from the selected recipe, so it is absent
+   * for them and their per-action formulas apply.
+   */
+  masteryModifiedIntervalMs?: number;
+  /** Live mastery pool bonuses for this skill. */
+  poolBonuses?: Array<{ percent: number; modifiers: ModEffectSpec[] }>;
+  /** Live Thieving base stun interval (ms). */
+  baseStunIntervalMs?: number;
+  /** Live Cooking unlocked passive cooking slots (0..2). */
+  cookingPassiveSlotsUnlocked?: number;
+}
+
+export interface DropSourceSnapshot {
+  kind: "skill" | "monster" | "dungeon" | "stronghold" | "chest" | "shop" | "upgrade" | "townshipTask" | "special";
+  sourceId: string;
+  sourceName: string;
+  probability: number;
+  quantity: number;
+  /** For shop purchases. */
+  gpCost?: number;
+  slayerCoinCost?: number;
+  /** For upgrades / crafting. */
+  inputs?: Array<{ itemId: string; quantity: number }>;
+  /** Skill / dungeon / slayer level or clear requirements. */
+  requiresSkillId?: string;
+  requiresLevel?: number;
+  requiresDungeonId?: string;
+  requiresDungeonCount?: number;
+  requiresSlayerTasks?: number;
+  requiresTownshipTasks?: number;
+  requiresTownshipBuildings?: number;
+}
+
+export interface BaseItemSnapshot {
+  id: string;
+  name: string;
+  discovered: boolean;
+  bankQty: number;
+  equipped: boolean;
+  sellsForGp: number;
+  type: string;
+  category: string;
+  sources: DropSourceSnapshot[];
+  /** Live parsed modifiers on this item (populated once in StaticBaseCatalog). */
+  modifiers?: ModEffectSpec[];
+}
+
+export interface MonsterSpecialSummary {
+  /** Expected damage multiplier per enemy turn relative to average base hit (0.5 * (min + max)). */
+  expectedDamageMultiplier: number;
+  /** Peak raw enemy hit in a single turn before player DR (accounting for fixed % / multi-hit / stun danger). */
+  peakRawHit: number;
+  /** Whether any attack in the monster's pool deals Dragonbreath damage. */
+  hasDragonbreath: boolean;
+  /** Average fraction of enemy Max HP healed per enemy attack turn. */
+  healPerTurnPct: number;
+  /** Average turns lost by player per enemy attack turn due to stun/sleep/freeze effects. */
+  playerSkipRatio: number;
+}
+
+export interface SlayerAreaEffectSnapshot {
+  accuracyPct: number;
+  evasionPct: number;
+  magicEvasionIfNotMagicPct: number;
+  attackIntervalPct: number;
+  prayerCostPct: number;
+  autoEatEfficiencyPct: number;
+  hpRegenPct: number;
+  enemyHealEveryNTurns?: { turns: number; pct: number };
+}
+
+export interface MonsterSnapshot {
+  id: string;
+  name: string;
+  combatLevel: number;
+  killCount: number;
+  isBoss: boolean;
+  canSlayer?: boolean;
+  maxHitpoints: number;
+  attackType: "melee" | "ranged" | "magic" | "random";
+  maxHit: number;
+  attackIntervalMs: number;
+  evasionMelee: number;
+  evasionRanged: number;
+  evasionMagic: number;
+  accuracy: number;
+  damageReductionPct: number;
+  slayerLevelReq: number;
+  inSlayerArea: boolean;
+  slayerAreaId?: string;
+  slayerAreaItemReq?: string;
+  slayerAreaRequiresDungeonId?: string;
+  slayerAreaRequiresShopId?: string;
+  slayerAreaEffect?: SlayerAreaEffectSnapshot;
+  dungeonId?: string;
+  strongholdId?: string;
+  specialSummary?: MonsterSpecialSummary;
+  magicLevel?: number;
+  minHit?: number;
+  passives?: ModEffectSpec[];
+  specialAttacks?: SpecialAttackSpec[];
+  dropItems: Array<{ itemId: string; probability: number; quantity: number }>;
+}
+
+export interface StrongholdSnapshot {
+  id: string;
+  name: string;
+  monsterIds: string[];
+  petId?: string;
+  superiorDamageBonusPct?: number;
+  tierRequiredItems?: {
+    standard: string[];
+    augmented: string[];
+    superior: string[];
+  };
+  superiorPassives?: ModEffectSpec[];
+}
+
+export interface SummoningMarkDetail {
+  id: string;
+  tier: number;
+  count: number;
+  skillIds: string[];
+  levelReq: number;
+  tabletDiscovered: boolean;
+}
+
+export interface DungeonSnapshot {
+  id: string;
+  name: string;
+  completions: number;
+  monsterIds: string[];
+  rewardChestId?: string;
+  oneTimeRewardId?: string;
+  petId?: string;
+  fixedPetClears?: boolean;
+  isGatekeeper: boolean;
+}
+
+export interface PetSnapshot {
+  id: string;
+  name: string;
+  unlocked: boolean;
+  acquiredBy: string;
+  sourceKind:
+    | "skill"
+    | "mastery"
+    | "monster"
+    | "dungeon"
+    | "slayerArea"
+    | "stronghold"
+    | "townshipTick"
+    | "townshipShop"
+    | "summoningMark4"
+    | "mastery120";
+  skillId?: string;
+  sourceId?: string;
+  /**
+   * For dungeon/slayerArea/stronghold pets: probability denominator (1/weight per roll).
+   * For monster-source pets it is the guaranteed kill threshold instead (`Monster.pet.kills`:
+   * "Pet that is unlocked if the monster is killed kills times"); pets-sim special-cases that.
+   */
+  weight?: number;
+  scaleWithMasteryPool?: boolean;
+  requiresTownshipBuildings?: number;
+}
+
+export interface PassiveCombatModifiers {
+  accuracyPct: number;
+  meleeAccuracyPct: number;
+  rangedAccuracyPct: number;
+  magicAccuracyPct: number;
+  damageDealtPct: number;
+  meleeMaxHitPct: number;
+  rangedMaxHitPct: number;
+  magicMaxHitPct: number;
+  attackIntervalPct: number;
+  flatAttackIntervalMs: number;
+  damageReductionPct: number;
+  evasionPct: number;
+  meleeEvasionPct: number;
+  rangedEvasionPct: number;
+  magicEvasionPct: number;
+  minHitFromMaxPct: number;
+  flatMinHit: number;
+  lifestealPct: number;
+  runePreservationPct: number;
+  ammoPreservationPct: number;
+  prayerPointPreservationPct: number;
+  slayerAreaDamagePct: number;
+  slayerTaskCurrencyPct: number;
+  flatSlayerTaskCurrencyMelee: number;
+  flatSlayerTaskCurrencyRanged: number;
+  flatSlayerTaskCurrencyMagic: number;
+  slayerAreaNegation: number;
+  hasSlayerBypass: boolean;
+  damageDealtToBossesPct?: number;
+  flatMaxHitpoints?: number;
+  maxHitpointsPct?: number;
+  foodHealingValuePct?: number;
+  autoEatHPLimitPct?: number;
+  flatReflectDamage?: number;
+  reflectDamagePct?: number;
+}
+
+export interface CombatEquipmentItemSnapshot {
+  id: string;
+  name: string;
+  validSlots: string[];
+  occupiesSlots: string[];
+  attackType?: "melee" | "ranged" | "magic";
+  ammoTypeRequired?: number;
+  ammoType?: number;
+  is2H: boolean;
+  attackSpeedMs: number;
+  stabAttackBonus: number;
+  slashAttackBonus: number;
+  blockAttackBonus: number;
+  meleeStrengthBonus: number;
+  rangedAttackBonus: number;
+  rangedStrengthBonus: number;
+  magicAttackBonus: number;
+  magicDamageBonus: number;
+  meleeDefenceBonus: number;
+  rangedDefenceBonus: number;
+  magicDefenceBonus: number;
+  damageReductionPct: number;
+  evasionPct?: number;
+  meleeEvasionPct?: number;
+  rangedEvasionPct?: number;
+  magicEvasionPct?: number;
+  damageDealtToBossesPct?: number;
+  flatMaxHitpoints?: number;
+  maxHitpointsPct?: number;
+  cantEquipWith?: string[];
+  accuracyRatingPct: number;
+  meleeAccuracyPct: number;
+  rangedAccuracyPct: number;
+  magicAccuracyPct: number;
+  maxHitPct: number;
+  meleeMaxHitPct: number;
+  rangedMaxHitPct: number;
+  magicMaxHitPct: number;
+  flatMagicMaxHit: number;
+  flatMinHit: number;
+  minHitFromMaxPct: number;
+  attackIntervalPct: number;
+  flatAttackIntervalMs: number;
+  lifestealPct: number;
+  runePreservationPct: number;
+  ammoPreservationPct: number;
+  prayerPointPreservationPct: number;
+  doubleRuneProvision: boolean;
+  dragonBreathReductionPct: number;
+  bypassSlayerItems: boolean;
+  slayerAreaNegation: number;
+  damageToSlayerTasksPct: number;
+  damageToMonstersInAreaPct: number;
+  /** Expected relative DPS multiplier vs normal attacks from weapon special attacks (>= 1). */
+  specialDamageMultiplier: number;
+  specialAttacks?: SpecialAttackSpec[];
+  providedRunes: string[];
+  providedRuneQuantities?: Array<{ itemId: string; quantity: number }>;
+  skillReqs: Array<{ skillId: string; level: number }>;
+  dungeonReqId?: string;
+  dungeonReqCount?: number;
+}
+
+export interface CombatSpellSnapshot {
+  id: string;
+  name: string;
+  level: number;
+  maxHit: number;
+  allowDamageModifiers: boolean;
+  requiredItemId?: string;
+  requiresDungeonId?: string;
+  requiresDungeonCount?: number;
+  specialAttack?: SpecialAttackSpec;
+  runesPerCast: Array<{ itemId: string; quantity: number }>;
+}
+
+export interface CombatCurseSpellSnapshot {
+  id: string;
+  name: string;
+  level: number;
+  damageTakenPct: number;
+  evasionReductionPct: number;
+  accuracyReductionPct: number;
+  runesPerCast: Array<{ itemId: string; quantity: number }>;
+}
+
+export interface CombatAuroraSpellSnapshot {
+  id: string;
+  name: string;
+  level: number;
+  modifiers: ModEffectSpec[];
+  runesPerCast: Array<{ itemId: string; quantity: number }>;
+}
+
+export interface CombatPrayerSnapshot {
+  id: string;
+  name: string;
+  level: number;
+  pointsPerPlayer: number;
+  pointsPerEnemy: number;
+  pointsPerRegen: number;
+  accuracyPct: number;
+  meleeAccuracyPct: number;
+  rangedAccuracyPct: number;
+  magicAccuracyPct: number;
+  meleeMaxHitPct: number;
+  rangedMaxHitPct: number;
+  magicMaxHitPct: number;
+  minHitFromMaxPct: number;
+  damageReductionPct: number;
+  evasionPct: number;
+  meleeEvasionPct: number;
+  rangedEvasionPct: number;
+  magicEvasionPct: number;
+  protectFromStyle?: "melee" | "ranged" | "magic";
+  protectChancePct?: number;
+  maxHitpointsPct?: number;
+  damageDealtPct?: number;
+}
+
+export interface SlayerCategorySnapshot {
+  id: string;
+  name: string;
+  levelReq: number;
+  currencyPercent: number;
+  monsterIds: string[];
+  /** True when the live category's monster filter was missing or threw; monsterIds stays empty. */
+  filterUnavailable?: boolean;
+}
+
+export interface CombatCatalogSnapshot {
+  equipment: Record<string, CombatEquipmentItemSnapshot>;
+  spells: CombatSpellSnapshot[];
+  curses?: CombatCurseSpellSnapshot[];
+  auroras?: CombatAuroraSpellSnapshot[];
+  /**
+   * Highest XP ratio per skill over the live attack styles (4 for Attack, Strength, Defence,
+   * Ranged, and Magic in v1.3.1); split styles such as Defensive grant 2 to each of two skills.
+   */
+  attackStyleXpRatios?: Record<string, number>;
+  itemSynergies?: Array<{ itemIds: string[]; modifiers: ModEffectSpec[] }>;
+  prayers: CombatPrayerSnapshot[];
+  slayerCategories: SlayerCategorySnapshot[];
+  /** Item IDs owned in Bank or any Equipment Set. */
+  ownedEquipmentIds: string[];
+}
+
+export interface PlayerCombatSnapshot {
+  maxHitpoints: number;
+  autoEatThresholdPct: number;
+  autoEatEfficiencyPct: number;
+  damageReductionPct: number;
+  attackIntervalMs: number;
+  attackType: "melee" | "ranged" | "magic";
+  accuracy: number;
+  minHit: number;
+  maxHit: number;
+  evasionMelee: number;
+  evasionRanged: number;
+  evasionMagic: number;
+  monsterRespawnMs: number;
+  hasSlayerBypass: boolean;
+  slayerAreaNegation: number;
+  damageReductionCapPct?: number;
+  passiveSlotUnlocked?: boolean;
+  prayerPoints?: number;
+  combatTriangle?: {
+    damageModifier: Record<string, Record<string, number>>;
+    reductionModifier: Record<string, Record<string, number>>;
+  };
+  passiveModifiers?: PassiveCombatModifiers;
+}
+
+export interface AstrologyModSlotSnapshot {
+  kind: "standard" | "unique";
+  index: number;
+  bought: number;
+  maxCount: number;
+  unlockMasteryLevel: number;
+  /** Stardust (standard) or Golden Stardust (unique) cost for each rank 1..maxCount. */
+  costs: number[];
+  /** Live in-game bonus description from Melvor's `stats.describePlain()`. */
+  description?: string;
+  effects: Array<{
+    modifierId: string;
+    valuePerRank: number;
+    skillId?: string;
+    currencyId?: string;
+    categoryId?: string;
+    actionId?: string;
+    itemId?: string;
+  }>;
+}
+
+export interface AstrologyConstellationSnapshot {
+  id: string;
+  name: string;
+  levelReq: number;
+  masteryLevel: number;
+  skillIds: string[];
+  slots: AstrologyModSlotSnapshot[];
+}
+
+export interface CompletionSnapshot {
+  gamemodeId: string;
+  gamemodeName: string;
+  isHardcore: boolean;
+  isSupportedMode: boolean;
+  unsupportedReason?: string;
+  hasExpansionsActive: boolean;
+  gp: number;
+  slayerCoins: number;
+  combat: PlayerCombatSnapshot;
+  /** Engine damage-to-XP scaling factor (`numberMultiplier`, 10 in v1.3.1). */
+  numberMultiplier?: number;
+  combatCatalog?: CombatCatalogSnapshot;
+  skillCatalog?: {
+    fishingAreas: Array<{
+      id: string;
+      name: string;
+      isSecret: boolean;
+      fishChance: number;
+      junkChance: number;
+      specialChance: number;
+      fishIds: string[];
+      requiredItemId?: string;
+    }>;
+    fishingSpecialWeights: Array<{ itemId: string; weight: number; totalWeight: number }>;
+    miningGemWeights: Array<{ itemId: string; weight: number; totalWeight: number }>;
+    herbloreTierMasteryLevels: number[];
+    summoningMarkLevels: number[];
+  };
+  agilityCatalog?: {
+    obstacles: Array<{
+      id: string;
+      name: string;
+      category: number;
+      level: number;
+      baseIntervalMs: number;
+      baseXp: number;
+      gpReward: number;
+      scReward?: number;
+      liveGpCost: number;
+      liveScCost?: number;
+      liveItemCosts: Array<{ itemId: string; quantity: number }>;
+      skillReqs?: Array<{ skillId: string; level: number }>;
+      modifiers: ModEffectSpec[];
+    }>;
+    pillars: Array<{
+      id: string;
+      name: string;
+      level: number;
+      liveGpCost: number;
+      liveItemCosts: Array<{ itemId: string; quantity: number }>;
+      modifiers: ModEffectSpec[];
+    }>;
+  };
+  potionCatalog?: Array<{
+    actionId: string;
+    name: string;
+    targetSkillId?: string;
+    levelReq: number;
+    itemCosts: Array<{ itemId: string; quantity: number }>;
+    tiers: Array<{
+      itemId: string;
+      tier: number;
+      charges: number;
+      modifiers: ModEffectSpec[];
+    }>;
+  }>;
+  synergyCatalog?: Array<{
+    key: string;
+    familiarAId: string;
+    familiarBId: string;
+    tierA: number;
+    tierB: number;
+    levelA: number;
+    levelB: number;
+    skillIds: string[];
+    modifiers: ModEffectSpec[];
+  }>;
+  shopCatalog?: Array<{
+    id: string;
+    name: string;
+    gpCost: number;
+    scCost: number;
+    itemCosts: Array<{ itemId: string; quantity: number }>;
+    containsItemIds: string[];
+    containsPetId?: string;
+    modifiers: ModEffectSpec[];
+    buyLimit?: number;
+    timesBought?: number;
+    requiresSkillId?: string;
+    requiresSkillLevel?: number;
+    requiresDungeonId?: string;
+    requiresDungeonCount?: number;
+    requiresTownshipTasks?: number;
+    requiresTownshipBuildings?: number;
+    requiresSlayerTasks?: number;
+  }>;
+  farmingCatalog?: {
+    plotUnlockLevels: { allotment: number[]; herb: number[]; tree: number[] };
+    categories: Record<
+      string,
+      { masteryXPDivider: number; returnSeeds: boolean; scaleXPWithQuantity: boolean; harvestMultiplier: number }
+    >;
+    composts: Array<{ id: string; compostValue: number; harvestBonus: number; disableSeedRefund: boolean }>;
+  };
+  townshipCatalog?: {
+    townHallMaxUpgrades: number;
+    townHallGpCost: number;
+    incompleteTasksCount: number;
+    incompleteTasks?: Array<{
+      id: string;
+      itemGoals: Array<{ itemId: string; quantity: number }>;
+      monsterGoals?: Array<{ monsterId: string; quantity: number }>;
+      skillXpGoals?: Array<{ skillId: string; quantity: number }>;
+    }>;
+    housingBuildings?: Array<{ id: string; tier: number; maxUpgrades: number; popPerBuilding: number; biomeCount: number }>;
+    educationPct?: number;
+    happinessPct?: number;
+    healthPct?: number;
+    taxRate?: number;
+    baseXpRate?: number;
+  };
+  skills: Record<string, SkillSnapshot>;
+  items: Record<string, BaseItemSnapshot>;
+  monsters: Record<string, MonsterSnapshot>;
+  dungeons: Record<string, DungeonSnapshot>;
+  strongholds?: Record<string, StrongholdSnapshot>;
+  pets: Record<string, PetSnapshot>;
+  shopPurchasedIds: string[];
+  agilityBuiltObstacleIds: string[];
+  agilityBuiltPillarId?: string;
+  astrologyPurchasedLevels: Record<string, number>;
+  astrologyConstellations?: AstrologyConstellationSnapshot[];
+  astrologyRandomItems?: { stardustPerAction: number; goldenStardustPerAction: number };
+  summoningMarkCounts: Record<string, number>;
+  summoningMarks?: SummoningMarkDetail[];
+  unlockedSummoningSynergies?: string[];
+  /** Sorted `familiarA|familiarB` key of the synergy equipped right now (already baked into live modifiers). */
+  activeSummoningSynergyKey?: string;
+  activePotions?: Record<string, { itemId: string; charges: number }>;
+  fishingSecretAreaUnlocked?: boolean;
+  townshipTasksCompleted: number;
+  townshipBuildingCount: number;
+  townshipPopulation?: number;
+  townshipGpPerHour?: number;
+  townHallCount?: number;
+  /** Live Township `chanceForPet` per 3,600 s passive tick (1 / 120 in v1.3.1: one in five days). */
+  townshipPetChancePerTick?: number;
+  farmingPlotCount: number;
+  farmingPlotsByCategory?: {
+    allotment: number;
+    herb: number;
+    tree: number;
+  };
+  globalModifiers: {
+    halveSkillInterval: boolean;
+    halveSkillXp: boolean;
+    halveMasteryXp: boolean;
+    globalDoublingPct: number;
+    offItemChancePct: number;
+    combatLootDoublingPct: number;
+    currencyGainPct: number;
+    allowSignetDrops: boolean;
+    woodcuttingTreeLimit: number;
+    cannotFishJunk: boolean;
+    fishingSpecialShiftPct: number;
+    fishingExtraSpecialPct: number;
+    thievingStealth: number;
+    thievingStunIntervalPct: number;
+    thievingStunAvoidancePct?: number;
+    thievingAreaUniquePct: number;
+    flatMiningNodeHp: number;
+    noMiningNodeDamagePct: number;
+    noMiningNodeDamageOrePct?: number;
+    noMiningNodeDamageEssencePct?: number;
+    miningNodeRespawnIntervalPct?: number;
+    potionPreservationPct?: number;
+    flatPotionCharges?: number;
+    summoningChargePreservationPct?: number;
+    flatMasteryTokens?: number;
+    skillPetLocationChancePct?: number;
+    /** Live `randomHerblorePotionChance` (%): per-brew chance a random tier replaces the selected one. */
+    randomHerblorePotionChancePct?: number;
+    /** Live `farmingCropsCannotDie` modifier; any positive value forces 100% crop survival. */
+    farmingCropsCannotDiePct?: number;
+  };
+  currentProgress: {
+    skillLevelsCurrent: number;
+    skillLevelsMax: number;
+    masteryCurrent: number;
+    masteryMax: number;
+    itemsCurrent: number;
+    itemsMax: number;
+    monstersCurrent: number;
+    monstersMax: number;
+    petsCurrent: number;
+    petsMax: number;
+    totalPercent: number;
+  };
+}
+
+export interface CategoryEstimate {
+  key: "skills" | "mastery" | "items" | "monsters" | "pets";
+  label: string;
+  current: number;
+  maximum: number;
+  remainingActiveHours: number;
+  remainingWallHours: number;
+  notes?: string;
+}
+
+export interface MasteryActionStep {
+  actionId: string;
+  actionName: string;
+  fromLevel: number;
+  toLevel: number;
+  activeHours: number;
+  gatherHours: number;
+  actionsCount: number;
+  usesBankedInputs: boolean;
+  bankNote?: string;
+  reason: string;
+}
+
+export interface MasteryPoolTarget {
+  actionId: string;
+  actionName: string;
+  fromLevel: number;
+  toLevel: number;
+  poolXpSpent: number;
+  reason: string;
+}
+
+export interface SkillMasteryPlan {
+  skillId: string;
+  skillName: string;
+  totalActiveHours: number;
+  totalGatherHours: number;
+  totalWallHours: number;
+  remainingActionsCount: number;
+  currentPoolPct: number;
+  targetPoolPct: number;
+  steps: MasteryActionStep[];
+  poolTargets: MasteryPoolTarget[];
+  nextActionSummary: string;
+  poolSummary: string;
+  supplyWarning?: string;
+  herbloreWarning?: string;
+  whyNote?: string;
+}
+
+export interface UnlockRecommendation {
+  id: string;
+  name: string;
+  category: string;
+  acquisitionHours: number;
+  earlyPenaltyHours: number;
+  grossTimeSavedHours: number;
+  netTimeSavedHours: number;
+  roiHoursPerHour: number;
+  prerequisites: string[];
+  rationale: string;
+  navTarget: NavTarget;
+  actionPlan?: string[];
+  /** Optional per-step hover tooltips parallel to `actionPlan`. */
+  actionPlanTooltips?: Array<string | undefined>;
+  whyOrderNote?: string;
+  prepNote?: string;
+  mechanicsNoteLabel?: string;
+  mechanicsNote?: string;
+}
+
+export interface UnlockRoadmapStep {
+  step: number;
+  id: string;
+  name: string;
+  category: string;
+  acquisitionHours: number;
+  netTimeSavedHours: number;
+  cumulativeSavedHours: number;
+  projectedTotalHours: number;
+  rationale: string;
+  navTarget: NavTarget;
+}
+
+export interface CombatLoadoutSummaryEntry {
+  style: "melee" | "ranged" | "magic";
+  mode: "owned" | "milestone";
+  weaponName: string;
+  slotCount: number;
+  attackSpeedMs: number;
+  maxHit: number;
+  accuracyRating: number;
+  damageReductionPct: number;
+  upkeepHours: number;
+}
+
+export interface CombatEstimateSummary {
+  ownedLoadouts: CombatLoadoutSummaryEntry[];
+  milestoneLoadouts: CombatLoadoutSummaryEntry[];
+  combatSkillsHours: number;
+  slayerCoinsPerHour: number;
+  upkeepHours: number;
+}
+
+export interface EconomyEstimateSummary {
+  currentGp: number;
+  totalGpNeeded: number;
+  gpDeficit: number;
+  bestGpMethodName: string;
+  activeGpPerHour: number;
+  passiveGpPerHour: number;
+  gpGrindHours: number;
+  currentSlayerCoins: number;
+  slayerCoinsNeeded: number;
+  slayerCoinsDeficit: number;
+  slayerCoinsPerHour: number;
+  scGrindHours: number;
+  townHallBreakEvenHours?: number;
+}
+
+export interface CompletionEstimatePlan {
+  computedAt: number;
+  gamemodeName: string;
+  isSupportedMode: boolean;
+  unsupportedReason?: string;
+  progressPercent: number;
+  isComplete: boolean;
+  unlocksPending?: boolean;
+  totalExpectedHours: number;
+  totalActiveHours: number;
+  totalConcurrentWallHours: number;
+  rngRange: RngRangeHours;
+  categories: CategoryEstimate[];
+  bestLongTermUnlock: UnlockRecommendation | null;
+  bestRoiUnlock: UnlockRecommendation | null;
+  runnerUpUnlocks: UnlockRecommendation[];
+  unlockRoadmap?: UnlockRoadmapStep[];
+  roadmapOrder?: HintMetric;
+  combatSummary?: CombatEstimateSummary;
+  economySummary?: EconomyEstimateSummary;
+  skillMasteryPlans: SkillMasteryPlan[];
+  assumptionsNote: string;
+  fidelityTier?: "full" | "balanced" | "fast";
+  timings?: {
+    snapshotMs: number;
+    planMs: number;
+    catalogCacheHit: boolean;
+  };
+  /** Per-skill combat XP drill-down: XP earned and XP remaining per skill, plus ordered XP segments. */
+  combatXpDetail?: {
+    bySkillHours: Record<string, number>;
+    remainingXpBySkill: Record<string, number>;
+    xpSegments: CombatXpSegment[];
+  };
+  /** Grind credit breakdown projected as plain records (no Map leakage). */
+  grindCreditDetail?: {
+    dungeonClearsCredited: Record<string, number>;
+    slayerAreaKillsCredited: Record<string, number>;
+    grindCredit: {
+      earnedXp: {
+        attack: number;
+        strength: number;
+        defence: number;
+        hitpoints: number;
+        ranged: number;
+        magic: number;
+        prayer: number;
+        slayer: number;
+      };
+      foodHpUsed: number;
+      prayerPointsUsed: number;
+      runesUsed: number;
+    };
+  };
+  /** One row per remaining pet (split from the pet aggregate). */
+  petRows?: Array<{
+    petId: string;
+    petName: string;
+    sourceKind: string;
+    expectedHours: number;
+    p50Hours: number;
+    p90Hours: number;
+    /** Wall-clock hours for concurrent/passive pets (farming, township) whose active contribution is 0. */
+    wallHours?: number;
+  }>;
+  /** One row per completion-relevant missing item still demanded. */
+  itemDemandRows?: Array<{
+    itemId: string;
+    itemName: string;
+    source: string;
+    hours: number;
+    notes?: string;
+  }>;
+  /** One row per monster still to kill / credited kill target. */
+  monsterRows?: Array<{
+    monsterId: string;
+    monsterName: string;
+    killsNeeded: number;
+    bestStyle: "melee" | "ranged" | "magic";
+    reason?: string;
+  }>;
+}
