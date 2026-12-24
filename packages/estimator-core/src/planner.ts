@@ -1,0 +1,1535 @@
+import {
+  combatSkillArrival,
+  counterAttackStyle,
+  emptyCombatGrindCredit,
+  estimateSlayerCoinsPerHour,
+  evaluateBestMonsterFight,
+  evaluateDetailedDungeonClear,
+  simulateCombatCompletion,
+} from "./combat-sim.ts";
+import type { CombatCompletionSimulation, CombatGrindCredit } from "./combat-sim.ts";
+import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
+import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
+import { simulateFarmingLeveling, simulateTownshipProgression } from "./farming-township-sim.ts";
+import { simulateCombatPets, simulateNonCombatPets } from "./pets-sim.ts";
+import type { PetRow } from "./pets-sim.ts";
+import {
+  BASE_GAME_SKILL_CAP,
+  BASE_PRESERVATION_CAP_PCT,
+  DEFAULT_THIEVING_PERCEPTION,
+  FALLBACK_COOKING_SUCCESS_PCT,
+  effectiveDoublingMultiplier,
+  effectivePreservationRatio,
+  evaluateThievingCycleSeconds,
+  thievingGpFallbackGp,
+  modifyXp,
+  sumRngHours,
+  xpForLevel,
+  xpRemaining,
+} from "./rates.ts";
+import {
+  affectedMasterySkills,
+  buildBankAllocations,
+  computeItemUnitHours,
+  effectiveActionIntervalMs,
+  emptySimModifiers,
+  simulateAllMastery,
+} from "./mastery-sim.ts";
+import { createUnlockRecommendationEvaluator, describeMasteryPlanSteps } from "./unlocks.ts";
+import type { SimModifiers, SimulateAllResult } from "./mastery-sim.ts";
+import type {
+  CategoryEstimate,
+  CombatEstimateSummary,
+  CombatLoadoutSummaryEntry,
+  CompletionEstimatePlan,
+  CompletionSnapshot,
+  EconomyEstimateSummary,
+  EstimatorConfig,
+  MasteryActionSnapshot,
+  RngRangeHours,
+  SkillMasteryPlan,
+  SkillSnapshot,
+} from "./types.ts";
+
+export { describeMasteryPlanSteps };
+
+/**
+ * Best Woodcutting XP/hr when cutting multiple trees at once. Live game source (`Woodcutting`):
+ * `actionInterval` is the LARGEST active-tree interval and every action yields one cut from EACH
+ * active tree, so the optimum anchors each tree as the slowest (shared) cycle and fills the
+ * remaining slots with the highest-XP trees at or below that interval. Exported for unit tests.
+ */
+export function bestMultiTreeXpPerHour(
+  trees: ReadonlyArray<{ intervalSec: number; xpPerAct: number }>,
+  treeLimit: number
+): number {
+  let best = 0;
+  for (const anchor of trees) {
+    const eligible = trees
+      .filter((t) => t.intervalSec <= anchor.intervalSec)
+      .sort((a, b) => b.xpPerAct - a.xpPerAct)
+      .slice(0, treeLimit);
+    const rate = (eligible.reduce((s, t) => s + t.xpPerAct, 0) * 3600) / anchor.intervalSec;
+    if (rate > best) best = rate;
+  }
+  return best;
+}
+
+function bestActionForLevel(
+  snapshot: CompletionSnapshot,
+  skill: SkillSnapshot,
+  level: number,
+  mods: SimModifiers
+): MasteryActionSnapshot | undefined {
+  let best: MasteryActionSnapshot | undefined;
+  let bestScore = -1;
+  for (const act of skill.masteryActions) {
+    if (act.levelReq > level) continue;
+    let sec = Math.max(0.25, act.baseIntervalMs / 1000);
+    if (skill.id === "melvorD:Thieving") {
+      const stealth =
+        level +
+        act.masteryLevel +
+        (act.masteryLevel >= 99 ? 75 : 0) +
+        snapshot.globalModifiers.thievingStealth +
+        mods.thievingStealthBonus;
+      // Mirror mastery-sim/items-sim: candidate stun-interval deltas and live stun avoidance
+      // both move the action ranking.
+      const stunMs =
+        (skill.baseStunIntervalMs ?? 3000) *
+        Math.max(0.25, 1 + (snapshot.globalModifiers.thievingStunIntervalPct + (mods.thievingStunIntervalPct ?? 0)) / 100);
+      sec = evaluateThievingCycleSeconds({
+        actionIntervalMs: act.baseIntervalMs,
+        stunIntervalMs: stunMs,
+        stealth,
+        npcPerception: act.perception ?? DEFAULT_THIEVING_PERCEPTION,
+        stunAvoidancePct: snapshot.globalModifiers.thievingStunAvoidancePct ?? 0,
+      }).expectedSecondsPerSuccess;
+    }
+    const xpPerSec = act.baseXp / sec;
+    if (xpPerSec > bestScore) {
+      bestScore = xpPerSec;
+      best = act;
+    }
+  }
+  return best ?? skill.masteryActions[0];
+}
+
+function estimateSingleNonCombatSkillHours(
+  snapshot: CompletionSnapshot,
+  skill: SkillSnapshot,
+  mods: SimModifiers,
+  targetLevel: number = BASE_GAME_SKILL_CAP,
+  dailyUptimeHours: number = 24
+): { activeHours: number; wallHours: number } {
+  const goalLevel = Math.min(BASE_GAME_SKILL_CAP, Math.max(1, targetLevel));
+  if (skill.level >= goalLevel) {
+    return { activeHours: 0, wallHours: 0 };
+  }
+
+  // Township scales passively on 3600s real-time ticks via live population (`baseXPRate`).
+  if (skill.id === "melvorD:Township") {
+    return simulateTownshipProgression(snapshot, skill, mods, goalLevel);
+  }
+
+  // Farming grows Allotment, Herb, and Tree plots concurrently in parallel.
+  if (skill.id === "melvorD:Farming") {
+    return simulateFarmingLeveling(snapshot, skill, mods, goalLevel, dailyUptimeHours);
+  }
+
+  // Alt Magic fallback when actions aren't mastery actions.
+  if (skill.masteryActions.length === 0) {
+    const remXp = xpRemaining(skill.xp, goalLevel);
+    return { activeHours: remXp / 65_000, wallHours: 0 };
+  }
+
+  // Segment XP curve across progressive level brackets so early levels don't lock late rates.
+  const brackets = [1, 20, 40, 60, 75, 90, 99];
+  let totalHours = 0;
+  let cursorXp = skill.xp;
+  const targetXp = xpForLevel(goalLevel);
+
+  for (let i = 0; i < brackets.length - 1; i += 1) {
+    const bLow = brackets[i]!;
+    const bHigh = brackets[i + 1]!;
+    const segEndXp = Math.min(targetXp, xpForLevel(bHigh));
+    if (cursorXp >= segEndXp) continue;
+
+    const segXp = segEndXp - cursorXp;
+    const midLevel = Math.max(skill.level, Math.floor((bLow + bHigh) / 2));
+    const xpPct =
+      skill.xpModPct +
+      mods.globalSkillXpPct +
+      mods.nonCombatSkillXpPct +
+      (mods.skillXpBonusPct[skill.id] ?? 0);
+
+    const treeLimit =
+      skill.id === "melvorD:Woodcutting"
+        ? Math.max(1, Math.floor(snapshot.globalModifiers.woodcuttingTreeLimit + mods.multiTreeBonus))
+        : 1;
+    let xpPerHour = 0;
+    if (skill.id === "melvorD:Agility" && snapshot.agilityCatalog && snapshot.agilityCatalog.obstacles.length > 0) {
+      // Agility runs a sequential multi-obstacle course (1 best unlocked obstacle per slot 0..9).
+      const bestBySlot = new Map<number, { xp: number; sec: number }>();
+      const intScale = Math.max(
+        0.25,
+        1 + (skill.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Agility"] ?? 0)) / 100
+      );
+      for (const o of snapshot.agilityCatalog.obstacles) {
+        if (o.level > midLevel) continue;
+        const sec = Math.max(0.25, (o.baseIntervalMs * intScale + skill.flatIntervalModMs + (mods.skillFlatIntervalMs["melvorD:Agility"] ?? 0)) / 1000);
+        const xp = Math.max(1, modifyXp(o.baseXp, xpPct, snapshot.globalModifiers.halveSkillXp));
+        const prev = bestBySlot.get(o.category);
+        if (!prev || xp / sec > prev.xp / prev.sec) bestBySlot.set(o.category, { xp, sec });
+      }
+      let courseXp = 0;
+      let courseSec = 0;
+      for (const v of bestBySlot.values()) {
+        courseXp += v.xp;
+        courseSec += v.sec;
+      }
+      if (courseSec > 0) xpPerHour = (courseXp * 3600) / courseSec;
+    } else if (treeLimit >= 2) {
+      // Multi-tree cutting (live game source): every action yields one cut from EACH active tree
+      // at the slowest tree's interval, so the best active set anchors the shared cycle and the
+      // helper fills remaining slots with the highest-XP trees at or below it.
+      const unlockedTrees = skill.masteryActions
+        .filter((a) => a.levelReq <= midLevel)
+        .map((a) => {
+          const intervalSec =
+            effectiveActionIntervalMs(skill, a, mods, snapshot.globalModifiers.halveSkillInterval, {
+              level: midLevel,
+              globalMods: snapshot.globalModifiers,
+            }) / 1000;
+          const xpPerAct = Math.max(1, modifyXp(a.baseXp, xpPct, snapshot.globalModifiers.halveSkillXp));
+          return { intervalSec, xpPerAct };
+        });
+      if (unlockedTrees.length >= 2) {
+        xpPerHour = bestMultiTreeXpPerHour(unlockedTrees, treeLimit);
+      }
+    }
+    if (xpPerHour <= 0) {
+      const act = bestActionForLevel(snapshot, skill, midLevel, mods);
+      if (!act) continue;
+      const intervalSec =
+        effectiveActionIntervalMs(skill, act, mods, snapshot.globalModifiers.halveSkillInterval, {
+          level: midLevel,
+          globalMods: snapshot.globalModifiers,
+        }) / 1000;
+      let effectiveXpPct = xpPct;
+      if (skill.id === "melvorD:Firemaking" && act.bonfireXpBonusPct && act.bonfireXpBonusPct > 0) {
+        // Realistic semi-active default: 100% Bonfire uptime with Bonfire Potions, conservative 50% uptime otherwise.
+        const hasBonfirePot =
+          (snapshot.items["melvorF:Controlled_Heat_Potion_IV"]?.bankQty ?? 0) > 0 ||
+          (snapshot.items["melvorF:Controlled_Heat_Potion_III"]?.bankQty ?? 0) > 0;
+        effectiveXpPct += act.bonfireXpBonusPct * (hasBonfirePot ? 1 : 0.5);
+      }
+      let successFactor = 1;
+      if (skill.id === "melvorD:Cooking") {
+        successFactor = Math.max(
+          0.5,
+          Math.min(1, ((act.successChancePct ?? FALLBACK_COOKING_SUCCESS_PCT) + (mods.successfulCookChancePct ?? 0)) / 100)
+        );
+      } else if (skill.id === "melvorD:Fishing") {
+        const area = snapshot.skillCatalog?.fishingAreas.find((a) => a.fishIds.includes(act.id));
+        if (area && area.fishChance > 0) {
+          const junk = snapshot.globalModifiers.cannotFishJunk ? 0 : area.junkChance;
+          successFactor = Math.max(0.5, Math.min(1, (area.fishChance + (snapshot.globalModifiers.cannotFishJunk ? area.junkChance : 0)) / Math.max(1, area.fishChance + junk + area.specialChance)));
+        }
+      }
+      const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor;
+      xpPerHour = (xpPerAct * 3600) / intervalSec;
+    }
+    totalHours += segXp / Math.max(1, xpPerHour);
+    cursorXp = segEndXp;
+  }
+
+  return { activeHours: totalHours, wallHours: 0 };
+}
+
+function addGrindCredit(
+  credit: CombatGrindCredit,
+  xp: CombatGrindCredit["earnedXp"],
+  count: number,
+  foodHpPerAction: number,
+  prayPtsPerAction: number,
+  runesPerAction: number
+): void {
+  if (count <= 0) return;
+  credit.earnedXp.attack += xp.attack * count;
+  credit.earnedXp.strength += xp.strength * count;
+  credit.earnedXp.defence += xp.defence * count;
+  credit.earnedXp.hitpoints += xp.hitpoints * count;
+  credit.earnedXp.ranged += xp.ranged * count;
+  credit.earnedXp.magic += xp.magic * count;
+  credit.earnedXp.prayer += xp.prayer * count;
+  credit.earnedXp.slayer += xp.slayer * count;
+  credit.foodHpUsed += foodHpPerAction * count;
+  credit.prayerPointsUsed += prayPtsPerAction * count;
+  credit.runesUsed += runesPerAction * count;
+}
+
+function estimateMonsterKillSeconds(
+  snapshot: CompletionSnapshot,
+  monsterId: string,
+  mods: SimModifiers,
+  allowManualBossClears: boolean
+): { seconds: number; isGatekeeperBlocked: boolean } {
+  const m = snapshot.monsters[monsterId];
+  if (!m) return { seconds: 15, isGatekeeperBlocked: false };
+  const fight = evaluateBestMonsterFight({
+    snapshot,
+    monster: m,
+    mods,
+    progressionMode: "milestone",
+    allowManualClears: allowManualBossClears,
+  });
+  return {
+    seconds: fight.secondsPerKill,
+    isGatekeeperBlocked: !fight.isIdleSafe && !allowManualBossClears,
+  };
+}
+
+function estimateDungeonClearSeconds(
+  snapshot: CompletionSnapshot,
+  dungeonId: string,
+  mods: SimModifiers,
+  allowManualBossClears: boolean
+): number {
+  return evaluateDetailedDungeonClear({
+    snapshot,
+    dungeonId,
+    mods,
+    progressionMode: "milestone",
+    allowManualClears: allowManualBossClears,
+  }).seconds;
+}
+
+function estimateRemainingMonstersHours(
+  snapshot: CompletionSnapshot,
+  mods: SimModifiers,
+  allowManualBossClears: boolean,
+  grindCredit?: CombatGrindCredit
+): number {
+  let totalHours = 0;
+  for (const m of Object.values(snapshot.monsters)) {
+    if (m.killCount > 0) continue;
+    const fight = evaluateBestMonsterFight({
+      snapshot,
+      monster: m,
+      mods,
+      progressionMode: "milestone",
+      allowManualClears: allowManualBossClears,
+    });
+    const hours = fight.secondsPerKill / 3600;
+    totalHours += hours;
+    if (grindCredit) {
+      addGrindCredit(
+        grindCredit,
+        fight.xpPerKill,
+        1,
+        fight.foodHpPerHour * hours,
+        fight.prayerPointsPerHour * hours,
+        fight.runesPerHour * hours
+      );
+    }
+  }
+  return totalHours;
+}
+
+interface EvalReuseContext {
+  mods: SimModifiers;
+  sim: SimulateAllResult;
+  unitHours: Map<string, number>;
+  allocation: ReturnType<typeof buildBankAllocations>;
+  itemsRng: RngRangeHours;
+  preliminaryPassiveGp: number;
+  gpPerHour: number;
+  gpEconomy: GpEconomySummary;
+  scEconomy: ScEconomySummary;
+  monstersHours: number;
+  combatPetsRng: RngRangeHours;
+  combatSim: CombatCompletionSimulation;
+  combatGrindCredit: CombatGrindCredit;
+  dungeonClearsCredited: Record<string, number>;
+  slayerAreaKillsCredited: Record<string, number>;
+  combatPetRows: PetRow[];
+  petRows: PetRow[];
+  masteryRemainingBySkill: Record<string, number>;
+  baselineSkillBySkill: Record<string, number>;
+  baselineWallBySkill: Record<string, number>;
+  baselineCombatSkillHours: number;
+}
+
+interface CoreEstimateResult {
+  reuseContext: EvalReuseContext;
+  masteryPlans: SkillMasteryPlan[];
+  categories: CategoryEstimate[];
+  totalActiveHours: number;
+  totalWallHours: number;
+  totalExpectedHours: number;
+  rngRange: RngRangeHours;
+}
+
+interface ThievingNpcLootProfile {
+  lootGpPerAction: number;
+  supplies: Array<{ itemId: string; expectedPerAction: number }>;
+}
+
+interface DoublingEconomyIndex {
+  consumedItemIds: Set<string>;
+  consumersByItem: Map<string, Set<string>>;
+  thievingByNpcName: Map<string, ThievingNpcLootProfile>;
+  thievingCurrencyGpByActionId: Map<string, number>;
+  surplusActionMeta: Map<string, { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }>;
+  miningNoGemsActionIds: Set<string>;
+  avgGemSellGp: number;
+  agilityBaseGpPerHour: number;
+  combatBaseGpPerHour: number;
+}
+
+const DOUBLING_ECONOMY_CACHE = new WeakMap<CompletionSnapshot, DoublingEconomyIndex>();
+
+function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyIndex {
+  const cached = DOUBLING_ECONOMY_CACHE.get(snapshot);
+  if (cached) return cached;
+
+  const consumedItemIds = new Set<string>();
+  const consumersByItem = new Map<string, Set<string>>();
+  for (const skill of Object.values(snapshot.skills)) {
+    for (const act of skill.masteryActions) {
+      for (const inp of act.inputs) {
+        consumedItemIds.add(inp.itemId);
+        let set = consumersByItem.get(inp.itemId);
+        if (!set) {
+          set = new Set<string>();
+          consumersByItem.set(inp.itemId, set);
+        }
+        set.add(skill.id);
+      }
+    }
+  }
+
+  const thievingByNpcName = new Map<string, ThievingNpcLootProfile>();
+  for (const item of Object.values(snapshot.items)) {
+    for (const src of item.sources) {
+      if (src.kind !== "skill" || src.sourceId !== "melvorD:Thieving") continue;
+      const npcName = src.sourceName.replace(/^Thieving(?: Unique)?: /, "");
+      let profile = thievingByNpcName.get(npcName);
+      if (!profile) {
+        profile = { lootGpPerAction: 0, supplies: [] };
+        thievingByNpcName.set(npcName, profile);
+      }
+      const expectedPerAction = Math.max(0, src.probability * Math.max(1, src.quantity));
+      if (expectedPerAction <= 0) continue;
+      if (consumedItemIds.has(item.id)) {
+        profile.supplies.push({ itemId: item.id, expectedPerAction });
+      } else if (item.sellsForGp > 0) {
+        profile.lootGpPerAction += expectedPerAction * item.sellsForGp;
+      }
+    }
+  }
+
+  const thievingCurrencyGpByActionId = new Map<string, number>();
+  for (const act of snapshot.skills["melvorD:Thieving"]?.masteryActions ?? []) {
+    thievingCurrencyGpByActionId.set(
+      act.id,
+      act.maxCurrencyGp !== undefined ? act.maxCurrencyGp * 0.5 : thievingGpFallbackGp(act.levelReq)
+    );
+  }
+
+  const surplusActionMeta = new Map<
+    string,
+    { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }
+  >();
+  for (const skill of Object.values(snapshot.skills)) {
+    if (!skill.hasMastery || skill.id === "melvorD:Farming") continue;
+    for (const act of skill.masteryActions) {
+      if (!act.productId || consumedItemIds.has(act.productId)) continue;
+      const productSellGp = snapshot.items[act.productId]?.sellsForGp ?? 0;
+      if (productSellGp <= 0) continue;
+      const inputsSellGp = act.inputs.reduce(
+        (s, inp) => s + inp.quantity * (snapshot.items[inp.itemId]?.sellsForGp ?? 0),
+        0
+      );
+      surplusActionMeta.set(act.id, {
+        skillId: skill.id,
+        productSellGp,
+        productQty: Math.max(1, act.productQty),
+        inputsSellGp,
+      });
+    }
+  }
+
+  const miningNoGemsActionIds = new Set<string>();
+  for (const act of snapshot.skills["melvorD:Mining"]?.masteryActions ?? []) {
+    if (act.giveGems === false || act.id === "melvorD:Rune_Essence") {
+      miningNoGemsActionIds.add(act.id);
+    }
+  }
+
+  const gemWeights = snapshot.skillCatalog?.miningGemWeights ?? [];
+  const avgGemSellGp =
+    gemWeights.length > 0
+      ? gemWeights.reduce((s, w) => s + (w.weight / Math.max(1, w.totalWeight)) * (snapshot.items[w.itemId]?.sellsForGp ?? 350), 0)
+      : 353.75;
+
+  let agilityBaseGpPerHour = 1_500_000;
+  const obsList = snapshot.agilityCatalog?.obstacles ?? [];
+  if (obsList.length > 0) {
+    const builtSet = new Set(snapshot.agilityBuiltObstacleIds ?? []);
+    let gpSum = 0;
+    let secSum = 0;
+    if (builtSet.size > 0) {
+      for (const o of obsList) {
+        if (!builtSet.has(o.id)) continue;
+        gpSum += o.gpReward;
+        secSum += o.baseIntervalMs / 1000;
+      }
+    } else {
+      const byCat = new Map<number, { gp: number; sec: number; count: number }>();
+      for (const o of obsList) {
+        const cur = byCat.get(o.category) ?? { gp: 0, sec: 0, count: 0 };
+        cur.gp += o.gpReward;
+        cur.sec += o.baseIntervalMs / 1000;
+        cur.count += 1;
+        byCat.set(o.category, cur);
+      }
+      for (const c of byCat.values()) {
+        gpSum += c.gp / Math.max(1, c.count);
+        secSum += c.sec / Math.max(1, c.count);
+      }
+    }
+    if (secSum > 0 && gpSum > 0) {
+      agilityBaseGpPerHour = (gpSum / secSum) * 3600;
+    }
+  }
+
+  let combatBaseGpPerHour = 0;
+  let monsterSampleCount = 0;
+  for (const m of Object.values(snapshot.monsters)) {
+    if (m.isBoss || m.dropItems.length === 0) continue;
+    let dropGp = 0;
+    for (const d of m.dropItems) {
+      dropGp += d.probability * d.quantity * (snapshot.items[d.itemId]?.sellsForGp ?? 0);
+    }
+    if (dropGp > 0) {
+      const killSec = Math.max(3, (m.attackIntervalMs / 1000) * 3);
+      combatBaseGpPerHour += (dropGp / killSec) * 3600;
+      monsterSampleCount += 1;
+    }
+  }
+  combatBaseGpPerHour = monsterSampleCount > 0 ? combatBaseGpPerHour / monsterSampleCount : 400_000;
+
+  const index: DoublingEconomyIndex = {
+    consumedItemIds,
+    consumersByItem,
+    thievingByNpcName,
+    thievingCurrencyGpByActionId,
+    surplusActionMeta,
+    miningNoGemsActionIds,
+    avgGemSellGp,
+    agilityBaseGpPerHour,
+    combatBaseGpPerHour,
+  };
+  DOUBLING_ECONOMY_CACHE.set(snapshot, index);
+  return index;
+}
+
+function skillDoublingMult(
+  snapshot: CompletionSnapshot,
+  mods: SimModifiers,
+  skillId: string
+): number {
+  const base = snapshot.skills[skillId]?.doublingPct ?? 0;
+  return effectiveDoublingMultiplier(
+    base + mods.globalDoublingPct + (mods.skillDoublingBonusPct[skillId] ?? 0)
+  );
+}
+
+function computePassiveDoublingCredits(params: {
+  snapshot: CompletionSnapshot;
+  mods: SimModifiers;
+  sim: SimulateAllResult;
+  unitHours: Map<string, number>;
+  skillHoursMap: Record<string, number>;
+  combatSkillHours: number;
+  monstersHours: number;
+}): {
+  passiveGpEarned: number;
+  thievSupplySavedHours: number;
+} {
+  const { snapshot, mods, sim, unitHours, skillHoursMap, combatSkillHours, monstersHours } = params;
+  const idx = getDoublingEconomyIndex(snapshot);
+
+  let passiveGpEarned = 0;
+  let thievSupplySavedHours = 0;
+
+  let totalGatherRemaining = 0;
+  for (const res of sim.results.values()) {
+    if (res.residualGatherHours > 0.05) totalGatherRemaining += res.residualGatherHours;
+  }
+
+  // 1. Passive Thieving item loot GP + supply drops while training remaining NPCs.
+  const thievRes = sim.results.get("melvorD:Thieving");
+  if (thievRes && thievRes.plan.steps.length > 0) {
+    const thievDbl = skillDoublingMult(snapshot, mods, "melvorD:Thieving");
+    const activeGatheringSkills = new Set<string>();
+    for (const [sid, res] of sim.results) {
+      if (res.residualGatherHours > 0.05) activeGatheringSkills.add(sid);
+    }
+
+    let rawSupplySaved = 0;
+    for (const step of thievRes.plan.steps) {
+      if (step.actionsCount <= 0) continue;
+      if (mods.thievingGpGainPct > 0) {
+        const baseNpcGp = idx.thievingCurrencyGpByActionId.get(step.actionId) ?? 500;
+        passiveGpEarned += step.actionsCount * baseNpcGp * thievDbl * (mods.thievingGpGainPct / 100);
+      }
+      const npcProfile = idx.thievingByNpcName.get(step.actionName);
+      if (!npcProfile) continue;
+      passiveGpEarned += step.actionsCount * npcProfile.lootGpPerAction * thievDbl;
+      if (totalGatherRemaining > 0.05) {
+        for (const sup of npcProfile.supplies) {
+          const consumers = idx.consumersByItem.get(sup.itemId);
+          if (!consumers || ![...consumers].some((cid) => activeGatheringSkills.has(cid))) continue;
+          const unitH = Math.min(0.002, unitHours.get(sup.itemId) ?? 0);
+          rawSupplySaved += step.actionsCount * sup.expectedPerAction * thievDbl * unitH;
+        }
+      }
+    }
+    thievSupplySavedHours = Math.min(totalGatherRemaining * 0.35, rawSupplySaved);
+  }
+
+  // 2. Surplus sellable mastery items (net GP: outputs minus inputs) toward Cape/Shop GP.
+  for (const [skillId, res] of sim.results) {
+    if (skillId === "melvorD:Farming" || res.plan.steps.length === 0) continue;
+    const sk = snapshot.skills[skillId];
+    const dbl = skillDoublingMult(snapshot, mods, skillId);
+    const addProd = (mods.skillAdditionalProductPct[skillId] ?? 0) / 100;
+    const pres = sk
+      ? effectivePreservationRatio(
+          sk.preservationPct + mods.globalPreservationPct + (mods.skillPreservationBonusPct[skillId] ?? 0),
+          sk.preservationCapPct - BASE_PRESERVATION_CAP_PCT,
+          false
+        )
+      : 0;
+    for (const step of res.plan.steps) {
+      if (step.actionsCount <= 0) continue;
+      const meta = idx.surplusActionMeta.get(step.actionId);
+      if (!meta) continue;
+      const netGpPerAct = Math.max(
+        0,
+        meta.productSellGp * (meta.productQty * dbl + addProd) - meta.inputsSellGp * (1 - pres)
+      );
+      passiveGpEarned += step.actionsCount * netGpPerAct;
+    }
+  }
+
+  // 2b. Agility GP, combat GP, Mining gems, and Firemaking diamonds from Astrology slots.
+  if (mods.agilityGpGainPct > 0) {
+    passiveGpEarned += (skillHoursMap["melvorD:Agility"] ?? 0) * idx.agilityBaseGpPerHour * (mods.agilityGpGainPct / 100);
+  }
+  if (mods.combatGpGainPct > 0) {
+    passiveGpEarned += (combatSkillHours + monstersHours) * idx.combatBaseGpPerHour * (mods.combatGpGainPct / 100);
+  }
+  if (mods.miningGemChanceBonusPct > 0) {
+    const mineRes = sim.results.get("melvorD:Mining");
+    let extraGems = 0;
+    for (const step of mineRes?.plan.steps ?? []) {
+      if (idx.miningNoGemsActionIds.has(step.actionId) || step.actionsCount <= 0) continue;
+      extraGems += step.actionsCount * (mods.miningGemChanceBonusPct / 100);
+    }
+    passiveGpEarned += extraGems * idx.avgGemSellGp;
+    if (totalGatherRemaining > 0.05) {
+      const gw = snapshot.skillCatalog?.miningGemWeights ?? [];
+      const avgGemUnitH =
+        gw.length > 0
+          ? gw.reduce((s, w) => s + (w.weight / Math.max(1, w.totalWeight)) * (unitHours.get(w.itemId) ?? 0.0001), 0)
+          : 0.0001;
+      thievSupplySavedHours += Math.min(totalGatherRemaining * 0.05, extraGems * avgGemUnitH);
+    }
+  }
+  if (mods.firemakingDiamondChancePct > 0) {
+    const fmRes = sim.results.get("melvorD:Firemaking");
+    let extraDiamonds = 0;
+    for (const step of fmRes?.plan.steps ?? []) {
+      if (step.actionsCount > 0) extraDiamonds += step.actionsCount * (mods.firemakingDiamondChancePct / 100);
+    }
+    const diamondGp = snapshot.items["melvorD:Diamond"]?.sellsForGp ?? 750;
+    passiveGpEarned += extraDiamonds * diamondGp;
+    if (totalGatherRemaining > 0.05) {
+      const diamondUnitH = unitHours.get("melvorD:Diamond") ?? 0.00015;
+      thievSupplySavedHours += Math.min(totalGatherRemaining * 0.05, extraDiamonds * diamondUnitH);
+    }
+  }
+  if (mods.miningBonusCoal > 0) {
+    const mineRes = sim.results.get("melvorD:Mining");
+    let extraCoal = 0;
+    for (const step of mineRes?.plan.steps ?? []) {
+      if (idx.miningNoGemsActionIds.has(step.actionId) || step.actionsCount <= 0) continue;
+      extraCoal += step.actionsCount * mods.miningBonusCoal;
+    }
+    if (totalGatherRemaining > 0.05) {
+      thievSupplySavedHours += Math.min(
+        totalGatherRemaining * 0.2,
+        extraCoal * (unitHours.get("melvorD:Coal_Ore") ?? 0.0005)
+      );
+    } else {
+      const coalGp = snapshot.items["melvorD:Coal_Ore"]?.sellsForGp ?? 20;
+      passiveGpEarned += extraCoal * coalGp;
+    }
+  }
+
+  // Combat food, runes, and prayer upkeep are modeled directly in combatSim.upkeepHours;
+  // potion and summoning synergy prep are modeled in their dedicated unlock candidates.
+
+  return {
+    passiveGpEarned,
+    thievSupplySavedHours,
+  };
+}
+
+export function evaluateRemainingCompletion(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig,
+  mods: SimModifiers,
+  reuse?: EvalReuseContext,
+  deltaMods?: SimModifiers
+): CoreEstimateResult {
+  const diff = deltaMods ?? mods;
+  let nonCombatSkillActiveHours = 0;
+  let maxWallHours = 0;
+  const skillHoursMap: Record<string, number> = {};
+  const baselineSkillBySkill: Record<string, number> = {};
+  const baselineWallBySkill: Record<string, number> = {};
+  const excl = mods.excludedSkillLevelingIds;
+
+  const diffTouchesSkillLeveling = (skillId: string): boolean =>
+    diff.globalSkillXpPct !== 0 ||
+    diff.nonCombatSkillXpPct !== 0 ||
+    diff.globalIntervalPct !== 0 ||
+    (diff.skillXpBonusPct[skillId] ?? 0) !== 0 ||
+    (diff.skillIntervalBonusPct[skillId] ?? 0) !== 0 ||
+    (diff.skillFlatIntervalMs[skillId] ?? 0) !== 0 ||
+    (skillId === "melvorD:Woodcutting" && diff.multiTreeBonus !== 0) ||
+    (skillId === "melvorD:Farming" &&
+      (diff.farmingYieldBonusPct !== 0 ||
+        diff.globalDoublingPct !== 0 ||
+        (diff.skillDoublingBonusPct[skillId] ?? 0) !== 0)) ||
+    (skillId === "melvorD:Cooking" && (diff.successfulCookChancePct ?? 0) !== 0) ||
+    (skillId === "melvorD:Mining" &&
+      ((diff.miningNodeRespawnIntervalPct ?? 0) !== 0 ||
+        (diff.flatMiningNodeHp ?? 0) !== 0 ||
+        Object.keys(diff.noMiningNodeDamageBonusByCategory).length > 0)) ||
+    (skillId === "melvorD:Thieving" &&
+      (diff.thievingStealthBonus !== 0 || (diff.thievingStunIntervalPct ?? 0) !== 0));
+
+  for (const skill of Object.values(snapshot.skills)) {
+    if (skill.isCombat) continue;
+    const isExcluded = excl === "all" || (excl instanceof Set && excl.has(skill.id));
+    if (
+      reuse &&
+      (isExcluded || !diffTouchesSkillLeveling(skill.id)) &&
+      reuse.baselineSkillBySkill[skill.id] !== undefined
+    ) {
+      const actH = reuse.baselineSkillBySkill[skill.id]!;
+      const wallH = reuse.baselineWallBySkill[skill.id] ?? 0;
+      nonCombatSkillActiveHours += actH;
+      maxWallHours = Math.max(maxWallHours, wallH);
+      skillHoursMap[skill.id] = actH;
+      baselineSkillBySkill[skill.id] = actH;
+      baselineWallBySkill[skill.id] = wallH;
+      continue;
+    }
+    const res = estimateSingleNonCombatSkillHours(
+      snapshot,
+      skill,
+      mods,
+      BASE_GAME_SKILL_CAP,
+      config.dailyUptimeHours
+    );
+    nonCombatSkillActiveHours += res.activeHours;
+    maxWallHours = Math.max(maxWallHours, res.wallHours);
+    skillHoursMap[skill.id] = (skillHoursMap[skill.id] ?? 0) + res.activeHours;
+    baselineSkillBySkill[skill.id] = res.activeHours;
+    baselineWallBySkill[skill.id] = res.wallHours;
+  }
+
+  const combatExcluded =
+    excl === "all" ||
+    (excl instanceof Set && [...excl].some((id) => Boolean(snapshot.skills[id]?.isCombat)));
+  const affectsCombat =
+    diff.combatDpsBoostPct !== 0 ||
+    diff.flatAttackIntervalMs !== 0 ||
+    (diff.attackIntervalPct ?? 0) !== 0 ||
+    (diff.damageReductionPct ?? 0) !== 0 ||
+    (diff.monsterRespawnMs ?? 0) !== 0 ||
+    (diff.slayerAreaNegationFlat ?? 0) !== 0 ||
+    (diff.damageDealtToSlayerTasksPct ?? 0) !== 0 ||
+    Boolean(diff.diamondLuckActive) ||
+    diff.autoEatBonusPct !== 0 ||
+    diff.hasSlayerBypass ||
+    diff.combatAccuracyPct !== 0 ||
+    diff.combatMinHitFromMaxPct !== 0 ||
+    diff.meleeAccuracyPct !== 0 ||
+    diff.meleeMaxHitPct !== 0 ||
+    diff.rangedAccuracyPct !== 0 ||
+    diff.rangedMaxHitPct !== 0 ||
+    diff.magicAccuracyPct !== 0 ||
+    diff.magicMaxHitPct !== 0 ||
+    diff.slayerAreaDamagePct !== 0 ||
+    diff.combatReflectPct !== 0 ||
+    (diff.flatMeleeStrengthBonus ?? 0) !== 0 ||
+    (diff.flatRangedStrengthBonus ?? 0) !== 0 ||
+    (diff.flatMagicDamageBonus ?? 0) !== 0 ||
+    (diff.lifestealPct ?? 0) !== 0 ||
+    Object.keys(diff.flatHiddenSkillLevel ?? {}).length > 0;
+  const affectsCombatUpkeepOrXp =
+    diff.slayerCoinGainPct !== 0 ||
+    diff.prayerPointPreservationPct !== 0 ||
+    (diff.flatPrayerCost ?? 0) !== 0 ||
+    (diff.prayerPointCostPct ?? 0) !== 0 ||
+    (diff.runePreservationPct ?? 0) !== 0 ||
+    (diff.ammoPreservationPct ?? 0) !== 0 ||
+    diff.elementalRuneChancePct !== 0 ||
+    (diff.successfulCookChancePct ?? 0) !== 0 ||
+    (diff.perfectCookChancePct ?? 0) !== 0 ||
+    diff.magicDoubleRuneProvision ||
+    diff.foodSavingPct !== 0 ||
+    diff.globalDoublingPct !== 0 ||
+    (diff.skillDoublingBonusPct["melvorD:Cooking"] ?? 0) !== 0 ||
+    (diff.skillDoublingBonusPct["melvorD:Runecrafting"] ?? 0) !== 0 ||
+    (diff.skillFlatAdditionalPrimaryQty["melvorD:Runecrafting"] ?? 0) !== 0 ||
+    (!combatExcluded &&
+      (diff.globalSkillXpPct !== 0 ||
+        Object.keys(diff.skillXpBonusPct).some((id) => Boolean(snapshot.skills[id]?.isCombat))));
+
+  let totalMasteryActive = 0;
+  const masteryRemainingBySkill: Record<string, number> = {};
+  const levelingHoursBySkill: Record<string, number> = {};
+  for (const skill of Object.values(snapshot.skills)) {
+    levelingHoursBySkill[skill.id] = skill.isCombat ? 0 : (skillHoursMap[skill.id] ?? 0);
+  }
+  const touchesUnitHours =
+    diff.globalDoublingPct !== 0 ||
+    diff.globalPreservationPct !== 0 ||
+    diff.globalIntervalPct !== 0 ||
+    diff.smithingCoalCostPct !== 0 ||
+    Object.keys(diff.skillIntervalBonusPct).length > 0 ||
+    Object.keys(diff.skillFlatIntervalMs).length > 0 ||
+    Object.keys(diff.skillDoublingBonusPct).length > 0 ||
+    Object.keys(diff.skillPreservationBonusPct).length > 0 ||
+    Object.keys(diff.skillDoubleItemsFlag).length > 0 ||
+    Object.keys(diff.skillAdditionalProductPct).length > 0 ||
+    Object.keys(diff.skillFlatBasePrimaryQty).length > 0 ||
+    Object.keys(diff.skillFlatAdditionalPrimaryQty).length > 0 ||
+    Object.keys(diff.noMiningNodeDamageBonusByCategory).length > 0 ||
+    diff.farmingYieldBonusPct !== 0 ||
+    diff.currencyGainPct !== 0 ||
+    (diff.townshipBuildingCostPct ?? 0) !== 0 ||
+    diff.thievingGpGainPct !== 0 ||
+    diff.agilityGpGainPct !== 0 ||
+    (diff.miningNodeRespawnIntervalPct ?? 0) !== 0 ||
+    (diff.flatMiningNodeHp ?? 0) !== 0 ||
+    (diff.thievingStunIntervalPct ?? 0) !== 0 ||
+    (diff.unlockedSynergyKeys?.size ?? 0) > 0;
+  const gpRateForUnits =
+    reuse && !touchesUnitHours
+      ? reuse.gpPerHour
+      : estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" }).activeGpPerHour;
+  const unitHours =
+    reuse && !touchesUnitHours ? reuse.unitHours : computeItemUnitHours(snapshot, mods, gpRateForUnits);
+  const allocation = reuse?.allocation ?? buildBankAllocations(snapshot, mods, unitHours, "longTerm");
+  const sim = simulateAllMastery({
+    snapshot,
+    mods,
+    unitHours,
+    allocation,
+    levelingHoursBySkill,
+    dailyUptimeHours: config.dailyUptimeHours,
+    reuse: reuse?.sim,
+    affected: reuse ? affectedMasterySkills(diff, snapshot) : undefined,
+  });
+  const masteryPlans: SkillMasteryPlan[] = [];
+  for (const [skillId, res] of sim.results) {
+    const resHours = res.residualActiveHours + res.residualGatherHours;
+    totalMasteryActive += resHours;
+    maxWallHours = Math.max(maxWallHours, res.residualWallHours);
+    masteryRemainingBySkill[skillId] = resHours;
+    skillHoursMap[skillId] = (skillHoursMap[skillId] ?? 0) + resHours;
+    if (res.plan.remainingActionsCount > 0) masteryPlans.push(res.plan);
+  }
+  masteryPlans.sort(
+    (a, b) =>
+      b.totalActiveHours + b.totalGatherHours + b.totalWallHours -
+      (a.totalActiveHours + a.totalGatherHours + a.totalWallHours)
+  );
+
+  const affectsItems =
+    affectsCombat ||
+    diff.globalDoublingPct !== 0 ||
+    diff.offItemChancePct !== 0 ||
+    (diff.combatLootDoublingPct ?? 0) !== 0 ||
+    (diff.thievingAreaUniquePct ?? 0) !== 0 ||
+    (diff.thievingStunIntervalPct ?? 0) !== 0 ||
+    (diff.unlockedSynergyKeys?.size ?? 0) > 0 ||
+    diff.thievingStealthBonus !== 0 ||
+    diff.fishingSpecialBonusPct !== 0 ||
+    diff.currencyGainPct !== 0 ||
+    (diff.townshipBuildingCostPct ?? 0) !== 0 ||
+    diff.slayerCoinGainPct !== 0 ||
+    diff.agilityGpGainPct !== 0 ||
+    diff.combatGpGainPct !== 0 ||
+    diff.miningGemChanceBonusPct !== 0 ||
+    diff.firemakingDiamondChancePct !== 0 ||
+    diff.thievingGpGainPct !== 0 ||
+    diff.miningBonusCoal !== 0 ||
+    diff.smithingCoalCostPct !== 0 ||
+    diff.magicDoubleRuneProvision ||
+    Object.keys(diff.skillAdditionalProductPct).length > 0 ||
+    Object.keys(diff.skillFlatBasePrimaryQty).length > 0 ||
+    Object.keys(diff.skillFlatAdditionalPrimaryQty).length > 0 ||
+    Object.keys(diff.skillDoublingBonusPct).length > 0 ||
+    Object.keys(diff.skillDoubleItemsFlag).length > 0 ||
+    !reuse ||
+    Object.keys(masteryRemainingBySkill).some(
+      (id) => (masteryRemainingBySkill[id]! > 1.5) !== ((reuse.masteryRemainingBySkill[id] ?? 0) > 1.5)
+    );
+
+  // Accumulate Monster, Dungeon, Item-drop, and Pet combat XP/consumables first so residual
+  // Lv->99 Combat skills avoid double-counting.
+  let monstersHours: number;
+  let itemsRng: RngRangeHours;
+  let gpPerHour: number;
+  let gpEconomy: GpEconomySummary;
+  let scEconomy: ScEconomySummary;
+  let combatPetsRng: RngRangeHours;
+  let combatGrindCredit: CombatGrindCredit;
+  let combatSim: CombatCompletionSimulation;
+  let preliminaryPassiveGp = 0;
+  let dungeonClearsCredited: Record<string, number> = {};
+  let slayerAreaKillsCredited: Record<string, number> = {};
+  let combatPetRows: PetRow[] = [];
+
+  if (reuse && !affectsCombat && !affectsItems && !affectsCombatUpkeepOrXp) {
+    monstersHours = reuse.monstersHours;
+    itemsRng = reuse.itemsRng;
+    preliminaryPassiveGp = reuse.preliminaryPassiveGp;
+    gpPerHour = reuse.gpPerHour;
+    gpEconomy = reuse.gpEconomy;
+    scEconomy = reuse.scEconomy;
+    combatPetsRng = reuse.combatPetsRng;
+    combatGrindCredit = reuse.combatGrindCredit;
+    combatSim = reuse.combatSim;
+    dungeonClearsCredited = reuse.dungeonClearsCredited ?? {};
+    slayerAreaKillsCredited = reuse.slayerAreaKillsCredited ?? {};
+    combatPetRows = reuse.combatPetRows ?? [];
+  } else {
+    combatGrindCredit = emptyCombatGrindCredit();
+    monstersHours =
+      reuse && !affectsCombat
+        ? reuse.monstersHours
+        : estimateRemainingMonstersHours(snapshot, mods, config.allowManualBossClears, combatGrindCredit);
+
+    const scHr =
+      reuse && !affectsCombat && diff.slayerCoinGainPct === 0
+        ? reuse.scEconomy.slayerCoinsPerHour
+        : estimateSlayerCoinsPerHour(
+            snapshot,
+            mods,
+            snapshot.skills["melvorD:Slayer"]?.level ?? 1
+          ).slayerCoinsPerHour;
+
+    const preliminaryCredits = computePassiveDoublingCredits({
+      snapshot,
+      mods,
+      sim,
+      unitHours,
+      skillHoursMap,
+      combatSkillHours: reuse?.baselineCombatSkillHours ?? 0,
+      monstersHours,
+    });
+    preliminaryPassiveGp = preliminaryCredits.passiveGpEarned;
+    const estCombatForSignet = reuse
+      ? reuse.baselineCombatSkillHours + monstersHours + reuse.combatPetsRng.expectedHours
+      : monstersHours;
+    const itemsRes = estimateItemsAndEconomy({
+      snapshot,
+      mods,
+      allowManualBossClears: config.allowManualBossClears,
+      masteryRemainingBySkill,
+      passiveGpEarned: preliminaryCredits.passiveGpEarned,
+      slayerCoinsPerHour: scHr,
+      remainingMonstersHours: monstersHours,
+      estimatedTotalCombatHours: estCombatForSignet,
+    });
+    itemsRng = itemsRes.itemsRng;
+    gpPerHour = itemsRes.gpEconomy.activeGpPerHour;
+    gpEconomy = itemsRes.gpEconomy;
+    scEconomy = itemsRes.scEconomy;
+    dungeonClearsCredited = itemsRes.dungeonClearsCredited;
+    slayerAreaKillsCredited = itemsRes.slayerAreaKillsCredited;
+    addGrindCredit(
+      combatGrindCredit,
+      itemsRes.grindCredit.earnedXp,
+      1,
+      itemsRes.grindCredit.foodHpUsed,
+      itemsRes.grindCredit.prayerPointsUsed,
+      itemsRes.grindCredit.runesUsed
+    );
+    const reuseCombatPets = reuse && !affectsCombat && (diff.combatLootDoublingPct ?? 0) === 0;
+    if (reuseCombatPets) {
+      combatPetsRng = reuse.combatPetsRng;
+      combatPetRows = reuse.combatPetRows ?? [];
+    } else {
+      const combatPetsRes = simulateCombatPets({
+        snapshot,
+        mods,
+        allowManualBossClears: config.allowManualBossClears,
+        dungeonClearsCredited: itemsRes.dungeonClearsCredited,
+        slayerAreaKillsCredited: itemsRes.slayerAreaKillsCredited,
+        grindCredit: combatGrindCredit,
+      });
+      combatPetsRng = combatPetsRes;
+      combatPetRows = combatPetsRes.rows;
+    }
+
+    combatSim =
+      reuse && !affectsCombat && !affectsCombatUpkeepOrXp
+        ? reuse.combatSim
+        : simulateCombatCompletion({ snapshot, mods, grindCredit: combatGrindCredit });
+  }
+
+  // Excluded combat skills drop their own residual leveling from the patched total: reaching them is already
+  // priced into the unlock's acquisition hours. `all` keeps the untouched baseline (no leveling speedup at all).
+  let combatSkillHours = combatSim.combatSkillsHours;
+  if (combatExcluded) {
+    if (excl === "all") {
+      combatSkillHours = reuse?.baselineCombatSkillHours ?? combatSim.combatSkillsHours;
+    } else if (excl instanceof Set) {
+      let excludedResidual = 0;
+      for (const id of excl) {
+        if (snapshot.skills[id]?.isCombat) excludedResidual += combatSim.bySkillHours[id] ?? 0;
+      }
+      combatSkillHours = Math.max(0, combatSkillHours - excludedResidual);
+    }
+  }
+  const totalSkillActive = nonCombatSkillActiveHours + combatSkillHours;
+
+  // Populate combat skill hours (Lv 1->99 training + dungeon/monster/item/pet combat grinds)
+  // so all 8 Combat Skill Pets and all 10 Combat Summoning Marks receive real overlap.
+  const fullSkillHoursMap: Record<string, number> = { ...skillHoursMap };
+  const extraCombatGrindHours = monstersHours + combatPetsRng.expectedHours;
+  const totalCombatAllHours = combatSkillHours + extraCombatGrindHours;
+  for (const [sid, hrs] of Object.entries(combatSim.bySkillHours)) {
+    fullSkillHoursMap[sid] = (fullSkillHoursMap[sid] ?? 0) + hrs;
+  }
+  if (extraCombatGrindHours > 0) {
+    // Dungeon/stronghold/monster combat grinds roll Hitpoints, Prayer, and the combat style skills.
+    fullSkillHoursMap["melvorD:Hitpoints"] = (fullSkillHoursMap["melvorD:Hitpoints"] ?? 0) + totalCombatAllHours;
+    fullSkillHoursMap["melvorD:Prayer"] = (fullSkillHoursMap["melvorD:Prayer"] ?? 0) + totalCombatAllHours * 0.75;
+    fullSkillHoursMap["melvorD:Attack"] = (fullSkillHoursMap["melvorD:Attack"] ?? 0) + extraCombatGrindHours * 0.12;
+    fullSkillHoursMap["melvorD:Strength"] = (fullSkillHoursMap["melvorD:Strength"] ?? 0) + extraCombatGrindHours * 0.18;
+    fullSkillHoursMap["melvorD:Defence"] = (fullSkillHoursMap["melvorD:Defence"] ?? 0) + extraCombatGrindHours * 0.1;
+    fullSkillHoursMap["melvorD:Ranged"] = (fullSkillHoursMap["melvorD:Ranged"] ?? 0) + extraCombatGrindHours * 0.3;
+    fullSkillHoursMap["melvorD:Magic"] = (fullSkillHoursMap["melvorD:Magic"] ?? 0) + extraCombatGrindHours * 0.3;
+  } else if (combatSkillHours > 0) {
+    fullSkillHoursMap["melvorD:Hitpoints"] = Math.max(
+      fullSkillHoursMap["melvorD:Hitpoints"] ?? 0,
+      combatSkillHours
+    );
+    fullSkillHoursMap["melvorD:Prayer"] = Math.max(
+      fullSkillHoursMap["melvorD:Prayer"] ?? 0,
+      combatSkillHours * 0.75
+    );
+  }
+  const nonCombatPets = simulateNonCombatPets({
+    snapshot,
+    mods,
+    skillTotalHoursBySkill: fullSkillHoursMap,
+    totalActiveRunHours:
+      totalSkillActive +
+      totalMasteryActive +
+      itemsRng.expectedHours +
+      monstersHours +
+      combatPetsRng.expectedHours,
+  });
+  const petRows: PetRow[] = [...combatPetRows, ...nonCombatPets.rows];
+  const petsRes = {
+    activeRng: sumRngHours([combatPetsRng, nonCombatPets.activeRng]),
+    wallHours: nonCombatPets.wallHours,
+  };
+  maxWallHours = Math.max(maxWallHours, petsRes.wallHours);
+
+  const credits = computePassiveDoublingCredits({
+    snapshot,
+    mods,
+    sim,
+    unitHours,
+    skillHoursMap,
+    combatSkillHours,
+    monstersHours,
+  });
+  const passiveGpDelta = Math.max(0, credits.passiveGpEarned - preliminaryPassiveGp);
+  if (passiveGpDelta > 0 && gpPerHour > 0 && gpEconomy.activeGpFarmHours > 0) {
+    // Clamp GP reduction to actual active GP farming hours so GP-surplus accounts never subtract from RNG item drops.
+    const gpHourReduction = Math.min(gpEconomy.activeGpFarmHours, passiveGpDelta / gpPerHour);
+    itemsRng = {
+      expectedHours: Math.max(0, itemsRng.expectedHours - gpHourReduction),
+      p50Hours: Math.max(0, itemsRng.p50Hours - gpHourReduction),
+      p90Hours: Math.max(0, itemsRng.p90Hours - gpHourReduction),
+    };
+  }
+  totalMasteryActive =
+    Math.max(0, totalMasteryActive - credits.thievSupplySavedHours) + combatSim.upkeepHours;
+
+  const uptimeScale = 24 / Math.max(1, Math.min(24, config.dailyUptimeHours));
+  const scaledActive =
+    (totalSkillActive +
+      totalMasteryActive +
+      itemsRng.expectedHours +
+      monstersHours +
+      petsRes.activeRng.expectedHours) *
+    uptimeScale;
+  const scaledWall = maxWallHours;
+  const totalExpectedHours = Math.max(scaledActive, scaledWall);
+
+  const combinedRng = sumRngHours([itemsRng, petsRes.activeRng]);
+  const deterministicBase =
+    (totalSkillActive + totalMasteryActive + monstersHours) * uptimeScale;
+
+  const categories: CategoryEstimate[] = [
+    {
+      key: "skills",
+      label: "Skills (Lv 99)",
+      current: snapshot.currentProgress.skillLevelsCurrent,
+      maximum: snapshot.currentProgress.skillLevelsMax,
+      remainingActiveHours: totalSkillActive * uptimeScale,
+      remainingWallHours: 0,
+    },
+    {
+      key: "mastery",
+      label: "Mastery (All 99)",
+      current: snapshot.currentProgress.masteryCurrent,
+      maximum: snapshot.currentProgress.masteryMax,
+      remainingActiveHours: totalMasteryActive * uptimeScale,
+      remainingWallHours: 0,
+    },
+    {
+      key: "items",
+      label: "Items",
+      current: snapshot.currentProgress.itemsCurrent,
+      maximum: snapshot.currentProgress.itemsMax,
+      remainingActiveHours: itemsRng.expectedHours * uptimeScale,
+      remainingWallHours: 0,
+    },
+    {
+      key: "monsters",
+      label: "Monsters",
+      current: snapshot.currentProgress.monstersCurrent,
+      maximum: snapshot.currentProgress.monstersMax,
+      remainingActiveHours: monstersHours * uptimeScale,
+      remainingWallHours: 0,
+    },
+    {
+      key: "pets",
+      label: "Pets",
+      current: snapshot.currentProgress.petsCurrent,
+      maximum: snapshot.currentProgress.petsMax,
+      remainingActiveHours: petsRes.activeRng.expectedHours * uptimeScale,
+      remainingWallHours: petsRes.wallHours,
+    },
+  ];
+
+  return {
+    reuseContext: {
+      mods,
+      sim,
+      unitHours,
+      allocation,
+      itemsRng,
+      preliminaryPassiveGp,
+      gpPerHour,
+      gpEconomy,
+      scEconomy,
+      monstersHours,
+      combatPetsRng,
+      combatSim,
+      combatGrindCredit,
+      dungeonClearsCredited,
+      slayerAreaKillsCredited,
+      combatPetRows,
+      petRows,
+      masteryRemainingBySkill,
+      baselineSkillBySkill,
+      baselineWallBySkill,
+      baselineCombatSkillHours: combatSkillHours,
+    },
+    masteryPlans,
+    categories,
+    totalActiveHours: scaledActive,
+    totalWallHours: scaledWall,
+    totalExpectedHours,
+    rngRange: {
+      expectedHours: totalExpectedHours,
+      p50Hours: Math.max(scaledWall, deterministicBase + combinedRng.p50Hours * uptimeScale),
+      p90Hours: Math.max(scaledWall, deterministicBase + combinedRng.p90Hours * uptimeScale),
+    },
+  };
+}
+
+function serializeSimModifiers(mods: SimModifiers): string {
+  const parts: string[] = [];
+  for (const key of Object.keys(mods).sort()) {
+    const val = (mods as unknown as Record<string, unknown>)[key];
+    if (val === undefined || val === 0 || val === false) continue;
+    if (val instanceof Set) {
+      if (val.size === 0) continue;
+      parts.push(`${key}=[${[...val].sort().join(",")}]`);
+    } else if (typeof val === "object" && val !== null) {
+      const entries = Object.entries(val as Record<string, unknown>)
+        .filter(([, v]) => v !== undefined && v !== 0 && v !== false)
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+      if (entries.length === 0) continue;
+      parts.push(`${key}={${entries.map(([k, v]) => `${k}:${String(v)}`).join(",")}}`);
+    } else {
+      parts.push(`${key}=${String(val)}`);
+    }
+  }
+  return parts.join(";");
+}
+
+export interface CompletionPlanJob {
+  /** Stage-1 baseline plan ready immediately (categories, mastery plans; `unlocksPending` may be `true`). */
+  initialPlan: CompletionEstimatePlan;
+  /** Runs up to `budgetMs` of incremental unlock evaluation; returns `true` when finished. */
+  stepBatch: (budgetMs?: number) => boolean;
+  /** Finalizes the full `CompletionEstimatePlan` with `unlocksPending: false`. */
+  finalize: () => CompletionEstimatePlan;
+}
+
+/**
+ * Starts a two-stage Base Game Cape of Completion estimate job so UI callers can render the
+ * fast baseline immediately and spread unlock candidate simulations across async frame slices.
+ */
+export function createCompletionPlanJob(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig
+): CompletionPlanJob {
+  const progressPercent = snapshot.currentProgress.totalPercent;
+  const isComplete = progressPercent >= 100;
+
+  if (isComplete) {
+    const completePlan: CompletionEstimatePlan = {
+      computedAt: Date.now(),
+      gamemodeName: snapshot.gamemodeName,
+      isSupportedMode: snapshot.isSupportedMode,
+      unsupportedReason: snapshot.unsupportedReason,
+      progressPercent: 100,
+      isComplete: true,
+      unlocksPending: false,
+      totalExpectedHours: 0,
+      totalActiveHours: 0,
+      totalConcurrentWallHours: 0,
+      rngRange: { expectedHours: 0, p50Hours: 0, p90Hours: 0 },
+      categories: [
+        { key: "skills", label: "Skills (Lv 99)", current: snapshot.currentProgress.skillLevelsCurrent, maximum: snapshot.currentProgress.skillLevelsMax, remainingActiveHours: 0, remainingWallHours: 0 },
+        { key: "mastery", label: "Mastery (All 99)", current: snapshot.currentProgress.masteryCurrent, maximum: snapshot.currentProgress.masteryMax, remainingActiveHours: 0, remainingWallHours: 0 },
+        { key: "items", label: "Items", current: snapshot.currentProgress.itemsCurrent, maximum: snapshot.currentProgress.itemsMax, remainingActiveHours: 0, remainingWallHours: 0 },
+        { key: "monsters", label: "Monsters", current: snapshot.currentProgress.monstersCurrent, maximum: snapshot.currentProgress.monstersMax, remainingActiveHours: 0, remainingWallHours: 0 },
+        { key: "pets", label: "Pets", current: snapshot.currentProgress.petsCurrent, maximum: snapshot.currentProgress.petsMax, remainingActiveHours: 0, remainingWallHours: 0 },
+      ],
+      bestLongTermUnlock: null,
+      bestRoiUnlock: null,
+      runnerUpUnlocks: [],
+      skillMasteryPlans: [],
+      assumptionsNote:
+        snapshot.gp >= 200_000_000
+          ? "Base Game 100% complete — ready to buy Cape of Completion in the Shop."
+          : "Base Game 100% complete — save 200M GP to buy Cape of Completion in the Shop.",
+    };
+    return {
+      initialPlan: completePlan,
+      stepBatch: () => true,
+      finalize: () => completePlan,
+    };
+  }
+
+  const runStartMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const baseline = evaluateRemainingCompletion(snapshot, config, emptySimModifiers());
+  const baselineMs = Math.max(
+    0.5,
+    (typeof performance !== "undefined" ? performance.now() : Date.now()) - runStartMs
+  );
+  const fidelityMode = config.simulationFidelity ?? "auto";
+  const initialFidelityTier: "full" | "balanced" | "fast" =
+    fidelityMode === "full"
+      ? "full"
+      : fidelityMode === "fast"
+        ? "fast"
+        : baselineMs < 140
+          ? "full"
+          : baselineMs < 280
+            ? "balanced"
+            : "fast";
+  const softBudgetMs = fidelityMode === "full" ? Number.POSITIVE_INFINITY : fidelityMode === "fast" ? 250 : 800;
+  const hardCutoffMs = fidelityMode === "full" ? Number.POSITIVE_INFINITY : fidelityMode === "fast" ? 400 : 850;
+  const uptimeScale = 24 / Math.max(1, Math.min(24, config.dailyUptimeHours));
+  const baselineSkillTotal =
+    (Object.values(baseline.reuseContext.baselineSkillBySkill).reduce((a, b) => a + b, 0) +
+      baseline.reuseContext.baselineCombatSkillHours) *
+    uptimeScale;
+
+  const evalCache = new Map<string, number>();
+  const evaluator = createUnlockRecommendationEvaluator({
+    snapshot,
+    config,
+    baselineTotalExpectedHours: baseline.totalExpectedHours,
+    baselineSkillActiveTotalHours: baselineSkillTotal / uptimeScale,
+    baselineSkillHoursBySkill: baseline.reuseContext.baselineSkillBySkill,
+    baselineCombatSkillHours: baseline.reuseContext.baselineCombatSkillHours,
+    baselineMonstersHours: baseline.reuseContext.monstersHours,
+    baselineMasteryPlans: new Map(baseline.masteryPlans.map((p) => [p.skillId, p])),
+    baselineMasteryResidualBySkill: baseline.reuseContext.masteryRemainingBySkill,
+    unitHours: baseline.reuseContext.unitHours,
+    longAlloc: baseline.reuseContext.allocation,
+    gpPerHour: baseline.reuseContext.gpPerHour,
+    activeGpFarmHours: baseline.reuseContext.gpEconomy.activeGpFarmHours,
+    slayerCoinsPerHour: baseline.reuseContext.scEconomy.slayerCoinsPerHour,
+    roadmapOrder: config.roadmapOrder ?? "roi",
+    fidelityMode,
+    initialFidelityTier,
+    runStartMs,
+    softBudgetMs,
+    hardCutoffMs,
+    evaluatePatched: (mods) => {
+      const key = serializeSimModifiers(mods);
+      if (key.length === 0) return baseline.totalExpectedHours;
+      const hit = evalCache.get(key);
+      if (hit !== undefined) return hit;
+      const val = evaluateRemainingCompletion(snapshot, config, mods, baseline.reuseContext).totalExpectedHours;
+      evalCache.set(key, val);
+      return val;
+    },
+    evaluatePatchedWithReuse: (mods, stepReuse, deltaMods) => {
+      const key = serializeSimModifiers(mods);
+      if (key.length === 0) return baseline.totalExpectedHours;
+      const hit = evalCache.get(key);
+      if (hit !== undefined) return hit;
+      const val = evaluateRemainingCompletion(
+        snapshot,
+        config,
+        mods,
+        (stepReuse as EvalReuseContext | undefined) ?? baseline.reuseContext,
+        deltaMods
+      ).totalExpectedHours;
+      evalCache.set(key, val);
+      return val;
+    },
+    buildReuseContext: (mods) => evaluateRemainingCompletion(snapshot, config, mods).reuseContext,
+    isCombatGatedArrival: (skillId, targetLevel) =>
+      snapshot.skills[skillId]?.isCombat === true &&
+      combatSkillArrival(
+        baseline.reuseContext.combatSim,
+        snapshot,
+        skillId,
+        targetLevel ?? BASE_GAME_SKILL_CAP,
+        baseline.reuseContext.monstersHours + baseline.reuseContext.combatPetsRng.expectedHours
+      ).duringCombat,
+    estimateSkillHours: (skillId, targetLevel) => {
+      const sk = snapshot.skills[skillId];
+      if (!sk) return 0;
+      if (sk.isCombat) {
+        const creditedGrindHours =
+          baseline.reuseContext.monstersHours + baseline.reuseContext.combatPetsRng.expectedHours;
+        return combatSkillArrival(
+          baseline.reuseContext.combatSim,
+          snapshot,
+          skillId,
+          targetLevel ?? BASE_GAME_SKILL_CAP,
+          creditedGrindHours
+        ).hours;
+      }
+      return estimateSingleNonCombatSkillHours(
+        snapshot,
+        sk,
+        emptySimModifiers(),
+        targetLevel,
+        config.dailyUptimeHours
+      ).activeHours;
+    },
+    estimateDungeonHours: (dungeonId) =>
+      estimateDungeonClearSeconds(snapshot, dungeonId, emptySimModifiers(), config.allowManualBossClears) / 3600,
+    estimateMonsterSeconds: (monsterId) =>
+      estimateMonsterKillSeconds(snapshot, monsterId, emptySimModifiers(), config.allowManualBossClears),
+  });
+
+  const notes: string[] = [
+    `Assumes ${config.dailyUptimeHours}h/day progression with Farming & Township running concurrently.`,
+    config.allowManualBossClears
+      ? "Gatekeeper bosses allow manual clears below Auto-Eat DR."
+      : "Requires strict Auto-Eat idle-safe DR for all bosses.",
+  ];
+  if (snapshot.hasExpansionsActive) {
+    notes.push("Base Game scope excludes TotH/AoD/ItA completion entries.");
+  }
+  const assumptionsNote = notes.join(" ");
+
+  const mapLoadouts = (
+    source: CombatCompletionSimulation["ownedLoadouts"],
+    mode: "owned" | "milestone"
+  ): CombatLoadoutSummaryEntry[] =>
+    (["melee", "ranged", "magic"] as const).map((style) => {
+      const l = source[style];
+      return {
+        style,
+        mode,
+        weaponName: l.slots["melvorD:Weapon"]?.name ?? l.slots.Weapon?.name ?? "Unarmed",
+        slotCount: Object.keys(l.slots).length,
+        attackSpeedMs: l.attackSpeedMs,
+        maxHit: l.maxHit,
+        accuracyRating: l.accuracy,
+        damageReductionPct: l.damageReductionPct,
+        upkeepHours: Math.round(baseline.reuseContext.combatSim.upkeepHours * uptimeScale * 10) / 10,
+      };
+    });
+
+  const combatSummary: CombatEstimateSummary = {
+    ownedLoadouts: mapLoadouts(baseline.reuseContext.combatSim.ownedLoadouts, "owned"),
+    milestoneLoadouts: mapLoadouts(baseline.reuseContext.combatSim.milestoneLoadouts, "milestone"),
+    combatSkillsHours: baseline.reuseContext.baselineCombatSkillHours * uptimeScale,
+    slayerCoinsPerHour: baseline.reuseContext.combatSim.slayerCoinsPerHour,
+    upkeepHours: baseline.reuseContext.combatSim.upkeepHours * uptimeScale,
+  };
+
+  const gpEco = baseline.reuseContext.gpEconomy;
+  const scEco = baseline.reuseContext.scEconomy;
+  const economySummary: EconomyEstimateSummary = {
+    currentGp: snapshot.gp,
+    totalGpNeeded: gpEco.totalGpNeeded,
+    gpDeficit: gpEco.netGpToFarm,
+    bestGpMethodName: gpEco.bestMethodName,
+    activeGpPerHour: gpEco.activeGpPerHour,
+    passiveGpPerHour: gpEco.townshipPassiveGpPerHour,
+    gpGrindHours: gpEco.activeGpFarmHours * uptimeScale,
+    currentSlayerCoins: snapshot.slayerCoins,
+    slayerCoinsNeeded: scEco.totalScNeeded,
+    slayerCoinsDeficit: scEco.netScToFarm,
+    slayerCoinsPerHour: scEco.slayerCoinsPerHour,
+    scGrindHours: scEco.activeScFarmHours * uptimeScale,
+    ...(gpEco.townHallBreakEvenHours !== undefined
+      ? { townHallBreakEvenHours: gpEco.townHallBreakEvenHours }
+      : {}),
+  };
+
+  const combatSimRes = baseline.reuseContext.combatSim;
+  const combatGrindCreditRes = baseline.reuseContext.combatGrindCredit;
+  const combatXpDetail: NonNullable<CompletionEstimatePlan["combatXpDetail"]> = {
+    bySkillHours: { ...combatSimRes.bySkillHours },
+    remainingXpBySkill: { ...combatSimRes.remainingXpBySkill },
+    xpSegments: combatSimRes.xpSegments.map((seg) => ({ ...seg })),
+  };
+  const grindCreditDetail: NonNullable<CompletionEstimatePlan["grindCreditDetail"]> = {
+    dungeonClearsCredited: { ...baseline.reuseContext.dungeonClearsCredited },
+    slayerAreaKillsCredited: { ...baseline.reuseContext.slayerAreaKillsCredited },
+    grindCredit: {
+      earnedXp: { ...combatGrindCreditRes.earnedXp },
+      foodHpUsed: combatGrindCreditRes.foodHpUsed,
+      prayerPointsUsed: combatGrindCreditRes.prayerPointsUsed,
+      runesUsed: combatGrindCreditRes.runesUsed,
+    },
+  };
+  const petRows: NonNullable<CompletionEstimatePlan["petRows"]> = baseline.reuseContext.petRows.map((row) => ({
+    ...row,
+  }));
+  const itemDemandRows: NonNullable<CompletionEstimatePlan["itemDemandRows"]> = Object.values(
+    snapshot.items
+  )
+    .filter((item) => !item.discovered)
+    .map((item) => {
+      const src = item.sources[0];
+      return {
+        itemId: item.id,
+        itemName: item.name,
+        source: src ? `${src.kind}:${src.sourceId}` : "unknown",
+        hours: baseline.reuseContext.unitHours.get(item.id) ?? 0,
+      };
+    });
+  const monsterRows: NonNullable<CompletionEstimatePlan["monsterRows"]> = Object.values(
+    snapshot.monsters
+  )
+    .filter((m) => (m.killCount ?? 0) < 1)
+    .map((m) => ({
+      monsterId: m.id,
+      monsterName: m.name,
+      killsNeeded: Math.max(1, 1 - (m.killCount ?? 0)),
+      bestStyle: counterAttackStyle(m.attackType, snapshot.combat.attackType),
+    }));
+
+  const baseFields = {
+    gamemodeName: snapshot.gamemodeName,
+    isSupportedMode: snapshot.isSupportedMode,
+    unsupportedReason: snapshot.unsupportedReason,
+    progressPercent,
+    isComplete: false,
+    totalExpectedHours: baseline.totalExpectedHours,
+    totalActiveHours: baseline.totalActiveHours,
+    totalConcurrentWallHours: baseline.totalWallHours,
+    rngRange: baseline.rngRange,
+    categories: baseline.categories,
+    combatSummary,
+    economySummary,
+    skillMasteryPlans: baseline.masteryPlans,
+    assumptionsNote,
+    roadmapOrder: config.roadmapOrder ?? "roi",
+    combatXpDetail,
+    grindCreditDetail,
+    petRows,
+    itemDemandRows,
+    monsterRows,
+  };
+
+  const initialPlan: CompletionEstimatePlan = {
+    ...baseFields,
+    computedAt: Date.now(),
+    unlocksPending: true,
+    bestLongTermUnlock: null,
+    bestRoiUnlock: null,
+    runnerUpUnlocks: [],
+    unlockRoadmap: [],
+  };
+
+  let finalizedPlan: CompletionEstimatePlan | null = null;
+  return {
+    initialPlan,
+    stepBatch: (budgetMs = 12) => evaluator.stepBatch(budgetMs),
+    finalize: () => {
+      if (finalizedPlan) return finalizedPlan;
+      const recs = evaluator.finalize();
+      finalizedPlan = {
+        ...baseFields,
+        computedAt: Math.max(Date.now(), initialPlan.computedAt + 1),
+        unlocksPending: false,
+        bestLongTermUnlock: recs.bestLongTerm,
+        bestRoiUnlock: recs.bestRoi,
+        runnerUpUnlocks: recs.runnersUp,
+        unlockRoadmap: recs.unlockRoadmap,
+        fidelityTier: recs.fidelityTier,
+      };
+      return finalizedPlan;
+    },
+  };
+}
+
+/**
+ * Builds the complete progression-aware Base Game Cape of Completion estimate and unlock recommendations.
+ */
+export function buildCompletionEstimatePlan(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig
+): CompletionEstimatePlan {
+  const job = createCompletionPlanJob(snapshot, config);
+  job.stepBatch(Number.POSITIVE_INFINITY);
+  return job.finalize();
+}

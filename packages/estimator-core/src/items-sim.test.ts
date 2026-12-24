@@ -1,0 +1,550 @@
+import { describe, expect, it } from "vitest";
+import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
+import { emptySimModifiers } from "./mastery-sim.ts";
+import type { BaseItemSnapshot, CompletionSnapshot, SkillSnapshot } from "./types.ts";
+
+function makeSkill(id: string, name: string, level: number, xp: number): SkillSnapshot {
+  return {
+    id,
+    name,
+    level,
+    virtualLevel: level,
+    xp,
+    unlocked: true,
+    isCombat: false,
+    hasMastery: true,
+    masteryPoolXp: 0,
+    baseMasteryPoolCap: 4_500_000,
+    effectiveMasteryPoolCap: 4_500_000,
+    masteryActions: [],
+    xpModPct: 0,
+    masteryXpModPct: 0,
+    intervalModPct: 0,
+    flatIntervalModMs: 0,
+    preservationPct: 0,
+    preservationCapPct: 80,
+    doublingPct: 0,
+    flatPrimaryQty: 0,
+    primaryQtyPct: 0,
+    petLocationChancePct: 0,
+    realmTotalMasteryActions: 9,
+    realmUnlockedMasteryActions: 9,
+    realmCurrentMasteryLevels: 200,
+    masteryTokenChancePct: 0.05,
+  };
+}
+
+function makeItem(id: string, sources: BaseItemSnapshot["sources"] = [], bankQty = 0, discovered = false): BaseItemSnapshot {
+  return {
+    id,
+    name: id,
+    discovered,
+    bankQty,
+    equipped: false,
+    sellsForGp: 100,
+    type: "Misc",
+    category: "Misc",
+    sources,
+  };
+}
+
+function makeSnapshot(items: Record<string, BaseItemSnapshot>, overrides: Partial<CompletionSnapshot> = {}): CompletionSnapshot {
+  return {
+    gamemodeId: "melvorD:Standard",
+    gamemodeName: "Standard",
+    isHardcore: false,
+    isSupportedMode: true,
+    hasExpansionsActive: false,
+    gp: 200_000_000,
+    slayerCoins: 0,
+    combat: {
+      maxHitpoints: 990,
+      autoEatThresholdPct: 40,
+      autoEatEfficiencyPct: 100,
+      damageReductionPct: 40,
+      attackIntervalMs: 2400,
+      attackType: "melee",
+      accuracy: 25_000,
+      minHit: 100,
+      maxHit: 400,
+      evasionMelee: 15_000,
+      evasionRanged: 15_000,
+      evasionMagic: 15_000,
+      monsterRespawnMs: 3000,
+      hasSlayerBypass: false,
+      slayerAreaNegation: 0,
+    },
+    skills: {
+      "melvorD:Woodcutting": makeSkill("melvorD:Woodcutting", "Woodcutting", 99, 13_500_000),
+      "melvorD:Mining": makeSkill("melvorD:Mining", "Mining", 99, 13_500_000),
+      "melvorD:Smithing": makeSkill("melvorD:Smithing", "Smithing", 99, 13_500_000),
+      "melvorD:Fletching": makeSkill("melvorD:Fletching", "Fletching", 99, 13_500_000),
+      "melvorD:Fishing": makeSkill("melvorD:Fishing", "Fishing", 99, 13_500_000),
+      "melvorD:Herblore": makeSkill("melvorD:Herblore", "Herblore", 99, 13_500_000),
+    },
+    items,
+    monsters: {
+      "melvorD:Golbin": {
+        id: "melvorD:Golbin",
+        name: "Golbin",
+        combatLevel: 5,
+        killCount: 10,
+        isBoss: false,
+        maxHitpoints: 50,
+        attackType: "melee",
+        maxHit: 10,
+        attackIntervalMs: 2400,
+        evasionMelee: 100,
+        evasionRanged: 100,
+        evasionMagic: 100,
+        accuracy: 100,
+        damageReductionPct: 0,
+        slayerLevelReq: 0,
+        inSlayerArea: false,
+        dropItems: [],
+      },
+    },
+    dungeons: {},
+    pets: {},
+    shopPurchasedIds: [],
+    agilityBuiltObstacleIds: [],
+    astrologyPurchasedLevels: {},
+    summoningMarkCounts: {},
+    townshipTasksCompleted: 0,
+    townshipBuildingCount: 0,
+    farmingPlotCount: 3,
+    globalModifiers: {
+      halveSkillInterval: false,
+      halveSkillXp: false,
+      halveMasteryXp: false,
+      globalDoublingPct: 0,
+      offItemChancePct: 0,
+      combatLootDoublingPct: 0,
+      currencyGainPct: 0,
+      allowSignetDrops: false,
+      woodcuttingTreeLimit: 1,
+      cannotFishJunk: false,
+      fishingSpecialShiftPct: 0,
+      fishingExtraSpecialPct: 0,
+      thievingStealth: 0,
+      thievingStunIntervalPct: 0,
+      thievingAreaUniquePct: 0,
+      flatMiningNodeHp: 0,
+      noMiningNodeDamagePct: 0,
+    },
+    currentProgress: {
+      skillLevelsCurrent: 2200,
+      skillLevelsMax: 2376,
+      masteryCurrent: 40_000,
+      masteryMax: 55_044,
+      itemsCurrent: 1200,
+      itemsMax: 1281,
+      monstersCurrent: 161,
+      monstersMax: 161,
+      petsCurrent: 56,
+      petsMax: 56,
+      totalPercent: 95,
+    },
+    ...overrides,
+  };
+}
+
+describe("items-sim", () => {
+  it("selects fastest source instead of first-listed rare monster or chest drop", () => {
+    const slowMonsterFirst = makeSnapshot({
+      "melvorD:Steel_Bar": makeItem("melvorD:Steel_Bar", [
+        { kind: "monster", sourceId: "melvorD:Golbin", sourceName: "Golbin", probability: 0.001, quantity: 1 },
+        { kind: "skill", sourceId: "melvorD:Smithing", sourceName: "Smithing: Steel Bar", probability: 1, quantity: 1 },
+      ]),
+    });
+    const res = estimateItemsAndEconomy({
+      snapshot: slowMonsterFirst,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: { "melvorD:Smithing": 10 },
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    });
+    // Smithing mastery covers it directly (~0.015h) instead of ~1.0h+ Golbin rare drop grind.
+    expect(res.itemsRng.expectedHours).toBeLessThan(0.1);
+  });
+
+  it("accounts for banked ingredients in Item Upgrades and distinguishes Herblore Tier I-III past Mastery 90", () => {
+    const withEmptyBank = makeSnapshot({
+      "melvorD:Ancient_Claw": makeItem("melvorD:Ancient_Claw", [
+        {
+          kind: "upgrade",
+          sourceId: "melvorD:Ancient_Claw_Fragment",
+          sourceName: "Upgrade",
+          probability: 1,
+          quantity: 1,
+          inputs: [{ itemId: "melvorD:Ancient_Claw_Fragment", quantity: 100 }],
+        },
+      ]),
+      "melvorD:Ancient_Claw_Fragment": makeItem(
+        "melvorD:Ancient_Claw_Fragment",
+        [{ kind: "monster", sourceId: "melvorD:Golbin", sourceName: "Golbin", probability: 0.02, quantity: 1 }],
+        0,
+        true
+      ),
+    });
+    const with90Fragments = makeSnapshot({
+      ...withEmptyBank.items,
+      "melvorD:Ancient_Claw_Fragment": makeItem(
+        "melvorD:Ancient_Claw_Fragment",
+        [{ kind: "monster", sourceId: "melvorD:Golbin", sourceName: "Golbin", probability: 0.02, quantity: 1 }],
+        90,
+        true
+      ),
+    });
+
+    const hEmpty = estimateItemsAndEconomy({
+      snapshot: withEmptyBank,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: {},
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    }).itemsRng.expectedHours;
+    const hPartial = estimateItemsAndEconomy({
+      snapshot: with90Fragments,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: {},
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    }).itemsRng.expectedHours;
+    expect(hPartial).toBeLessThan(hEmpty * 0.2);
+
+    // Herblore Tier I-III locked past Mastery 90 requires Herblore Potion IV RNG rather than direct mastery.
+    const herbSnap = makeSnapshot({
+      "melvorF:Attack_Potion_I": makeItem("melvorF:Attack_Potion_I", [
+        { kind: "skill", sourceId: "melvorD:Herblore", sourceName: "Herblore: Attack Potion", probability: 0.06, quantity: 1 },
+      ]),
+    });
+    herbSnap.skills["melvorD:Herblore"]!.masteryActions = [
+      {
+        id: "melvorF:Attack_Potion",
+        name: "Attack Potion",
+        levelReq: 1,
+        masteryLevel: 95,
+        masteryXp: 9_000_000,
+        baseIntervalMs: 2000,
+        baseXp: 50,
+        potionIds: ["melvorF:Attack_Potion_I", "melvorF:Attack_Potion_II", "melvorF:Attack_Potion_III", "melvorF:Attack_Potion_IV"],
+        inputs: [],
+        productQty: 1,
+      },
+    ];
+    const hLocked = estimateItemsAndEconomy({
+      snapshot: herbSnap,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: { "melvorD:Herblore": 50 },
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    }).itemsRng.expectedHours;
+
+    herbSnap.skills["melvorD:Herblore"]!.masteryActions[0]!.masteryLevel = 1;
+    const hDirect = estimateItemsAndEconomy({
+      snapshot: herbSnap,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: { "melvorD:Herblore": 50 },
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    }).itemsRng.expectedHours;
+    expect(hLocked).toBeGreaterThan(hDirect);
+  });
+
+  it("derives dynamic GP/hr from progression methods and Township passive Town Halls", () => {
+    const early = makeSnapshot({}, { gp: 1_000_000 });
+    early.skills = { "melvorD:Mining": makeSkill("melvorD:Mining", "Mining", 40, 40_000) };
+    const earlyGp = estimateDynamicGpEconomy({ snapshot: early, mods: emptySimModifiers() });
+
+    const late = makeSnapshot({}, { gp: 1_000_000, townshipGpPerHour: 2_500_000 });
+    const lateGp = estimateDynamicGpEconomy({
+      snapshot: late,
+      mods: emptySimModifiers(),
+      estimatedActiveRunHours: 100,
+    });
+
+    expect(lateGp.activeGpPerHour).toBeGreaterThan(earlyGp.activeGpPerHour);
+    expect(lateGp.townshipPassiveGpPerHour).toBe(2_500_000);
+    expect(lateGp.netGpToFarm).toBeLessThan(earlyGp.netGpToFarm);
+  });
+
+  it("uses live skillCatalog fishingAreas and fishingSpecialWeights for special item RNG", () => {
+    const snap = makeSnapshot({
+      "melvorD:Ancient_Ring_Of_Mastery": {
+        id: "melvorD:Ancient_Ring_Of_Mastery",
+        name: "Ancient Ring of Mastery",
+        category: "Misc",
+        type: "Ring",
+        sellsForGp: 1000,
+        discovered: false,
+        bankQty: 0,
+        equipped: false,
+        sources: [],
+      },
+    });
+    const baseHours = estimateItemsAndEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: {},
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    }).itemsRng.expectedHours;
+
+    snap.skillCatalog = {
+      ...snap.skillCatalog!,
+      fishingAreas: [{ id: "melvorD:SecretArea", name: "Secret", isSecret: true, fishChance: 70, junkChance: 10, specialChance: 20, fishIds: [] }],
+      fishingSpecialWeights: [{ itemId: "melvorD:Ancient_Ring_Of_Mastery", weight: 1, totalWeight: 1000 }],
+    };
+    const boostedHours = estimateItemsAndEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: {},
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    }).itemsRng.expectedHours;
+
+    expect(boostedHours).toBeLessThan(baseHours);
+  });
+
+  it("simulates live Dragon Javelin, Fishing, Agility, and Township Town Hall GP rates", () => {
+    const snap = makeSnapshot(
+      {
+        "melvorD:Redwood_Logs": { ...makeItem("melvorD:Redwood_Logs"), sellsForGp: 50 },
+        "melvorD:Dragonite_Ore": { ...makeItem("melvorD:Dragonite_Ore"), sellsForGp: 100 },
+        "melvorD:Coal_Ore": { ...makeItem("melvorD:Coal_Ore"), sellsForGp: 20 },
+        "melvorD:Dragonite_Bar": { ...makeItem("melvorD:Dragonite_Bar"), sellsForGp: 300 },
+        "melvorD:Dragon_Javelin_Heads": { ...makeItem("melvorD:Dragon_Javelin_Heads"), sellsForGp: 400 },
+        "melvorF:Dragon_Javelin": { ...makeItem("melvorF:Dragon_Javelin"), sellsForGp: 650 },
+        "melvorD:Raw_Whale": { ...makeItem("melvorD:Raw_Whale"), sellsForGp: 750 },
+      },
+      {
+        gp: 0,
+        townshipPopulation: 10_000,
+        townHallCount: 0,
+        townshipCatalog: { townHallMaxUpgrades: 8, townHallGpCost: 50_000_000, incompleteTasksCount: 0 },
+        agilityCatalog: {
+          obstacles: [
+            {
+              id: "melvorF:CargoNet",
+              name: "Cargo Net",
+              category: 0,
+              level: 1,
+              baseIntervalMs: 3000,
+              baseXp: 10,
+              gpReward: 100,
+              liveGpCost: 0,
+              liveItemCosts: [],
+              modifiers: [],
+            },
+          ],
+          pillars: [],
+        },
+      }
+    );
+    snap.skills["melvorD:Agility"] = makeSkill("melvorD:Agility", "Agility", 99, 13_500_000);
+    snap.skills["melvorD:Township"] = makeSkill("melvorD:Township", "Township", 99, 13_500_000);
+    snap.skills["melvorD:Woodcutting"]!.masteryActions = [
+      { id: "melvorD:Redwood_Logs", name: "Redwood Logs", levelReq: 90, masteryLevel: 99, masteryXp: 14_000_000, baseIntervalMs: 15_000, baseXp: 180, productId: "melvorD:Redwood_Logs", productQty: 1, inputs: [] },
+    ];
+    snap.skills["melvorD:Mining"]!.masteryActions = [
+      { id: "melvorD:Dragonite_Ore", name: "Dragonite Ore", levelReq: 95, masteryLevel: 99, masteryXp: 14_000_000, baseIntervalMs: 3000, baseXp: 150, productId: "melvorD:Dragonite_Ore", productQty: 1, inputs: [] },
+      { id: "melvorD:Coal_Ore", name: "Coal Ore", levelReq: 30, masteryLevel: 99, masteryXp: 14_000_000, baseIntervalMs: 2500, baseXp: 50, productId: "melvorD:Coal_Ore", productQty: 1, inputs: [] },
+    ];
+    snap.skills["melvorD:Smithing"]!.masteryActions = [
+      { id: "melvorD:Dragonite_Bar", name: "Dragonite Bar", levelReq: 95, masteryLevel: 99, masteryXp: 14_000_000, baseIntervalMs: 2000, baseXp: 100, productId: "melvorD:Dragonite_Bar", productQty: 1, inputs: [{ itemId: "melvorD:Dragonite_Ore", quantity: 1 }, { itemId: "melvorD:Coal_Ore", quantity: 6 }] },
+      { id: "melvorD:Dragon_Javelin_Heads", name: "Dragon Javelin Heads", levelReq: 95, masteryLevel: 99, masteryXp: 14_000_000, baseIntervalMs: 2000, baseXp: 100, productId: "melvorD:Dragon_Javelin_Heads", productQty: 5, inputs: [{ itemId: "melvorD:Dragonite_Bar", quantity: 1 }] },
+    ];
+    snap.skills["melvorD:Fletching"]!.masteryActions = [
+      { id: "melvorF:Dragon_Javelin", name: "Dragon Javelin", levelReq: 92, masteryLevel: 99, masteryXp: 14_000_000, baseIntervalMs: 2000, baseXp: 120, productId: "melvorF:Dragon_Javelin", productQty: 5, inputs: [{ itemId: "melvorD:Dragon_Javelin_Heads", quantity: 5 }, { itemId: "melvorD:Redwood_Logs", quantity: 1 }] },
+    ];
+    snap.skills["melvorD:Fishing"]!.masteryActions = [
+      { id: "melvorD:Raw_Whale", name: "Whale", levelReq: 95, masteryLevel: 99, masteryXp: 14_000_000, baseIntervalMs: 8000, baseXp: 100, productId: "melvorD:Raw_Whale", productQty: 1, inputs: [] },
+    ];
+
+    snap.skills["melvorD:Smithing"]!.preservationPct = 50;
+    snap.skills["melvorD:Smithing"]!.doublingPct = 30;
+    snap.skills["melvorD:Fletching"]!.preservationPct = 50;
+    snap.skills["melvorD:Fletching"]!.doublingPct = 30;
+    const eco = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      totalGpNeeded: 500_000_000,
+      estimatedActiveRunHours: 2500,
+      progressionMode: "milestone",
+    });
+    expect(eco.bestMethodName).toBe("Dragon Javelins");
+    expect(eco.activeGpPerHour).toBeGreaterThan(1_000_000);
+    // Town Hall projection uses townshipPopulation * 15 * 0.8 = 120,000 GP/hr -> not worth 400M capital
+    expect(eco.townshipPassiveGpPerHour).toBe(0);
+  });
+
+  it("offsets shop GP with surplus GP > 200M, credits Fishing Mastery against Fishing Specials, and skips fake Dragon Javelins below levelReq", () => {
+    const snap = makeSnapshot(
+      {
+        "melvorD:Expensive_Shop_Item": {
+          ...makeItem("melvorD:Expensive_Shop_Item"),
+          discovered: false,
+          sources: [{ kind: "shop", sourceId: "melvorD:Shop1", sourceName: "Shop", probability: 1, quantity: 1, gpCost: 100_000_000 }],
+        },
+        "melvorD:Ancient_Ring_Of_Mastery": {
+          ...makeItem("melvorD:Ancient_Ring_Of_Mastery"),
+          discovered: false,
+          sources: [],
+        },
+        "melvorD:Topaz": {
+          ...makeItem("melvorD:Topaz"),
+          discovered: false,
+          sources: [{ kind: "skill", sourceId: "melvorD:Mining", sourceName: "Mining", probability: 0.005, quantity: 1 }],
+        },
+      },
+      { gp: 350_000_000, fishingSecretAreaUnlocked: true }
+    );
+    snap.skillCatalog = {
+      ...snap.skillCatalog!,
+      fishingAreas: [{ id: "melvorD:SecretArea", name: "Secret", isSecret: true, fishChance: 70, junkChance: 10, specialChance: 10, fishIds: [] }],
+      fishingSpecialWeights: [
+        { itemId: "melvorD:Ancient_Ring_Of_Mastery", weight: 1, totalWeight: 1000 },
+        { itemId: "melvorD:Topaz", weight: 100, totalWeight: 1000 },
+      ],
+    };
+    const resNoFish = estimateItemsAndEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: { "melvorD:Fishing": 0 },
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    });
+    const resWithFish = estimateItemsAndEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: { "melvorD:Fishing": 300 },
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+    });
+    // 350M GP covers both 200M Cape + 100M Shop item -> 0 GP farming hours!
+    expect(resNoFish.gpEconomy.totalGpNeeded).toBe(0);
+    expect(resNoFish.gpEconomy.activeGpFarmHours).toBe(0);
+    // 300h of Fishing Mastery dramatically reduces residual Fishing Special RNG time.
+    expect(resWithFish.itemsRng.expectedHours).toBeLessThan(resNoFish.itemsRng.expectedHours * 0.5);
+
+    // Lv 80 save with real Dragon Javelin actions must NOT get fake 3.2M GP/hr Dragon Javelins.
+    snap.skills["melvorD:Woodcutting"]!.level = 80;
+    snap.skills["melvorD:Mining"]!.level = 80;
+    snap.skills["melvorD:Smithing"]!.level = 80;
+    snap.skills["melvorD:Fletching"]!.level = 80;
+    snap.skills["melvorD:Woodcutting"]!.masteryActions = [
+      { id: "melvorD:Redwood_Logs", name: "Redwood Logs", levelReq: 90, masteryLevel: 1, masteryXp: 0, baseIntervalMs: 15_000, baseXp: 180, productId: "melvorD:Redwood_Logs", productQty: 1, inputs: [] },
+    ];
+    snap.skills["melvorD:Mining"]!.masteryActions = [
+      { id: "melvorD:Dragonite_Ore", name: "Dragonite Ore", levelReq: 95, masteryLevel: 1, masteryXp: 0, baseIntervalMs: 3000, baseXp: 150, productId: "melvorD:Dragonite_Ore", productQty: 1, inputs: [] },
+    ];
+    snap.skills["melvorD:Smithing"]!.masteryActions = [
+      { id: "melvorD:Dragonite_Bar", name: "Dragonite Bar", levelReq: 95, masteryLevel: 1, masteryXp: 0, baseIntervalMs: 2000, baseXp: 100, productId: "melvorD:Dragonite_Bar", productQty: 1, inputs: [] },
+      { id: "melvorD:Dragon_Javelin_Heads", name: "Dragon Javelin Heads", levelReq: 95, masteryLevel: 1, masteryXp: 0, baseIntervalMs: 2000, baseXp: 100, productId: "melvorD:Dragon_Javelin_Heads", productQty: 5, inputs: [] },
+    ];
+    snap.skills["melvorD:Fletching"]!.masteryActions = [
+      { id: "melvorF:Dragon_Javelin", name: "Dragon Javelin", levelReq: 92, masteryLevel: 1, masteryXp: 0, baseIntervalMs: 2000, baseXp: 120, productId: "melvorF:Dragon_Javelin", productQty: 5, inputs: [] },
+    ];
+    const ownedEco = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      progressionMode: "owned",
+    });
+    expect(ownedEco.bestMethodName).not.toBe("Dragon Javelins");
+  });
+
+  it("uses unlocked Leprechaun+Monkey GP synergy and exact Town Hall break-even under 1200h", () => {
+    const snap = makeSnapshot({}, { gp: 10_000_000, townshipPopulation: 350_000, townHallCount: 0, townshipGpPerHour: 0 });
+    snap.skills["melvorD:Thieving"] = {
+      ...makeSkill("melvorD:Thieving", "Thieving", 99, 13_034_431),
+      masteryActions: [
+        {
+          id: "melvorD:Knight",
+          name: "Knight",
+          levelReq: 85,
+          masteryLevel: 99,
+          masteryXp: 13_034_431,
+          baseIntervalMs: 3000,
+          baseXp: 120,
+          perception: 300,
+          maxCurrencyGp: 1200,
+          expectedLootGp: 1000,
+          inputs: [],
+          productQty: 1,
+        },
+      ],
+    };
+    snap.skills["melvorD:Township"] = makeSkill("melvorD:Township", "Township", 99, 13_034_431);
+    snap.townshipCatalog = { townHallMaxUpgrades: 8, townHallGpCost: 100_000_000, incompleteTasksCount: 0 };
+
+    const lockedGp = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      totalGpNeeded: 300_000_000,
+      estimatedActiveRunHours: 600,
+    });
+    snap.unlockedSummoningSynergies = ["melvorF:Leprechaun|melvorF:Monkey"];
+    const unlockedGp = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      totalGpNeeded: 300_000_000,
+      estimatedActiveRunHours: 600,
+      progressionMode: "milestone",
+    });
+    expect(unlockedGp.activeGpPerHour).toBeGreaterThan(lockedGp.activeGpPerHour * 2);
+    expect(unlockedGp.bestMethodName).toContain("Leprechaun+Monkey");
+    // 40,000 pop => ~600k GP/hr per Town Hall => 100M breaks even in ~167h (< 600 * 0.55 = 330h).
+    expect(unlockedGp.townHallBreakEvenHours).toBeDefined();
+    expect(unlockedGp.townHallBreakEvenHours!).toBeLessThan(250);
+  });
+
+  it("does not invent cooked GP for Pig+Octopus when a fish has no cooking recipe", () => {
+    const fish = makeSkill("melvorD:Fishing", "Fishing", 99, 13_500_000);
+    fish.masteryActions = [
+      {
+        id: "melvorD:Uncooked_Fish",
+        name: "Uncooked Fish",
+        levelReq: 1,
+        masteryLevel: 99,
+        masteryXp: 13_034_431,
+        baseIntervalMs: 1000,
+        baseXp: 10,
+        productId: "melvorD:Uncooked_Fish",
+        productQty: 1,
+        inputs: [],
+      },
+    ];
+    const snap = makeSnapshot({
+      "melvorD:Uncooked_Fish": { ...makeItem("melvorD:Uncooked_Fish"), sellsForGp: 10_000 },
+    });
+    snap.skills["melvorD:Fishing"] = fish;
+    snap.skills["melvorD:Cooking"] = makeSkill("melvorD:Cooking", "Cooking", 99, 13_500_000);
+    snap.unlockedSummoningSynergies = ["melvorF:Octopus|melvorF:Pig"];
+    const economy = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+    });
+    expect(economy.bestMethodName).toContain("Fishing (Uncooked Fish)");
+    expect(economy.bestMethodName).not.toContain("Pig+Octopus");
+  });
+});
