@@ -1,0 +1,402 @@
+import { xpToLevel } from "@melvor-idle-mods/estimator-core";
+import type { ModEffectSpec } from "@melvor-idle-mods/estimator-core";
+import type { CapeCatalogV2 } from "./catalog-capture.ts";
+import type { ParsedSaveFile } from "./decode.ts";
+
+export interface ModifierQuery {
+  skillId?: string;
+  currencyId?: string;
+  categoryId?: string;
+  actionId?: string;
+  itemId?: string;
+  damageTypeId?: string;
+  realmId?: string;
+  subcategoryId?: string;
+  effectGroupId?: string;
+}
+
+export interface ActiveModifier {
+  source: string;
+  effect: ModEffectSpec;
+}
+
+export interface ModifierTableLike {
+  getValue: (modifierId: string, query?: ModifierQuery) => number;
+  [property: string]: unknown;
+}
+
+const DIRECT_MODIFIER_PROPERTIES = [
+  "accuracyRating",
+  "allowSignetDrops",
+  "ammoPreservationChance",
+  "attackInterval",
+  "autoEatEfficiency",
+  "autoEatHPLimit",
+  "autoEatThreshold",
+  "bypassGlobalPreservationChance",
+  "bypassSlayerItems",
+  "cannotFishJunk",
+  "combatLootDoublingChance",
+  "cookingSuccessCap",
+  "currencyGain",
+  "currencyGainFromSlayerTasks",
+  "damageDealt",
+  "damageDealtToAllMonsters",
+  "damageDealtToBosses",
+  "damageDealtToMonstersInArea",
+  "evasion",
+  "farmingCropsCannotDie",
+  "fishingAdditionalSpecialItemChance",
+  "fishingSpecialChance",
+  "flatAttackInterval",
+  "flatCurrencyGainFromMagicSlayerTasksBasedOnCombatLevel",
+  "flatCurrencyGainFromMeleeSlayerTasksBasedOnCombatLevel",
+  "flatCurrencyGainFromRangedSlayerTasksBasedOnCombatLevel",
+  "flatMasteryTokens",
+  "flatMaxHit",
+  "flatMaxHitpoints",
+  "flatMinHit",
+  "flatMiningNodeHP",
+  "flatMonsterRespawnInterval",
+  "flatPotionCharges",
+  "flatReflectDamage",
+  "flatResistance",
+  "flatSlayerAreaEffectNegation",
+  "foodHealingValue",
+  "globalItemDoublingChance",
+  "halveMasteryXP",
+  "halveSkillInterval",
+  "halveSkillXP",
+  "lifesteal",
+  "magicAccuracyRating",
+  "magicEvasion",
+  "magicMaxHit",
+  "maxHit",
+  "maxHitpoints",
+  "meleeAccuracyRating",
+  "meleeEvasion",
+  "meleeMaxHit",
+  "minHitBasedOnMaxHit",
+  "miningGemChance",
+  "miningNodeRespawnInterval",
+  "noMiningNodeDamageChance",
+  "nonCombatSkillXP",
+  "offItemChance",
+  "potionChargePreservationChance",
+  "prayerPointPreservationChance",
+  "randomHerblorePotionChance",
+  "rangedAccuracyRating",
+  "rangedEvasion",
+  "rangedMaxHit",
+  "reflectDamage",
+  "resistance",
+  "runePreservationChance",
+  "skillPetLocationChance",
+  "slayerAreaNegation",
+  "summoningChargePreservationChance",
+  "thievingAreaUniqueChancePercent",
+  "thievingStealth",
+  "thievingStunAvoidanceChance",
+  "thievingStunInterval",
+  "treeCutLimit",
+];
+
+function shortModifierId(id: string): string {
+  return id.replace(/^melvor[DF]:/, "");
+}
+
+function effectMatchesQuery(effect: ModEffectSpec, query: ModifierQuery | undefined): boolean {
+  if (effect.skillId !== undefined && effect.skillId !== query?.skillId) return false;
+  if (effect.currencyId !== undefined && effect.currencyId !== query?.currencyId) return false;
+  if (effect.categoryId !== undefined && effect.categoryId !== query?.categoryId) return false;
+  if (effect.actionId !== undefined && effect.actionId !== query?.actionId) return false;
+  if (effect.itemId !== undefined && effect.itemId !== query?.itemId) return false;
+  if (effect.damageTypeId !== undefined && effect.damageTypeId !== query?.damageTypeId) return false;
+  if (effect.realmId !== undefined && effect.realmId !== query?.realmId) return false;
+  if (effect.subcategoryId !== undefined && effect.subcategoryId !== query?.subcategoryId) return false;
+  if (effect.effectGroupId !== undefined && effect.effectGroupId !== query?.effectGroupId) return false;
+  return true;
+}
+
+export function createModifierTable(active: readonly ActiveModifier[]): ModifierTableLike {
+  const byShortId = new Map<string, ModEffectSpec[]>();
+  for (const entry of active) {
+    const key = shortModifierId(entry.effect.modifierId);
+    const list = byShortId.get(key);
+    if (list) list.push(entry.effect);
+    else byShortId.set(key, [entry.effect]);
+  }
+  const getValue = (modifierId: string, query?: ModifierQuery): number => {
+    const effects = byShortId.get(shortModifierId(modifierId));
+    if (!effects) return 0;
+    let total = 0;
+    for (const effect of effects) {
+      if (effectMatchesQuery(effect, query)) total += effect.value;
+    }
+    return total;
+  };
+  const table: ModifierTableLike = { getValue };
+  for (const prop of DIRECT_MODIFIER_PROPERTIES) {
+    Object.defineProperty(table, prop, {
+      enumerable: true,
+      configurable: true,
+      get: () => getValue(prop),
+    });
+  }
+  return table;
+}
+
+function addEffects(
+  out: ActiveModifier[],
+  source: string,
+  effects: readonly ModEffectSpec[] | undefined,
+  multiplier = 1
+): void {
+  if (!effects || effects.length === 0) return;
+  for (const effect of effects) {
+    out.push({ source, effect: multiplier === 1 ? effect : { ...effect, value: effect.value * multiplier } });
+  }
+}
+
+export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCatalogV2): ActiveModifier[] {
+  const out: ActiveModifier[] = [];
+  const allItems = catalog.allItemModifiers ?? {};
+  const addItem = (itemId: string | undefined, source: string): void => {
+    if (!itemId) return;
+    const extra = allItems[itemId];
+    if (extra) {
+      addEffects(out, `${source}:${itemId}:item`, extra.modifiers);
+      addEffects(out, `${source}:${itemId}:stats`, extra.statModifiers);
+      const itemCharges = parsed.itemCharges ?? {};
+      for (const cond of extra.conditionalModifiers ?? []) {
+        if (cond.conditionType !== "ItemCharge") continue;
+        const chargeItemId = cond.itemId ?? itemId;
+        const charges = itemCharges[chargeItemId] ?? 0;
+        const rhs = cond.value ?? 0;
+        const matched =
+          cond.operator === ">"
+            ? charges > rhs
+            : cond.operator === ">="
+              ? charges >= rhs
+              : cond.operator === "===" || cond.operator === "=="
+                ? charges === rhs
+                : cond.operator === "<"
+                  ? charges < rhs
+                  : cond.operator === "<="
+                    ? charges <= rhs
+                    : charges > 0;
+        if (matched) {
+          addEffects(out, `${source}:${itemId}:conditional`, cond.modifiers);
+        }
+      }
+      return;
+    }
+    const item = catalog.data.items.find((entry) => entry.id === itemId);
+    addEffects(out, `${source}:${itemId}:item`, item?.modifiers);
+    addEffects(out, `${source}:${itemId}:stats`, catalog.itemStatModifiers[itemId]);
+  };
+
+  // Equipment of the active loadout.
+  const setIndex = parsed.combat.player.equipmentSet ?? 0;
+  const equipmentSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
+  for (const slot of equipmentSet?.equipment ?? []) {
+    if (slot.equipped && slot.item) addItem(slot.item, `equipment:${slot.slot}`);
+  }
+
+  // Active combat attack style modifiers.
+  const weaponSlot = (equipmentSet?.equipment ?? []).find(
+    (slot) => slot.slot === "melvorD:Weapon" && slot.equipped && slot.item
+  );
+  const weaponAttackType = catalog.allItemEquipment?.[weaponSlot?.item ?? ""]?.attackType ?? "melee";
+  const styleId =
+    weaponAttackType === "ranged"
+      ? parsed.combat.player.rangedType
+      : weaponAttackType === "magic"
+        ? parsed.combat.player.magicType
+        : parsed.combat.player.meleeType;
+  const styleTemplate = styleId ? (catalog.attackStyles ?? []).find((style) => style.id === styleId) : undefined;
+  addEffects(out, `attackStyle:${styleId ?? weaponAttackType}`, styleTemplate?.modifiers);
+
+  // Active prayers.
+  for (const prayerId of equipmentSet?.prayers ?? []) {
+    addEffects(out, `prayer:${prayerId}`, catalog.prayerModifiers[prayerId]);
+  }
+
+  // Active potions (skip depleted entries with 0 charges).
+  const activePotions = parsed.potions?.active ?? {};
+  for (const [actionId, active] of Object.entries(activePotions)) {
+    if ((active.charges ?? 0) <= 0) continue;
+    addItem(active.item, `potion:${actionId}`);
+  }
+
+  // Built agility course obstacles and pillar.
+  const agilitySpecific = parsed.skills["melvorD:Agility"]?.skillSpecific as
+    | { courses?: Record<string, { builtObstacles?: Record<string, string>; builtPillars?: Record<string, string> }> }
+    | undefined;
+  const courses = agilitySpecific?.courses ?? {};
+  const course = courses[parsed.realm] ?? courses["melvorD:Melvor"] ?? Object.values(courses)[0];
+  for (const obstacleId of Object.values(course?.builtObstacles ?? {})) {
+    const allMods = catalog.allAgilityObstacleModifiers?.[obstacleId];
+    if (allMods) {
+      addEffects(out, `agility:${obstacleId}`, allMods);
+    } else {
+      const template = catalog.data.agilityObstacles.find((o) => o.base.id === obstacleId);
+      addEffects(out, `agility:${obstacleId}`, template?.base.modifiers);
+    }
+  }
+  for (const pillarId of Object.values(course?.builtPillars ?? {})) {
+    const allMods = catalog.allAgilityPillarModifiers?.[pillarId];
+    if (allMods) {
+      addEffects(out, `pillar:${pillarId}`, allMods);
+    } else {
+      const template = catalog.data.agilityPillars.find((p) => p.base.id === pillarId);
+      addEffects(out, `pillar:${pillarId}`, template?.base.modifiers);
+    }
+  }
+
+  // Unlocked pets contribute their stat modifiers.
+  for (const petId of parsed.pets ?? []) {
+    addEffects(out, `pet:${petId}`, catalog.petModifiers[petId]);
+  }
+
+  // Purchased shop upgrades.
+  const purchases = parsed.shop?.itemsPurchased ?? {};
+  for (const [shopId, count] of Object.entries(purchases)) {
+    if (!count) continue;
+    const entry = (catalog.data.shopCatalog ?? []).find((s) => s.id === shopId);
+    addEffects(out, `shop:${shopId}`, entry?.modifiers, count);
+  }
+
+  // Per-action mastery level bonuses (auto-scoped to the action).
+  for (const skill of catalog.skillTemplates) {
+    const parsedSkill = parsed.skills[skill.id];
+    const actionMastery = parsedSkill?.mastery?.actionMastery ?? {};
+    for (const action of skill.actions) {
+      const masteryXp = actionMastery[action.id] ?? 0;
+      const masteryLevel = Math.min(99, Math.max(1, xpToLevel(masteryXp)));
+      for (const bonus of skill.masteryLevelBonuses ?? []) {
+        if (masteryLevel < bonus.level) continue;
+        let scale = 1;
+        if (bonus.levelScalingSlope !== undefined) {
+          const cappedLevel =
+            bonus.levelScalingMax !== undefined
+              ? Math.min(masteryLevel, bonus.levelScalingMax)
+              : masteryLevel;
+          scale = Math.floor((cappedLevel - bonus.level) / bonus.levelScalingSlope) + 1;
+        }
+        if (scale <= 0) continue;
+        const scoped = bonus.autoScopeToAction
+          ? bonus.modifiers.map((effect) => ({ ...effect, actionId: action.id }))
+          : bonus.modifiers;
+        addEffects(out, `mastery:${skill.id}:${action.id}:${bonus.level}`, scoped, scale);
+      }
+    }
+  }
+
+  // Mastery pool threshold bonuses keep their captured scopes (some pool bonuses
+  // are realm-scoped and only apply to realm queries; a few, like Farming's
+  // cannot-die bonus, are global).
+  for (const skill of catalog.skillTemplates) {
+    const parsedSkill = parsed.skills[skill.id];
+    const pool = parsedSkill?.mastery?.masteryPool;
+    if (!pool) continue;
+    const cap = skill.baseMasteryPoolCap ?? Math.max(1, skill.actions.length * 500_000);
+    const poolXp = pool[parsed.realm] ?? pool["melvorD:Melvor"] ?? 0;
+    const percent = (poolXp / cap) * 100;
+    for (const bonus of skill.poolBonuses) {
+      if (percent >= bonus.percent) addEffects(out, `pool:${skill.id}:${bonus.percent}`, bonus.modifiers);
+    }
+  }
+
+  // Active township season modifiers.
+  const townshipSpecific = parsed.skills["melvorD:Township"]?.skillSpecific as
+    | { townData?: { season?: string } }
+    | undefined;
+  const townshipSeason = townshipSpecific?.townData?.season;
+  if (townshipSeason) {
+    addEffects(out, `townshipSeason:${townshipSeason}`, catalog.townshipSeasons?.[townshipSeason]);
+  }
+
+  // Discovered Cartography POIs grant their active stats.
+  const cartographySpecific = parsed.skills["melvorAoD:Cartography"]?.skillSpecific as
+    | {
+        worldMaps?: Record<
+          string,
+          {
+            position?: [number, number];
+            pois?: Record<string, { discovered?: boolean }>;
+          }
+        >;
+      }
+    | undefined;
+  for (const [mapId, worldMap] of Object.entries(cartographySpecific?.worldMaps ?? {})) {
+    const position = worldMap.position;
+    for (const [poiId, poi] of Object.entries(worldMap.pois ?? {})) {
+      if (!poi?.discovered) continue;
+      const poiTemplate = catalog.cartographyPois[poiId];
+      if (!poiTemplate) continue;
+      // Only the POI whose hex the player currently occupies contributes active stats.
+      if (
+        poiTemplate.q !== undefined &&
+        poiTemplate.r !== undefined &&
+        position &&
+        (poiTemplate.q !== position[0] || poiTemplate.r !== position[1])
+      ) {
+        continue;
+      }
+      if (poiTemplate.mapId && poiTemplate.mapId !== mapId) continue;
+      addEffects(out, `poi:${poiId}`, poiTemplate.modifiers);
+    }
+  }
+
+  // Astrology constellation purchases (all official constellations, including expansions).
+  const astroSpecific = parsed.skills["melvorD:Astrology"]?.skillSpecific as
+    | { actions?: Array<{ recipe?: string; standardModsBought?: number[]; uniqueModsBought?: number[] }> }
+    | undefined;
+  for (const bought of astroSpecific?.actions ?? []) {
+    if (!bought.recipe) continue;
+    const template = catalog.astrologyTemplates.find((c) => c.id === bought.recipe);
+    if (!template) continue;
+    const standardCounts = bought.standardModsBought ?? [];
+    template.standardModifiers.forEach((slot, index) => {
+      addEffects(out, `astro:${bought.recipe}:std:${index}`, slot.modifiers, standardCounts[index] ?? 0);
+    });
+    const uniqueCounts = bought.uniqueModsBought ?? [];
+    template.uniqueModifiers.forEach((slot, index) => {
+      addEffects(out, `astro:${bought.recipe}:uniq:${index}`, slot.modifiers, uniqueCounts[index] ?? 0);
+    });
+  }
+
+  // Active summoning synergy from equipped familiars (only when mark levels unlock the synergy).
+  const familiarSlots = (equipmentSet?.equipment ?? []).filter(
+    (slot) => slot.equipped && slot.item && (slot.slot === "melvorD:Summon1" || slot.slot === "melvorD:Summon2")
+  );
+  const familiarIds = familiarSlots
+    .map((slot) => catalog.summoningTemplates.find((m) => m.productItemId === slot.item)?.id)
+    .filter((id): id is string => Boolean(id))
+    .sort();
+  if (familiarIds.length === 2) {
+    const summonSpecific = parsed.skills["melvorD:Summoning"]?.skillSpecific as
+      | { marksUnlocked?: Record<string, number> }
+      | undefined;
+    const marksUnlocked = summonSpecific?.marksUnlocked ?? {};
+    const markLevels = catalog.data.skillCatalog?.summoningMarkLevels ?? [1, 6, 16, 31, 46, 61];
+    const markLevelFor = (markId: string): number => {
+      const count = marksUnlocked[markId] ?? 0;
+      const idx = markLevels.findIndex((required) => count < required);
+      return idx === -1 ? markLevels.length : idx;
+    };
+    const tierById = new Map(catalog.summoningTemplates.map((m) => [m.id, m.tier]));
+    const [famA, famB] = familiarIds as [string, string];
+    const unlocked =
+      (tierById.get(famA) ?? 0) < markLevelFor(famB) &&
+      (tierById.get(famB) ?? 0) < markLevelFor(famA);
+    if (unlocked) {
+      const key = familiarIds.join("|");
+      const synergy = (catalog.data.synergyCatalog ?? []).find((s) => s.key === key);
+      addEffects(out, `synergy:${key}`, synergy?.modifiers);
+    }
+  }
+
+  return out;
+}
