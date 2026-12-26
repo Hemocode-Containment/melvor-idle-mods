@@ -207,15 +207,11 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       hasCollapsedForResults = true;
     }
     clearDashboard();
-    const rendered = renderDashboard(data, activeTab);
+    const rendered = renderDashboard(data, activeTab, (tab) => {
+      activeTab = tab;
+    });
     disposeActiveDashboard = rendered.dispose;
     outputEl.replaceChildren(rendered.element);
-    const tabButtons = rendered.element.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-    tabButtons.forEach((btn) => {
-      btn.addEventListener("click", () => {
-        activeTab = rendered.activeTab();
-      });
-    });
   }
 
   function startEstimate(rawSave: string): void {

@@ -673,7 +673,8 @@ export interface RenderedDashboard {
 
 export function renderDashboard(
   data: DashboardRenderData,
-  initialTab: TabKey = "skills"
+  initialTab: TabKey = "skills",
+  onSelectTab?: (tab: TabKey) => void
 ): RenderedDashboard {
   const root = el("div", { className: "dashboard" });
   root.appendChild(buildSummaryPanel(data));
@@ -733,7 +734,7 @@ export function renderDashboard(
   const buttons = new Map<TabKey, HTMLButtonElement>();
   let currentTab: TabKey = initialTab;
 
-  const selectTab = (key: TabKey) => {
+  const selectTab = (key: TabKey, notify = true) => {
     currentTab = key;
     for (const spec of tabSpecs) {
       const btn = buttons.get(spec.key)!;
@@ -761,6 +762,7 @@ export function renderDashboard(
       builtPanels.set(key, panel);
     }
     panelHost.replaceChildren(panel);
+    if (notify) onSelectTab?.(key);
   };
 
   tabSpecs.forEach((spec, idx) => {
@@ -796,7 +798,7 @@ export function renderDashboard(
   });
 
   root.append(tabList, panelHost);
-  selectTab(currentTab);
+  selectTab(currentTab, false);
 
   return {
     element: root,

@@ -355,4 +355,76 @@ describe("Web App UI (mountApp)", () => {
       globalThis.ResizeObserver = originalRO;
     }
   });
+
+  it("persists keyboard tab selection across baseline and complete renders", () => {
+    const workers: Array<{
+      worker: WorkerLike;
+      emit: (msg: WorkerResponse) => void;
+      posted: RunEstimateRequest[];
+    }> = [];
+    const root = document.getElementById("root")!;
+    mountApp(root, {
+      catalogUrl: "./assets/catalog-test.json",
+      createWorker: () => {
+        const entry = {
+          posted: [] as RunEstimateRequest[],
+          worker: null as unknown as WorkerLike,
+          emit: (msg: WorkerResponse) => {
+            entry.worker.onmessage?.({ data: msg } as MessageEvent<WorkerResponse>);
+          },
+        };
+        entry.worker = {
+          onmessage: null,
+          onerror: null,
+          postMessage: (msg) => entry.posted.push(msg),
+          terminate: () => {},
+        };
+        workers.push(entry);
+        return entry.worker;
+      },
+    });
+
+    root.querySelector<HTMLTextAreaElement>("#save-text")!.value = "FAKE_SAVE_STRING";
+    root.querySelector<HTMLButtonElement>("#run")!.click();
+    const reqId = workers[0]!.posted[0]!.id;
+    const payload = {
+      id: reqId,
+      plan: makeMockPlan(),
+      snapshot: {
+        characterName: "Keyboard Test",
+        gp: 1_000,
+        slayerCoins: 0,
+        gamemodeId: "melvorD:Standard",
+        gamemodeName: "Standard Mode",
+        isHardcore: false,
+        hasExpansionsActive: false,
+        passiveSlotUnlocked: false,
+      },
+      bankAdvice: makeMockBankAdvice(),
+      names: { skills: {}, dungeons: {}, monsters: {}, items: {}, slayerAreas: {} },
+    };
+
+    workers[0]!.emit({ type: "baseline", ...payload });
+    root
+      .querySelector<HTMLButtonElement>("#tab-skills")!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    expect(root.querySelector<HTMLButtonElement>("#tab-bank")!.getAttribute("aria-selected")).toBe("true");
+
+    workers[0]!.emit({ type: "complete", ...payload });
+    expect(root.querySelector<HTMLButtonElement>("#tab-bank")!.getAttribute("aria-selected")).toBe("true");
+
+    root
+      .querySelector<HTMLButtonElement>("#tab-bank")!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    expect(root.querySelector<HTMLButtonElement>("#tab-skills")!.getAttribute("aria-selected")).toBe("true");
+
+    root
+      .querySelector<HTMLButtonElement>("#tab-skills")!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(root.querySelector<HTMLButtonElement>("#tab-combat")!.getAttribute("aria-selected")).toBe("true");
+
+    root.querySelector<HTMLButtonElement>("#run")!.click();
+    workers[1]!.emit({ type: "complete", ...payload, id: workers[1]!.posted[0]!.id });
+    expect(root.querySelector<HTMLButtonElement>("#tab-combat")!.getAttribute("aria-selected")).toBe("true");
+  });
 });
