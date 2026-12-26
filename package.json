@@ -1,0 +1,28 @@
+{
+  "name": "melvor-idle-mods",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "GPL-3.0",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:watch": "vitest",
+    "build:web": "npm run -w @melvor-idle-mods/web build",
+    "audit:web": "node packages/web/scripts/audit-bundle.mjs",
+    "ci": "npm run typecheck && npm test && npm run build:web && npm run audit:web"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "fflate": "0.8.3",
+    "happy-dom": "21.0.4",
+    "melvor-idle-mod-dts": "0.0.2",
+    "typescript": "5.9.3",
+    "vite": "8.4.0",
+    "vitest": "5.1.2"
+  }
+}

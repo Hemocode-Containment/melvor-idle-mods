@@ -1,0 +1,1068 @@
+/**
+ * One-time static catalog capture for the Cape of Completion web app.
+ *
+ * The catalog is a frozen Melvor Idle v1.3.1 artifact containing only base-game
+ * (`melvorD` / `melvorF`) static registries — no mod data and no character state.
+ * Live game-object references (`*Ref`) are stripped: they are only identity
+ * handles for capture calls, and `buildSnapshotFromSave` re-binds them to the
+ * catalog entries when it reconstructs the Game-like adapter.
+ *
+ * Regenerate it by building the browser-runnable IIFE and pasting it into the
+ * console on a logged-in Melvor Idle page:
+ *   1. `npm run -w @melvor-idle-mods/web build:catalog-capture`
+ *   2. Paste `packages/web/dist-catalog-capture/catalog-capture.js` into DevTools.
+ *   3. Run `CapeCatalogCapture.captureCapeCatalog()` to download `catalog.json`.
+ *   4. Commit it at `packages/web/static/catalog.json`.
+ *
+ * The `data` payload is `buildStaticBaseCatalog(game)` — the exact read surface
+ * `captureCompletionSnapshot` uses, so the catalog cannot drift from capture logic.
+ * `skillTemplates` and `petModifiers` are the extra static descriptors needed to
+ * rebuild a Game-like object from a decoded save (skill action definitions, mastery
+ * pool bonuses, pet stat modifiers). If a field the snapshot needs is missing,
+ * extend the capture payload and bump `format` (`cape-catalog-v2` -> v3) rather than
+ * guessing values.
+ */
+import {
+  buildStaticBaseCatalog,
+  captureCompletionSnapshot,
+  type CompletionSnapshot,
+  type ModEffectSpec,
+  type StaticBaseCatalog,
+} from "@melvor-idle-mods/estimator-core";
+
+// Melvor declares `let game` at classic-script top level: it is a global lexical
+// binding reachable as bare `game`, NOT a `globalThis.game` / `window.game` property.
+// Bare lookup also resolves a `globalThis.game` property when one exists.
+declare const game: unknown;
+
+type LiveRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): LiveRecord | undefined {
+  return value && typeof value === "object" ? (value as LiveRecord) : undefined;
+}
+
+function asArray(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function getPathId(value: unknown): string | undefined {
+  const rec = asRecord(value);
+  return rec && typeof rec.id === "string" ? rec.id : undefined;
+}
+
+function readNum(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function mapModEffects(rawMods: unknown): ModEffectSpec[] {
+  const out: ModEffectSpec[] = [];
+  for (const raw of asArray(rawMods)) {
+    const e = asRecord(raw);
+    if (!e) continue;
+    const modifier = asRecord(e.modifier);
+    const modifierId = (modifier && typeof modifier.id === "string" ? modifier.id : undefined) ??
+      (typeof e.id === "string" ? e.id : undefined);
+    const value = readNum(e.value);
+    if (!modifierId || value === undefined) continue;
+    const skill = asRecord(e.skill);
+    const currency = asRecord(e.currency);
+    const category = asRecord(e.category);
+    const action = asRecord(e.action);
+    const item = asRecord(e.item);
+    const damageType = asRecord(e.damageType);
+    const realm = asRecord(e.realm);
+    const subcategory = asRecord(e.subcategory);
+    const effectGroup = asRecord(e.effectGroup);
+    out.push({
+      modifierId,
+      value,
+      ...(skill && typeof skill.id === "string" ? { skillId: skill.id } : {}),
+      ...(currency && typeof currency.id === "string" ? { currencyId: currency.id } : {}),
+      ...(category && typeof category.id === "string" ? { categoryId: category.id } : {}),
+      ...(action && typeof action.id === "string" ? { actionId: action.id } : {}),
+      ...(item && typeof item.id === "string" ? { itemId: item.id } : {}),
+      ...(damageType && typeof damageType.id === "string" ? { damageTypeId: damageType.id } : {}),
+      ...(realm && typeof realm.id === "string" ? { realmId: realm.id } : {}),
+      ...(subcategory && typeof subcategory.id === "string" ? { subcategoryId: subcategory.id } : {}),
+      ...(effectGroup && typeof effectGroup.id === "string" ? { effectGroupId: effectGroup.id } : {}),
+    });
+  }
+  return out;
+}
+
+export interface SkillActionStaticTemplate {
+  id: string;
+  name: string;
+  level: number;
+  baseIntervalMs?: number;
+  baseQuantity: number;
+  baseXp: number;
+  productId?: string;
+  healsFor?: number;
+  perfectProductId?: string;
+  primaryItemId?: string;
+  logItemId?: string;
+  seedItemId?: string;
+  seedCostQty?: number;
+  itemCosts: Array<{ itemId: string; quantity: number }>;
+  potionIds: string[];
+  currencyDrops: Array<{ currencyId: string; quantity: number }>;
+  categoryId?: string;
+  perception?: number;
+  baseRespawnIntervalMs?: number;
+  givesGems?: boolean;
+  hasMastery?: boolean;
+  tier?: number;
+  bonfireXpBonusPct?: number;
+  thievingLootTable?: {
+    totalWeight: number;
+    drops: Array<{
+      itemSellsForGp: number;
+      weight: number;
+      minQuantity: number;
+      maxQuantity: number;
+    }>;
+  };
+}
+
+export interface RareDropStatic {
+  itemId: string;
+  chanceType?: string;
+  chance?: number;
+  baseChance?: number;
+  scalingFactor?: number;
+  maxChance?: number;
+}
+
+export interface MasteryLevelBonusStatic {
+  level: number;
+  levelScalingSlope?: number;
+  levelScalingMax?: number;
+  autoScopeToAction: boolean;
+  modifiers: ModEffectSpec[];
+}
+
+export interface SkillStaticTemplate {
+  id: string;
+  name: string;
+  isCombat: boolean;
+  hasMastery: boolean;
+  baseIntervalMs?: number;
+  baseStunIntervalMs?: number;
+  itemChance?: number;
+  masteryModifiedIntervalMs?: number;
+  baseMasteryPoolCap?: number;
+  realmTotalMasteryActions?: number;
+  totalMasteryActionsByNamespace: Record<string, number>;
+  rareDrops: RareDropStatic[];
+  realmActionLevels: number[];
+  poolBonuses: Array<{ percent: number; modifiers: ModEffectSpec[] }>;
+  masteryLevelBonuses: MasteryLevelBonusStatic[];
+  categories?: Array<{ id: string; upgradeRequired: boolean; shopUpgradeIds: string[] }>;
+  actions: SkillActionStaticTemplate[];
+}
+
+export interface AstrologyModSlotStatic {
+  maxCount: number;
+  costs: number[];
+  unlockMasteryLevel: number;
+  description?: string;
+  modifiers: ModEffectSpec[];
+}
+
+export interface AstrologyConstellationStatic {
+  id: string;
+  name: string;
+  level: number;
+  skillIds: string[];
+  standardModifiers: AstrologyModSlotStatic[];
+  uniqueModifiers: AstrologyModSlotStatic[];
+}
+
+export interface SummoningMarkStatic {
+  id: string;
+  tier: number;
+  level: number;
+  skillIds: string[];
+  productItemId?: string;
+}
+
+export interface GamemodeStatic {
+  id: string;
+  name: string;
+  isPermaDeath: boolean;
+  combatTriangleType?: string;
+}
+
+export interface CombatTriangleStatic {
+  damageModifier?: Record<string, Record<string, number>>;
+  reductionModifier?: Record<string, Record<string, number>>;
+}
+
+export interface CartographyPoiStatic {
+  id: string;
+  name: string;
+  mapId?: string;
+  q?: number;
+  r?: number;
+  modifiers: ModEffectSpec[];
+}
+
+export interface AttackStyleStatic {
+  id: string;
+  name: string;
+  attackType?: string;
+  modifiers: ModEffectSpec[];
+}
+
+export interface ItemConditionalStatic {
+  conditionType?: string;
+  operator?: string;
+  value?: number;
+  itemId?: string;
+  modifiers: ModEffectSpec[];
+}
+
+export interface ItemModifierStatic {
+  name?: string;
+  modifiers: ModEffectSpec[];
+  statModifiers: ModEffectSpec[];
+  conditionalModifiers?: ItemConditionalStatic[];
+}
+
+export interface FishingAreaStatic {
+  id: string;
+  fishChance: number;
+  specialChance: number;
+  junkChance: number;
+}
+
+export interface WoodcuttingRandomProductStatic {
+  itemId: string;
+  chance: number;
+  quantity: number;
+  minChance: number;
+}
+
+export interface TownshipBuildingProvidesStatic {
+  population: number;
+  education: number;
+  happiness: number;
+  storage: number;
+  worship: number;
+  fortification: number;
+  soulStorage: number;
+}
+
+export interface TownshipBuildingStatic {
+  id: string;
+  name?: string;
+  maxUpgrades: number;
+  upgradeChainIds: string[];
+  provides: Record<string, TownshipBuildingProvidesStatic>;
+}
+
+export interface ItemEquipmentStatic {
+  attackType?: string;
+  is2H?: boolean;
+  occupiesSlots?: string[];
+  stats: Array<{ key: string; value: number; damageTypeId?: string }>;
+}
+
+export interface SerializableStaticCatalog {
+  items: StaticBaseCatalog["items"];
+  monsters: StaticBaseCatalog["monsters"];
+  dungeons: StaticBaseCatalog["dungeons"];
+  strongholds: StaticBaseCatalog["strongholds"];
+  pets: StaticBaseCatalog["pets"];
+  combatCatalog: StaticBaseCatalog["combatCatalog"];
+  skillCatalog: StaticBaseCatalog["skillCatalog"];
+  agilityObstacles: StaticBaseCatalog["agilityObstacles"];
+  agilityPillars: StaticBaseCatalog["agilityPillars"];
+  potionCatalog: StaticBaseCatalog["potionCatalog"];
+  synergyCatalog: StaticBaseCatalog["synergyCatalog"];
+  shopCatalog: StaticBaseCatalog["shopCatalog"];
+  farmingCatalog: StaticBaseCatalog["farmingCatalog"];
+  townshipStatic: StaticBaseCatalog["townshipStatic"];
+}
+
+type LiveRefKey = "itemRef" | "monsterRef" | "dungeonRef" | "petRef" | "obsRef" | "pillarRef" | "taskRef";
+const LIVE_REF_KEYS: Record<LiveRefKey, true> = {
+  itemRef: true,
+  monsterRef: true,
+  dungeonRef: true,
+  petRef: true,
+  obsRef: true,
+  pillarRef: true,
+  taskRef: true,
+};
+function isLiveRefKey(key: string): key is LiveRefKey {
+  return Object.hasOwn(LIVE_REF_KEYS, key);
+}
+
+export interface CapeCatalogV2 {
+  format: "cape-catalog-v2";
+  gameVersion: "v1.3.1";
+  generatedAt: string;
+  namespaces: ["melvorD", "melvorF"];
+  data: SerializableStaticCatalog;
+  skillTemplates: SkillStaticTemplate[];
+  petModifiers: Record<string, ModEffectSpec[]>;
+  itemStatModifiers: Record<string, ModEffectSpec[]>;
+  prayerModifiers: Record<string, ModEffectSpec[]>;
+  astrologyTemplates: AstrologyConstellationStatic[];
+  summoningTemplates: SummoningMarkStatic[];
+  gamemodes: GamemodeStatic[];
+  normalCombatTriangleSet: Record<string, CombatTriangleStatic>;
+  normalResistanceCapPct: number;
+  cartographyPois: Record<string, CartographyPoiStatic>;
+  allItemModifiers: Record<string, ItemModifierStatic>;
+  allItemEquipment: Record<string, ItemEquipmentStatic>;
+  allAgilityObstacleModifiers: Record<string, ModEffectSpec[]>;
+  allAgilityPillarModifiers: Record<string, ModEffectSpec[]>;
+  astrologyBaseRandomItemChances: Record<string, number>;
+  cookingBaseSuccessChance: number;
+  attackStyles: AttackStyleStatic[];
+  allAgilityObstacleOrder: string[];
+  synergyOrder: string[];
+  fishingAreas: FishingAreaStatic[];
+  woodcuttingRandomProducts: WoodcuttingRandomProductStatic[];
+  townshipBuildings: TownshipBuildingStatic[];
+  townshipGpPerCitizen: number;
+  townshipBaseTaxRate: number;
+  townshipChanceForPet: number;
+  townshipSeasons: Record<string, ModEffectSpec[]>;
+}
+
+function readMasteryModifiedIntervalMs(skill: unknown): number | undefined {
+  let desc: PropertyDescriptor | undefined;
+  for (let owner: unknown = skill; owner && !desc; owner = Object.getPrototypeOf(owner)) {
+    desc = Object.getOwnPropertyDescriptor(owner, "masteryModifiedInterval");
+  }
+  if (!desc) return undefined;
+  if (typeof desc.get !== "function") {
+    return readNum(desc.value);
+  }
+  let touchedActiveRecipe = false;
+  const probe = Object.create(Object.getPrototypeOf(skill)) as LiveRecord;
+  for (const key of ["activeRecipe", "activeAction"]) {
+    Object.defineProperty(probe, key, {
+      configurable: true,
+      get() {
+        touchedActiveRecipe = true;
+        return undefined;
+      },
+    });
+  }
+  try {
+    const value = desc.get.call(probe) as unknown;
+    return touchedActiveRecipe ? undefined : readNum(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function mapSkillAction(rawAction: unknown, skillId: string): SkillActionStaticTemplate | undefined {
+  const a = asRecord(rawAction);
+  if (!a) return undefined;
+  if (typeof a.id !== "string") return undefined;
+  if (a.namespace !== undefined && a.namespace !== "melvorD" && a.namespace !== "melvorF") return undefined;
+
+  const product = asRecord(a.product);
+  const perfectItem = asRecord(a.perfectItem);
+  const primaryItem = asRecord(a.primaryItem);
+  const seedCost = asRecord(a.seedCost);
+  const log = asRecord(a.log);
+  const category = asRecord(a.category);
+  const itemCosts = asArray(a.itemCosts).flatMap((raw) => {
+    const cost = asRecord(raw);
+    const itemId = getPathId(cost?.item);
+    const quantity = readNum(cost?.quantity);
+    return itemId ? [{ itemId, quantity: Math.max(1, quantity ?? 1) }] : [];
+  });
+  const potionIds = asArray(a.potions).flatMap((p) => {
+    const id = getPathId(p);
+    return id ? [id] : [];
+  });
+  const currencyDrops = asArray(a.currencyDrops).flatMap((raw) => {
+    const drop = asRecord(raw);
+    const currencyId = getPathId(drop?.currency);
+    const quantity = readNum(drop?.quantity);
+    return currencyId ? [{ currencyId, quantity: quantity ?? 0 }] : [];
+  });
+
+  let thievingLootTable: SkillActionStaticTemplate["thievingLootTable"];
+  if (skillId === "melvorD:Thieving") {
+    const loot = asRecord(a.lootTable);
+    if (loot) {
+      thievingLootTable = {
+        totalWeight: readNum(loot.totalWeight) ?? 0,
+        drops: asArray(loot.drops).flatMap((raw) => {
+          const d = asRecord(raw);
+          if (!d) return [];
+          const item = asRecord(d.item);
+          const sellsFor = asRecord(item?.sellsFor);
+          return [{
+            itemSellsForGp: readNum(sellsFor?.quantity) ?? 0,
+            weight: readNum(d.weight) ?? 0,
+            minQuantity: readNum(d.minQuantity) ?? 1,
+            maxQuantity: readNum(d.maxQuantity) ?? 1,
+          }];
+        }),
+      };
+    }
+  }
+
+  const baseMin = readNum(a.baseMinInterval);
+  const baseMax = readNum(a.baseMaxInterval);
+  const baseIntervalMs =
+    baseMin && baseMax ? (baseMin + baseMax) / 2 : readNum(a.baseInterval);
+
+  return {
+    id: a.id,
+    name: typeof a.name === "string" ? a.name : a.id,
+    level: Math.max(1, readNum(a.level) ?? 1),
+    ...(baseIntervalMs !== undefined ? { baseIntervalMs } : {}),
+    baseQuantity: Math.max(1, readNum(a.baseQuantity) ?? 1),
+    baseXp: Math.max(0, readNum(a.baseExperience) ?? 0),
+    ...(product && typeof product.id === "string" ? { productId: product.id } : {}),
+    ...(product && readNum(product.healsFor) !== undefined ? { healsFor: readNum(product.healsFor) } : {}),
+    ...(perfectItem && typeof perfectItem.id === "string" ? { perfectProductId: perfectItem.id } : {}),
+    ...(primaryItem && typeof primaryItem.id === "string" ? { primaryItemId: primaryItem.id } : {}),
+    ...(log && typeof log.id === "string" ? { logItemId: log.id } : {}),
+    ...(seedCost && getPathId(seedCost.item) ? { seedItemId: getPathId(seedCost.item), seedCostQty: Math.max(1, readNum(seedCost.quantity) ?? 1) } : {}),
+    itemCosts,
+    potionIds,
+    currencyDrops,
+    ...(category && typeof category.id === "string" ? { categoryId: category.id } : {}),
+    ...(readNum(a.perception) !== undefined ? { perception: readNum(a.perception) } : {}),
+    ...(readNum(a.baseRespawnInterval) !== undefined ? { baseRespawnIntervalMs: readNum(a.baseRespawnInterval) } : {}),
+    ...(typeof a.giveGems === "boolean" ? { givesGems: a.giveGems } : {}),
+    ...(typeof a.hasMastery === "boolean" ? { hasMastery: a.hasMastery } : {}),
+    ...(readNum(a.tier) !== undefined ? { tier: readNum(a.tier) } : {}),
+    ...(readNum(a.bonfireXPBonus) !== undefined ? { bonfireXpBonusPct: readNum(a.bonfireXPBonus) } : {}),
+    ...(thievingLootTable ? { thievingLootTable } : {}),
+  };
+}
+
+function buildSkillTemplates(liveGame: LiveRecord): SkillStaticTemplate[] {
+  const skills = asRecord(liveGame.skills)?.allObjects;
+  const defaultRealm = liveGame.defaultRealm;
+  const cookingCategories = asArray(asRecord(asRecord(liveGame.cooking)?.categories)?.allObjects).flatMap((raw) => {
+    const c = asRecord(raw);
+    if (!c || typeof c.id !== "string") return [];
+    if (c.namespace !== undefined && c.namespace !== "melvorD" && c.namespace !== "melvorF") return [];
+    return [{
+      id: c.id,
+      upgradeRequired: Boolean(c.upgradeRequired),
+      shopUpgradeIds: asArray(c.shopUpgrades).flatMap((u) => (typeof getPathId(u) === "string" ? [getPathId(u)!] : [])),
+    }];
+  });
+
+  return asArray(skills).flatMap((rawSkill) => {
+    const s = asRecord(rawSkill);
+    if (!s || typeof s.id !== "string") return [];
+    if (s.namespace !== undefined && s.namespace !== "melvorD" && s.namespace !== "melvorF") return [];
+    if (typeof s.namespace !== "string") return [];
+
+    const rawActions = asArray(asRecord(s.actions)?.allObjects);
+    const actions = rawActions.flatMap((a) => {
+      const mapped = mapSkillAction(a, s.id as string);
+      return mapped ? [mapped] : [];
+    });
+    const poolBonusesRaw = (() => {
+      const fn = s.getMasteryPoolBonusesInRealm;
+      if (typeof fn !== "function") return [];
+      try {
+        return asArray(fn.call(s, defaultRealm));
+      } catch {
+        return [];
+      }
+    })();
+    const poolBonuses = poolBonusesRaw.flatMap((raw) => {
+      const b = asRecord(raw);
+      if (!b) return [];
+      return [{
+        percent: readNum(b.percent) ?? 0,
+        modifiers: mapModEffects(b.modifiers),
+      }];
+    });
+    const masteryModifiedIntervalMs = readMasteryModifiedIntervalMs(rawSkill);
+    const baseIntervalMs = readNum(s.baseInterval);
+    const baseStunIntervalMs = readNum(s.baseStunInterval);
+    const itemChance = readNum(s.itemChance);
+    const hasCategories = s.id === "melvorD:Cooking" && cookingCategories.length > 0;
+    const defaultRealmId = getPathId(defaultRealm);
+    const realmActionLevels = rawActions
+      .filter((a) => {
+        const actionRealmId = getPathId(asRecord(a)?.realm);
+        return actionRealmId === undefined || defaultRealmId === undefined || actionRealmId === defaultRealmId;
+      })
+      .map((a) => readNum(asRecord(a)?.level) ?? 1)
+      .filter((lvl) => lvl >= 1);
+    const baseMasteryPoolCap =
+      typeof s.getBaseMasteryPoolCap === "function"
+        ? readNum(s.getBaseMasteryPoolCap.call(s, defaultRealm))
+        : undefined;
+    const realmTotalMasteryActions =
+      typeof s.getTrueTotalMasteryActionsInRealm === "function"
+        ? readNum(s.getTrueTotalMasteryActionsInRealm.call(s, defaultRealm))
+        : undefined;
+    const rareDrops: RareDropStatic[] = asArray(s.rareDrops).flatMap((rawDrop) => {
+      const drop = asRecord(rawDrop);
+      if (!drop) return [];
+      const targetId = getPathId(drop.altItem) ?? getPathId(drop.item);
+      if (!targetId) return [];
+      const chance = asRecord(drop.chance);
+      const chanceType = typeof chance?.type === "string" ? chance.type : undefined;
+      const fixed = readNum(chance?.chance);
+      const baseChance = readNum(chance?.baseChance);
+      const scalingFactor = readNum(chance?.scalingFactor);
+      const maxChance = readNum(chance?.maxChance);
+      return [{
+        itemId: targetId,
+        ...(chanceType ? { chanceType } : {}),
+        ...(fixed !== undefined ? { chance: fixed } : {}),
+        ...(baseChance !== undefined ? { baseChance } : {}),
+        ...(scalingFactor !== undefined ? { scalingFactor } : {}),
+        ...(maxChance !== undefined ? { maxChance } : {}),
+      }];
+    });
+    const totalMasteryActionsByNamespace: Record<string, number> = {};
+    const totalMasteryActionsMap = s.totalMasteryActions;
+    const forEachTotal = asRecord(totalMasteryActionsMap)?.forEach;
+    if (typeof forEachTotal === "function") {
+      forEachTotal.call(totalMasteryActionsMap, (count: unknown, namespace: unknown) => {
+        const ns = typeof namespace === "string" ? namespace : getPathId(namespace);
+        const value = readNum(count);
+        if (ns && value !== undefined) totalMasteryActionsByNamespace[ns] = value;
+      });
+    }
+
+    return [{
+      id: s.id,
+      name: typeof s.name === "string" ? s.name : s.id,
+      isCombat: Boolean(s.isCombat),
+      hasMastery: Boolean(s.hasMastery),
+      ...(baseIntervalMs !== undefined ? { baseIntervalMs } : {}),
+      ...(baseStunIntervalMs !== undefined ? { baseStunIntervalMs } : {}),
+      ...(itemChance !== undefined ? { itemChance } : {}),
+      ...(masteryModifiedIntervalMs !== undefined ? { masteryModifiedIntervalMs } : {}),
+      ...(baseMasteryPoolCap !== undefined ? { baseMasteryPoolCap } : {}),
+      ...(realmTotalMasteryActions !== undefined ? { realmTotalMasteryActions } : {}),
+      totalMasteryActionsByNamespace,
+      rareDrops,
+      realmActionLevels,
+      poolBonuses,
+      masteryLevelBonuses: asArray(s.masteryLevelBonuses).map((rawBonus) => {
+        const b = asRecord(rawBonus) ?? {};
+        const slope = readNum(b.levelScalingSlope);
+        const max = readNum(b.levelScalingMax);
+        return {
+          level: readNum(b.level) ?? 1,
+          ...(slope !== undefined ? { levelScalingSlope: slope } : {}),
+          ...(max !== undefined ? { levelScalingMax: max } : {}),
+          autoScopeToAction: b.autoScopeToAction !== false,
+          modifiers: mapModEffects(b.modifiers),
+        };
+      }),
+      ...(hasCategories ? { categories: cookingCategories } : {}),
+      actions,
+    }];
+  });
+}
+
+function buildPetModifiers(liveGame: LiveRecord): Record<string, ModEffectSpec[]> {
+  const pets = asArray(asRecord(liveGame.pets)?.allObjects);
+  const out: Record<string, ModEffectSpec[]> = {};
+  for (const raw of pets) {
+    const p = asRecord(raw);
+    if (!p || typeof p.id !== "string") continue;
+    const stats = asRecord(p.stats);
+    const mods = mapModEffects(stats?.modifiers);
+    if (mods.length > 0) out[p.id] = mods;
+  }
+  return out;
+}
+
+function buildAllItemEquipment(liveGame: LiveRecord): Record<string, ItemEquipmentStatic> {
+  const out: Record<string, ItemEquipmentStatic> = {};
+  for (const raw of asArray(asRecord(liveGame.items)?.allObjects)) {
+    const item = asRecord(raw);
+    if (!item || typeof item.id !== "string") continue;
+    const stats = asArray(item.equipmentStats).flatMap((rawStat) => {
+      const stat = asRecord(rawStat);
+      const key = stat?.key;
+      const value = readNum(stat?.value);
+      if (typeof key !== "string" || value === undefined) return [];
+      const damageType = asRecord(stat?.damageType);
+      return [{
+        key,
+        value,
+        ...(damageType && typeof damageType.id === "string" ? { damageTypeId: damageType.id } : {}),
+      }];
+    });
+    const attackType = typeof item.attackType === "string" ? item.attackType : undefined;
+    const is2H = typeof item.is2H === "boolean" ? item.is2H : undefined;
+    const occupiesSlots = asArray(item.occupiesSlots).flatMap((slot) => {
+      const id = getPathId(slot);
+      return id ? [id] : [];
+    });
+    if (stats.length === 0 && !attackType && is2H === undefined && occupiesSlots.length === 0) continue;
+    out[item.id] = {
+      ...(attackType ? { attackType } : {}),
+      ...(is2H !== undefined ? { is2H } : {}),
+      ...(occupiesSlots.length > 0 ? { occupiesSlots } : {}),
+      stats,
+    };
+  }
+  return out;
+}
+
+function buildAstrologyBaseRandomItemChances(liveGame: LiveRecord): Record<string, number> {
+  const out: Record<string, number> = {};
+  const rawMap = asRecord(liveGame.astrology)?.baseRandomItemChances;
+  if (rawMap instanceof Map) {
+    for (const [rawItem, rawChance] of rawMap.entries()) {
+      const itemId = getPathId(rawItem);
+      const chance = readNum(rawChance);
+      if (itemId && chance !== undefined) out[itemId] = chance;
+    }
+  }
+  return out;
+}
+
+function buildAllItemModifiers(liveGame: LiveRecord): Record<string, ItemModifierStatic> {
+  const out: Record<string, ItemModifierStatic> = {};
+  for (const raw of asArray(asRecord(liveGame.items)?.allObjects)) {
+    const item = asRecord(raw);
+    if (!item || typeof item.id !== "string") continue;
+    const modifiers = mapModEffects(item.modifiers);
+    const statModifiers = mapModEffects(asRecord(item.stats)?.modifiers);
+    const conditionalModifiers = asArray(item.conditionalModifiers).flatMap((rawCond) => {
+      const cond = asRecord(rawCond);
+      if (!cond) return [];
+      const condition = asRecord(cond.condition);
+      const mods = mapModEffects(cond.modifiers);
+      if (mods.length === 0) return [];
+      const type = typeof condition?.type === "string" ? condition.type : undefined;
+      const operator =
+        typeof condition?._operator === "string"
+          ? condition._operator
+          : typeof condition?.operator === "string"
+            ? condition.operator
+            : undefined;
+      const value = readNum(condition?._rhValue ?? condition?.value);
+      const condItemId = getPathId(condition?.item);
+      return [{
+        ...(type ? { conditionType: type } : {}),
+        ...(operator ? { operator } : {}),
+        ...(value !== undefined ? { value } : {}),
+        ...(condItemId ? { itemId: condItemId } : {}),
+        modifiers: mods,
+      }];
+    });
+    if (modifiers.length === 0 && statModifiers.length === 0 && conditionalModifiers.length === 0) continue;
+    out[item.id] = {
+      ...(typeof item.name === "string" ? { name: item.name } : {}),
+      modifiers,
+      statModifiers,
+      ...(conditionalModifiers.length > 0 ? { conditionalModifiers } : {}),
+    };
+  }
+  return out;
+}
+
+function buildAllAgilityObstacleOrder(liveGame: LiveRecord): string[] {
+  return asArray(asRecord(asRecord(liveGame.agility)?.actions)?.allObjects).flatMap((raw) => {
+    const id = asRecord(raw)?.id;
+    return typeof id === "string" ? [id] : [];
+  });
+}
+
+function buildSynergyOrder(liveGame: LiveRecord): string[] {
+  return asArray(asRecord(asRecord(liveGame.summoning)?.synergies)).flatMap((raw) => {
+    const synergy = asRecord(raw);
+    const id = typeof synergy?.id === "string" ? synergy.id : undefined;
+    const summons = asArray(synergy?.summons).flatMap((s) => {
+      const summonId = asRecord(s)?.id;
+      return typeof summonId === "string" ? [summonId] : [];
+    });
+    if (summons.length >= 2) return [[summons[0]!, summons[1]!].sort().join("|")];
+    if (id) return [id];
+    return [];
+  });
+}
+
+function buildWoodcuttingRandomProducts(liveGame: LiveRecord): WoodcuttingRandomProductStatic[] {
+  const result: WoodcuttingRandomProductStatic[] = [];
+  const randomProducts = asRecord(asRecord(liveGame.woodcutting)?.randomProducts);
+  const forEachFn = randomProducts?.forEach;
+  if (typeof forEachFn !== "function") return result;
+  forEachFn.call(randomProducts, (rawProduct: unknown, rawItem: unknown) => {
+    const itemId = getPathId(rawItem);
+    const product = asRecord(rawProduct);
+    if (!itemId || !product) return;
+    result.push({
+      itemId,
+      chance: readNum(product.chance) ?? 0,
+      quantity: readNum(product.quantity) ?? 1,
+      minChance: readNum(product.minChance) ?? 0,
+    });
+  });
+  return result;
+}
+
+function buildFishingAreas(liveGame: LiveRecord): FishingAreaStatic[] {
+  const result: FishingAreaStatic[] = [];
+  for (const raw of asArray(asRecord(asRecord(liveGame.fishing)?.areas)?.allObjects)) {
+    const area = asRecord(raw);
+    if (!area || typeof area.id !== "string") continue;
+    if (area.namespace !== undefined && area.namespace !== "melvorD" && area.namespace !== "melvorF") continue;
+    if (!area.id.startsWith("melvorD:") && !area.id.startsWith("melvorF:")) continue;
+    result.push({
+      id: area.id,
+      fishChance: readNum(area.fishChance) ?? 0,
+      specialChance: readNum(area.specialChance) ?? 0,
+      junkChance: readNum(area.junkChance) ?? 0,
+    });
+  }
+  return result;
+}
+
+function buildAllAgilityModifiers(liveGame: LiveRecord): {
+  obstacles: Record<string, ModEffectSpec[]>;
+  pillars: Record<string, ModEffectSpec[]>;
+} {
+  const agility = asRecord(liveGame.agility);
+  const obstacles: Record<string, ModEffectSpec[]> = {};
+  for (const raw of asArray(asRecord(agility?.actions)?.allObjects)) {
+    const obstacle = asRecord(raw);
+    if (!obstacle || typeof obstacle.id !== "string") continue;
+    const mods = mapModEffects(obstacle.modifiers);
+    if (mods.length > 0) obstacles[obstacle.id] = mods;
+  }
+  const pillars: Record<string, ModEffectSpec[]> = {};
+  for (const raw of asArray(asRecord(agility?.pillars)?.allObjects)) {
+    const pillar = asRecord(raw);
+    if (!pillar || typeof pillar.id !== "string") continue;
+    const mods = mapModEffects(pillar.modifiers);
+    if (mods.length > 0) pillars[pillar.id] = mods;
+  }
+  return { obstacles, pillars };
+}
+
+function buildItemStatModifiers(liveGame: LiveRecord): Record<string, ModEffectSpec[]> {
+  const out: Record<string, ModEffectSpec[]> = {};
+  for (const raw of asArray(asRecord(liveGame.items)?.allObjects)) {
+    const item = asRecord(raw);
+    if (!item || typeof item.id !== "string") continue;
+    if (item.namespace !== undefined && item.namespace !== "melvorD" && item.namespace !== "melvorF") continue;
+    if (!item.id.startsWith("melvorD:") && !item.id.startsWith("melvorF:")) continue;
+    const mods = mapModEffects(asRecord(item.stats)?.modifiers);
+    if (mods.length > 0) out[item.id] = mods;
+  }
+  return out;
+}
+
+function buildPrayerModifiers(liveGame: LiveRecord): Record<string, ModEffectSpec[]> {
+  const out: Record<string, ModEffectSpec[]> = {};
+  for (const raw of asArray(asRecord(liveGame.prayers)?.allObjects)) {
+    const prayer = asRecord(raw);
+    if (!prayer || typeof prayer.id !== "string") continue;
+    const mods = mapModEffects(asRecord(prayer.stats)?.modifiers);
+    if (mods.length > 0) out[prayer.id] = mods;
+  }
+  return out;
+}
+
+function mapAstrologySlots(rawSlots: unknown): AstrologyModSlotStatic[] {
+  return asArray(rawSlots).map((raw) => {
+    const slot = asRecord(raw) ?? {};
+    const stats = asRecord(slot.stats);
+    let description: string | undefined;
+    const describeFn = stats?.describePlain;
+    if (typeof describeFn === "function") {
+      try {
+        const text: unknown = describeFn.call(stats);
+        if (typeof text === "string" && text.trim().length > 0) description = text.trim();
+      } catch {
+        description = undefined;
+      }
+    }
+    return {
+      maxCount: Math.max(0, readNum(slot.maxCount) ?? 0),
+      costs: asArray(slot.costs).map((c) => Math.max(0, readNum(asRecord(c)?.quantity) ?? 0)),
+      unlockMasteryLevel: Math.max(
+        1,
+        ...asArray(slot.unlockRequirements).map((r) => readNum(asRecord(r)?.level) ?? 1)
+      ),
+      ...(description ? { description } : {}),
+      modifiers: mapModEffects(stats?.modifiers),
+    };
+  });
+}
+
+function buildAstrologyTemplates(liveGame: LiveRecord): AstrologyConstellationStatic[] {
+  const result: AstrologyConstellationStatic[] = [];
+  for (const raw of asArray(asRecord(asRecord(liveGame.astrology)?.actions)?.allObjects)) {
+    const c = asRecord(raw);
+    if (!c || typeof c.id !== "string") continue;
+    result.push({
+      id: c.id,
+      name: typeof c.name === "string" ? c.name : c.id,
+      level: Math.max(1, readNum(c.level) ?? 1),
+      skillIds: asArray(c.skills).flatMap((s) => {
+        const id = getPathId(s);
+        return id ? [id] : [];
+      }),
+      standardModifiers: mapAstrologySlots(c.standardModifiers),
+      uniqueModifiers: mapAstrologySlots(c.uniqueModifiers),
+    });
+  }
+  return result;
+}
+
+function buildSummoningTemplates(liveGame: LiveRecord): SummoningMarkStatic[] {
+  const result: SummoningMarkStatic[] = [];
+  for (const raw of asArray(asRecord(asRecord(liveGame.summoning)?.actions)?.allObjects)) {
+    const mark = asRecord(raw);
+    if (!mark || typeof mark.id !== "string") continue;
+    if (mark.namespace !== undefined && mark.namespace !== "melvorD" && mark.namespace !== "melvorF") continue;
+    if (!mark.id.startsWith("melvorD:") && !mark.id.startsWith("melvorF:")) continue;
+    const productId = asRecord(mark.product)?.id;
+    result.push({
+      id: mark.id,
+      tier: Math.max(0, readNum(mark.tier) ?? 1),
+      level: Math.max(1, readNum(mark.level) ?? 1),
+      skillIds: asArray(mark.skills).flatMap((s) => {
+        const id = getPathId(s);
+        return id ? [id] : [];
+      }),
+      ...(typeof productId === "string" ? { productItemId: productId } : {}),
+    });
+  }
+  return result;
+}
+
+function buildGamemodes(liveGame: LiveRecord): GamemodeStatic[] {
+  const result: GamemodeStatic[] = [];
+  for (const raw of asArray(asRecord(liveGame.gamemodes)?.allObjects)) {
+    const g = asRecord(raw);
+    if (!g || typeof g.id !== "string") continue;
+    if (g.namespace !== undefined && g.namespace !== "melvorD" && g.namespace !== "melvorF") continue;
+    if (!g.id.startsWith("melvorD:") && !g.id.startsWith("melvorF:")) continue;
+    result.push({
+      id: g.id,
+      name: typeof g.name === "string" ? g.name : g.id,
+      isPermaDeath: Boolean(g.isPermaDeath),
+      ...(typeof g.combatTriangleType === "string" ? { combatTriangleType: g.combatTriangleType } : {}),
+    });
+  }
+  return result;
+}
+
+function buildCombatTriangleSet(liveGame: LiveRecord): Record<string, CombatTriangleStatic> {
+  const source = asRecord(liveGame.normalCombatTriangleSet);
+  const out: Record<string, CombatTriangleStatic> = {};
+  if (!source) return out;
+  const toMatrix = (value: unknown): Record<string, Record<string, number>> | undefined => {
+    const matrix = asRecord(value);
+    if (!matrix) return undefined;
+    const result: Record<string, Record<string, number>> = {};
+    for (const [style, row] of Object.entries(matrix)) {
+      const rec = asRecord(row);
+      if (!rec) continue;
+      const inner: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rec)) {
+        if (typeof v === "number" && Number.isFinite(v)) inner[k] = v;
+      }
+      result[style] = inner;
+    }
+    return result;
+  };
+  for (const key of ["Standard", "Hardcore", "InvertedHardcore"]) {
+    const raw = asRecord(source[key]);
+    if (!raw) continue;
+    const damageModifier = toMatrix(raw.damageModifier);
+    const reductionModifier = toMatrix(raw.reductionModifier);
+    out[key] = {
+      ...(damageModifier ? { damageModifier } : {}),
+      ...(reductionModifier ? { reductionModifier } : {}),
+    };
+  }
+  return out;
+}
+
+function buildCartographyPois(liveGame: LiveRecord): Record<string, CartographyPoiStatic> {
+  const out: Record<string, CartographyPoiStatic> = {};
+  const worldMaps = asRecord(asRecord(liveGame.cartography)?.worldMaps);
+  for (const rawMap of asArray(worldMaps?.allObjects)) {
+    const map = asRecord(rawMap);
+    const mapId = typeof map?.id === "string" ? map.id : undefined;
+    const poiRegistry = asRecord(map?.pointsOfInterest);
+    for (const rawPoi of asArray(poiRegistry?.allObjects)) {
+      const poi = asRecord(rawPoi);
+      if (!poi || typeof poi.id !== "string") continue;
+      const hex = asRecord(poi.hex);
+      const q = readNum(hex?.q);
+      const r = readNum(hex?.r);
+      out[poi.id] = {
+        id: poi.id,
+        name: typeof poi.name === "string" ? poi.name : poi.id,
+        ...(mapId ? { mapId } : {}),
+        ...(q !== undefined ? { q } : {}),
+        ...(r !== undefined ? { r } : {}),
+        modifiers: mapModEffects(asRecord(poi.activeStats)?.modifiers),
+      };
+    }
+  }
+  return out;
+}
+
+function buildAttackStyles(liveGame: LiveRecord): AttackStyleStatic[] {
+  const result: AttackStyleStatic[] = [];
+  for (const raw of asArray(asRecord(liveGame.attackStyles)?.allObjects)) {
+    const style = asRecord(raw);
+    if (!style || typeof style.id !== "string") continue;
+    result.push({
+      id: style.id,
+      name: typeof style.name === "string" ? style.name : style.id,
+      ...(typeof style.attackType === "string" ? { attackType: style.attackType } : {}),
+      modifiers: mapModEffects(asRecord(style.stats)?.modifiers),
+    });
+  }
+  return result;
+}
+
+/** Strips live `*Ref` game-object handles so the catalog is JSON-safe. */
+export function serializeStaticCatalog(fullCatalog: StaticBaseCatalog): SerializableStaticCatalog {
+  return JSON.parse(
+    JSON.stringify(fullCatalog, (key, value) => (isLiveRefKey(key) ? undefined : value))
+  ) as SerializableStaticCatalog;
+}
+
+/** Builds the catalog payload from the live in-game `game` object. */
+export function buildCapeCatalog(nowIso: string = new Date().toISOString()): CapeCatalogV2 {
+  const liveGame: unknown = typeof game !== "undefined" ? game : undefined;
+  if (!liveGame) {
+    throw new Error("In-game `game` not found — run this on a loaded Melvor Idle page.");
+  }
+  const liveRecord = asRecord(liveGame);
+  if (!liveRecord) {
+    throw new Error("In-game `game` is not an object.");
+  }
+  const fullCatalog = buildStaticBaseCatalog(liveGame as Parameters<typeof buildStaticBaseCatalog>[0]);
+  const data = serializeStaticCatalog(fullCatalog);
+  return {
+    format: "cape-catalog-v2",
+    gameVersion: "v1.3.1",
+    generatedAt: nowIso,
+    namespaces: ["melvorD", "melvorF"],
+    data,
+    skillTemplates: buildSkillTemplates(liveRecord),
+    petModifiers: buildPetModifiers(liveRecord),
+    itemStatModifiers: buildItemStatModifiers(liveRecord),
+    prayerModifiers: buildPrayerModifiers(liveRecord),
+    astrologyTemplates: buildAstrologyTemplates(liveRecord),
+    summoningTemplates: buildSummoningTemplates(liveRecord),
+    gamemodes: buildGamemodes(liveRecord),
+    normalCombatTriangleSet: buildCombatTriangleSet(liveRecord),
+    normalResistanceCapPct:
+      readNum(asRecord(liveRecord.normalDamage)?.resistancCap) ?? 95,
+    cartographyPois: buildCartographyPois(liveRecord),
+    allItemModifiers: buildAllItemModifiers(liveRecord),
+    allItemEquipment: buildAllItemEquipment(liveRecord),
+    allAgilityObstacleModifiers: buildAllAgilityModifiers(liveRecord).obstacles,
+    allAgilityPillarModifiers: buildAllAgilityModifiers(liveRecord).pillars,
+    astrologyBaseRandomItemChances: buildAstrologyBaseRandomItemChances(liveRecord),
+    cookingBaseSuccessChance:
+      readNum(
+        (asRecord(asRecord(liveRecord.cooking)?.constructor) as { baseSuccessChance?: unknown } | undefined)
+          ?.baseSuccessChance
+      ) ?? 70,
+    attackStyles: buildAttackStyles(liveRecord),
+    allAgilityObstacleOrder: buildAllAgilityObstacleOrder(liveRecord),
+    synergyOrder: buildSynergyOrder(liveRecord),
+    fishingAreas: buildFishingAreas(liveRecord),
+    woodcuttingRandomProducts: buildWoodcuttingRandomProducts(liveRecord),
+    townshipBuildings: buildTownshipBuildings(liveRecord),
+    townshipGpPerCitizen: readNum(asRecord(liveRecord.township)?.GP_PER_CITIZEN) ?? 15,
+    townshipBaseTaxRate: readNum(asRecord(liveRecord.township)?.BASE_TAX_RATE) ?? 0,
+    townshipChanceForPet: readNum(asRecord(liveRecord.township)?.chanceForPet) ?? 1 / 120,
+    townshipSeasons: buildTownshipSeasons(liveRecord),
+  };
+}
+
+function buildTownshipSeasons(liveGame: LiveRecord): Record<string, ModEffectSpec[]> {
+  const out: Record<string, ModEffectSpec[]> = {};
+  for (const raw of asArray(asRecord(asRecord(liveGame.township)?.seasons)?.allObjects)) {
+    const season = asRecord(raw);
+    if (!season || typeof season.id !== "string") continue;
+    out[season.id] = mapModEffects(asRecord(season.stats)?.modifiers);
+  }
+  return out;
+}
+
+function buildTownshipBuildings(liveGame: LiveRecord): TownshipBuildingStatic[] {
+  const result: TownshipBuildingStatic[] = [];
+  for (const raw of asArray(asRecord(asRecord(liveGame.township)?.buildings)?.allObjects)) {
+    const building = asRecord(raw);
+    if (!building || typeof building.id !== "string") continue;
+    const provides: Record<string, TownshipBuildingProvidesStatic> = {};
+    const providesMap = building.provides;
+    if (providesMap instanceof Map) {
+      for (const [rawBiome, rawProvides] of providesMap.entries()) {
+        const biomeId = getPathId(rawBiome);
+        const p = asRecord(rawProvides);
+        if (!biomeId || !p) continue;
+        provides[biomeId] = {
+          population: readNum(p.population) ?? 0,
+          education: readNum(p.education) ?? 0,
+          happiness: readNum(p.happiness) ?? 0,
+          storage: readNum(p.storage) ?? 0,
+          worship: readNum(p.worship) ?? 0,
+          fortification: readNum(p.fortification) ?? 0,
+          soulStorage: readNum(p.soulStorage) ?? 0,
+        };
+      }
+    }
+    result.push({
+      id: building.id,
+      ...(typeof building.name === "string" ? { name: building.name } : {}),
+      maxUpgrades: readNum(building.maxUpgrades) ?? 0,
+      upgradeChainIds: asArray(building.upgradeChain).flatMap((b) => {
+        const id = getPathId(b);
+        return id ? [id] : [];
+      }),
+      provides,
+    });
+  }
+  return result;
+}
+
+/** Captures the live in-game `CompletionSnapshot` (used to validate the save-only adapter). */
+export function captureLiveSnapshot(): CompletionSnapshot {
+  const liveGame: unknown = typeof game !== "undefined" ? game : undefined;
+  if (!liveGame) {
+    throw new Error("In-game `game` not found — run this on a loaded Melvor Idle page.");
+  }
+  return captureCompletionSnapshot(liveGame as Parameters<typeof captureCompletionSnapshot>[0]);
+}
+
+/** Builds and downloads `catalog.json` in one console call. */
+export function captureCapeCatalog(): void {
+  downloadCapeCatalog(buildCapeCatalog());
+}
+
+/** Triggers a download of `catalog.json` from the provided catalog payload. */
+export function downloadCapeCatalog(catalog: CapeCatalogV2): void {
+  const json = JSON.stringify(catalog, null, 2);
+  const blob = new Blob([json], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "catalog.json";
+  a.click();
+  URL.revokeObjectURL(url);
+}

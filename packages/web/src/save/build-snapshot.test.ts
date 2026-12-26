@@ -1,0 +1,116 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { describe, expect, it } from "vitest";
+import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
+import type { CapeCatalogV2 } from "./catalog-capture.ts";
+import { buildSnapshotFromSave } from "./game-adapter.ts";
+import { collectActiveModifiers } from "./modifiers.ts";
+import { createSyntheticParsedSave } from "./test-fixtures.ts";
+
+const CATALOG_PATH = resolve(process.cwd(), "packages/web/static/catalog.json.gz.b64");
+const catalogRaw = gunzipSync(
+  Buffer.from(readFileSync(CATALOG_PATH, "utf8").replace(/\s+/g, ""), "base64")
+).toString("utf8");
+const catalog = JSON.parse(catalogRaw) as CapeCatalogV2;
+
+describe("buildSnapshotFromSave (synthetic fixtures)", () => {
+  it("detects Passive slot unlock from Into the Mist completions and checks Passive-slot items", () => {
+    const lockedSave = createSyntheticParsedSave({
+      dungeonCompletions: {},
+      equipment: [{ slot: "melvorD:Passive", item: "melvorF:Aorpheat_s_Signet_Ring" }],
+    });
+    const unlockedSave = createSyntheticParsedSave({
+      dungeonCompletions: { "melvorF:Into_the_Mist": 1 },
+      equipment: [{ slot: "melvorD:Passive", item: "melvorF:Aorpheat_s_Signet_Ring" }],
+    });
+
+    const lockedSnap = buildSnapshotFromSave(lockedSave, catalog);
+    const unlockedSnap = buildSnapshotFromSave(unlockedSave, catalog);
+
+    expect(lockedSnap.combat.passiveSlotUnlocked).toBe(false);
+    expect(unlockedSnap.combat.passiveSlotUnlocked).toBe(true);
+  });
+
+  it("does not apply Summoning synergy modifiers when mark levels have not unlocked the synergy", () => {
+    const lockedSynergySave = createSyntheticParsedSave({
+      equipment: [
+        { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Crow" },
+        { slot: "melvorD:Summon2", item: "melvorF:Summoning_Familiar_Monkey" },
+      ],
+      skills: {
+        "melvorD:Summoning": {
+          xp: 1_000_000,
+          unlocked: true,
+          skillSpecific: { marksUnlocked: { "melvorF:Crow": 1, "melvorF:Monkey": 1 } },
+        },
+      },
+    });
+    const unlockedSynergySave = createSyntheticParsedSave({
+      equipment: [
+        { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Crow" },
+        { slot: "melvorD:Summon2", item: "melvorF:Summoning_Familiar_Monkey" },
+      ],
+      skills: {
+        "melvorD:Summoning": {
+          xp: 1_000_000,
+          unlocked: true,
+          skillSpecific: { marksUnlocked: { "melvorF:Crow": 31, "melvorF:Monkey": 31 } },
+        },
+      },
+    });
+
+    const lockedMods = collectActiveModifiers(lockedSynergySave, catalog);
+    const unlockedMods = collectActiveModifiers(unlockedSynergySave, catalog);
+
+    expect(lockedMods.some((m) => m.source.startsWith("synergy:"))).toBe(false);
+    expect(unlockedMods.some((m) => m.source.startsWith("synergy:"))).toBe(true);
+    expect(buildSnapshotFromSave(lockedSynergySave, catalog).activeSummoningSynergyKey).toBeUndefined();
+    expect(buildSnapshotFromSave(unlockedSynergySave, catalog).activeSummoningSynergyKey).toBe(
+      "melvorF:Crow|melvorF:Monkey"
+    );
+  });
+
+  it("ignores depleted active potions with 0 charges", () => {
+    const depletedSave = createSyntheticParsedSave({
+      potionsActive: {
+        "melvorD:Woodcutting": { item: "melvorF:Bird_Nest_Potion_IV", charges: 0 },
+      },
+    });
+    const activeSave = createSyntheticParsedSave({
+      potionsActive: {
+        "melvorD:Woodcutting": { item: "melvorF:Bird_Nest_Potion_IV", charges: 10 },
+      },
+    });
+
+    expect(collectActiveModifiers(depletedSave, catalog).some((m) => m.source.startsWith("potion:"))).toBe(false);
+    expect(collectActiveModifiers(activeSave, catalog).some((m) => m.source.startsWith("potion:"))).toBe(true);
+  });
+
+  it("runs planner end-to-end on synthetic Standard and unsupported Adventure saves", () => {
+    const standardSave = createSyntheticParsedSave({
+      gameMode: "melvorD:Standard",
+      gp: 15_000_000,
+    });
+    const standardSnap = buildSnapshotFromSave(standardSave, catalog);
+    const plan = buildCompletionEstimatePlan(standardSnap, {
+      enabled: true,
+      allowManualBossClears: true,
+      dailyUptimeHours: 24,
+      defaultHintMetric: "netTimeSaved",
+      roadmapOrder: "netTimeSaved",
+      simulationFidelity: "fast",
+    });
+
+    expect(plan.isSupportedMode).toBe(true);
+    expect(plan.categories.length).toBe(5);
+    expect(plan.totalExpectedHours).toBeGreaterThan(0);
+    expect(plan.itemDemandRows?.length).toBeGreaterThan(0);
+    expect(plan.monsterRows?.length).toBeGreaterThan(0);
+
+    const adventureSave = createSyntheticParsedSave({ gameMode: "melvorF:Adventure" });
+    const adventureSnap = buildSnapshotFromSave(adventureSave, catalog);
+    expect(adventureSnap.isSupportedMode).toBe(false);
+    expect(adventureSnap.unsupportedReason).toBeTruthy();
+  });
+});

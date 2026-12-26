@@ -1,0 +1,8 @@
+node_modules/
+dist/
+dist-catalog-capture/
+.shared-ci/
+coverage/
+.DS_Store
+*.tsbuildinfo
+example_save.txt

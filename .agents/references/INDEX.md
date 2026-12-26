@@ -1,0 +1,26 @@
+# Melvor Idle v1.3.1 Reference Index
+
+Use this index to locate static Melvor Idle v1.3.1 game mechanics and data before querying the wiki.
+
+## Lookup Map
+
+| Mechanic / Game Data | File | Covers |
+| --- | --- | --- |
+| Bank capacity, Hardcore shop cap, Bank Slot Tokens, XP/Mastery curves, bank cleanup | [bank-and-progression.md](./bank-and-progression.md) | Base slots (12 demo / 20 full), Hardcore 88-slot shop cap, token sources, RuneScape XP formula, cleanup heuristics |
+| Archaeology Museum, equipment tiers, shop staples, openable containers, Farming/Herblore links | [items-and-skills.md](./items-and-skills.md) | Generic vs. unique artefacts, Museum milestones (`10`–`271`), gear level tiers, shop-buyable Cooking items, chests/nests |
+| Summoning familiars, shards, non-shard scaling, XP formula, synergies | [summoning.md](./summoning.md) | Unlock levels (`Ent`–`Devil`), 200 GP shard colors, `Bear` herb costs, usage XP formula, skilling synergies |
+| Township Tasks, item reserves, `Bank_Slot_Token` tasks, Casual Tasks | [township-tasks.md](./township-tasks.md) | Full-stack turn-in rule, `Bank_Slot_Token` tasks (`Elite`/`AoD`), item-demand reserve table, verified Casual Tasks |
+| Farming plot unlocks, plot states, AoD `Giant_Clay_Pot` costs | [farming.md](./farming.md) | Plot `state` enum (`0`–`4`), `AllotmentPlot16`–`19` & `HerbPlot13`–`16` unlock costs (`1,340` pots total), shop unlocks |
+| Fishing area requirements, Secret Area bottle, special drop weights | [fishing-areas.md](./fishing-areas.md) | Area table (`Barbarian_Gloves`, `Message_In_A_Bottle`, Cartography POI), `secretAreaUnlocked`, special/junk IDs |
+| Completion Log & Base Game `Cape_of_Completion` rules | [completion-mechanics.md](./completion-mechanics.md) | `totalProgressBaseGame` (`melvorD` + `melvorF`), category counts (`24` skills, `55,044` mastery, `1,281` items, `161` monsters, `56` pets), `ignoreCompletion`, UI hooks |
+| Skill XP, Mastery XP, preservation, doubling & Pet formulas | [skill-and-mastery-formulas.md](./skill-and-mastery-formulas.md) | `modifyInterval` (`50 ms` tick, `250 ms` min), `getBaseMasteryXPToAddForAction`, pool 25%/50% split, `rollForSkillPet`, `Ty`/`Saki`/dungeon/stronghold pets |
+| Non-combat Base Game skill mechanics & bottlenecks | [non-combat-skills-completion.md](./non-combat-skills-completion.md) | Woodcutting multi-tree, Mining rock HP/respawn, Fishing junk/special, Thieving stealth/stun, Firemaking global mastery, Cooking/Herblore/Summoning/Farming/Agility/Astrology/Township |
+| Combat TTK, idle-safety, Dungeons/Strongholds & rare items | [combat-and-drops-mechanics.md](./combat-and-drops-mechanics.md) | `computeHitchance`, Auto-Eat DR thresholds, Slayer XP/coins, `Impending_Darkness` rewards, Superior Stronghold pets, `Signet_Ring` / `Rhaelyx` / `Clue_Chasers_Insignia`, chest math |
+| Base Game speedup unlocks & synergy catalog | [completion-speedups-and-unlocks.md](./completion-speedups-and-unlocks.md) | Global XP/mastery unlocks, God Dungeon upgrades, 95% pool checkpoints, Astrology constellations, Agility pillars, Skillcapes, Potions |
+| Base Game Astrology constellations, Stardust slots, modifier scopes | [astrology-constellations.md](./astrology-constellations.md) | All 11 constellations and 66 slots (modifier IDs, scopes, unlock Mastery levels, rank counts), plus `currencyGain` / Mining / hidden-level modeling notes |
+
+## Granularity & Normalization Rules
+
+- Keep each reference file focused on a single mechanic, skill, or data domain so it stays small and cheap to read.
+- Whenever a file grows large or accumulates multiple distinct subsystems, split and normalize it into narrower topic files (for example, `archaeology-museum.md`, `equipment-tiers.md`, or `township-tasks.md`).
+- Update the **Lookup Map** table above in the same change whenever a reference file is added, split, or renamed.

@@ -5,18 +5,34 @@ on:
   pull_request:
   merge_group:
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
   ci:
     name: CI
     runs-on: ubuntu-latest
     steps:
-      # This check intentionally fails in repositories created from this template.
-      # Replace this step with your project's CI checks and keep the job name `CI`.
-      - name: Require project-specific CI outside the template
-        run: |
-          if [ "$GITHUB_REPOSITORY" != 'Hemocode-Containment/shared-ci-template' ]; then
-            echo '::error::Replace the template check with your project CI checks. Keep the job name CI.'
-            exit 1
-          fi
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build static web app
+        run: npm run build:web
+
+      - name: Audit web bundle
+        run: npm run audit:web

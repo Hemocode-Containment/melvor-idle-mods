@@ -1,0 +1,1291 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildVirtualCombatLoadout,
+  combatSkillArrival,
+  estimateSlayerCoinsPerHour,
+  evaluateBestMonsterFight,
+  evaluateDetailedMonsterFight,
+  simulateCombatCompletion,
+} from "./combat-sim.ts";
+import { xpForLevel, xpRemaining } from "./rates.ts";
+import { emptySimModifiers } from "./mastery-sim.ts";
+import { captureCompletionSnapshot } from "./snapshot.ts";
+import type {
+  CombatCurseSpellSnapshot,
+  CombatEquipmentItemSnapshot,
+  CompletionSnapshot,
+  MonsterSnapshot,
+  SkillSnapshot,
+} from "./types.ts";
+import type { CombatXpSegment } from "./combat-sim.ts";
+
+const STYLE_SKILL_IDS = [
+  "melvorD:Attack",
+  "melvorD:Strength",
+  "melvorD:Defence",
+  "melvorD:Ranged",
+  "melvorD:Magic",
+] as const;
+
+function styleXpOf(seg: CombatXpSegment, skillId: string): number {
+  switch (skillId) {
+    case "melvorD:Attack":
+      return seg.attackXp;
+    case "melvorD:Strength":
+      return seg.strengthXp;
+    case "melvorD:Defence":
+      return seg.defenceXp;
+    case "melvorD:Ranged":
+      return seg.rangedXp;
+    case "melvorD:Magic":
+      return seg.magicXp;
+    default:
+      return 0;
+  }
+}
+
+function makeSkill(id: string, name: string, level: number, xp: number, isCombat = true): SkillSnapshot {
+  return {
+    id,
+    name,
+    level,
+    virtualLevel: level,
+    xp,
+    unlocked: true,
+    isCombat,
+    hasMastery: false,
+    masteryPoolXp: 0,
+    baseMasteryPoolCap: 0,
+    effectiveMasteryPoolCap: 0,
+    masteryActions: [],
+    xpModPct: 0,
+    masteryXpModPct: 0,
+    intervalModPct: 0,
+    flatIntervalModMs: 0,
+    preservationPct: 0,
+    preservationCapPct: 80,
+    doublingPct: 0,
+    flatPrimaryQty: 0,
+    primaryQtyPct: 0,
+    petLocationChancePct: 0,
+    realmTotalMasteryActions: 9,
+    realmUnlockedMasteryActions: 5,
+    realmCurrentMasteryLevels: 100,
+    masteryTokenChancePct: 0,
+  };
+}
+
+function makeGear(
+  id: string,
+  slot: string,
+  overrides: Partial<CombatEquipmentItemSnapshot> = {}
+): CombatEquipmentItemSnapshot {
+  return {
+    id,
+    name: id,
+    validSlots: [slot],
+    occupiesSlots: [],
+    is2H: false,
+    attackSpeedMs: 4000,
+    stabAttackBonus: 0,
+    slashAttackBonus: 0,
+    blockAttackBonus: 0,
+    meleeStrengthBonus: 0,
+    rangedAttackBonus: 0,
+    rangedStrengthBonus: 0,
+    magicAttackBonus: 0,
+    magicDamageBonus: 0,
+    meleeDefenceBonus: 0,
+    rangedDefenceBonus: 0,
+    magicDefenceBonus: 0,
+    damageReductionPct: 0,
+    accuracyRatingPct: 0,
+    meleeAccuracyPct: 0,
+    rangedAccuracyPct: 0,
+    magicAccuracyPct: 0,
+    maxHitPct: 0,
+    meleeMaxHitPct: 0,
+    rangedMaxHitPct: 0,
+    magicMaxHitPct: 0,
+    flatMagicMaxHit: 0,
+    flatMinHit: 0,
+    minHitFromMaxPct: 0,
+    attackIntervalPct: 0,
+    flatAttackIntervalMs: 0,
+    lifestealPct: 0,
+    runePreservationPct: 0,
+    ammoPreservationPct: 0,
+    prayerPointPreservationPct: 0,
+    doubleRuneProvision: false,
+    dragonBreathReductionPct: 0,
+    bypassSlayerItems: false,
+    slayerAreaNegation: 0,
+    damageToSlayerTasksPct: 0,
+    damageToMonstersInAreaPct: 0,
+    specialDamageMultiplier: 1,
+    providedRunes: [],
+    skillReqs: [],
+    ...overrides,
+  };
+}
+
+function makeCombatSnapshot(): CompletionSnapshot {
+  const equipment: Record<string, CombatEquipmentItemSnapshot> = {
+    "melvorD:Rune_Dagger": makeGear("melvorD:Rune_Dagger", "melvorD:Weapon", {
+      attackType: "melee",
+      attackSpeedMs: 2200,
+      stabAttackBonus: 25,
+      meleeStrengthBonus: 22,
+    }),
+    "melvorF:Ultima_Godsword": makeGear("melvorF:Ultima_Godsword", "melvorD:Weapon", {
+      attackType: "melee",
+      is2H: true,
+      occupiesSlots: ["melvorD:Shield"],
+      attackSpeedMs: 3800,
+      slashAttackBonus: 174,
+      meleeStrengthBonus: 365,
+      damageReductionPct: 8,
+      specialDamageMultiplier: 1.65,
+      skillReqs: [
+        { skillId: "melvorD:Attack", level: 90 },
+        { skillId: "melvorD:Strength", level: 90 },
+      ],
+    }),
+    "melvorD:Sunset_Rapier": makeGear("melvorD:Sunset_Rapier", "melvorD:Weapon", {
+      attackType: "melee",
+      attackSpeedMs: 2400,
+      stabAttackBonus: 72,
+      meleeStrengthBonus: 82,
+      skillReqs: [{ skillId: "melvorD:Attack", level: 70 }],
+    }),
+    "melvorD:Mirror_Shield": makeGear("melvorD:Mirror_Shield", "melvorD:Shield", {
+      meleeDefenceBonus: 15,
+      damageReductionPct: 2,
+    }),
+    "melvorD:Dragonfire_Shield": makeGear("melvorD:Dragonfire_Shield", "melvorD:Shield", {
+      meleeDefenceBonus: 65,
+      damageReductionPct: 8,
+      dragonBreathReductionPct: 100,
+    }),
+    "melvorF:Cloudburst_Staff": makeGear("melvorF:Cloudburst_Staff", "melvorD:Weapon", {
+      attackType: "magic",
+      is2H: true,
+      occupiesSlots: ["melvorD:Shield"],
+      attackSpeedMs: 2600,
+      magicAttackBonus: 40,
+      magicDamageBonus: 25,
+      flatMagicMaxHit: 40,
+      providedRunes: ["melvorD:Water_Rune"],
+    }),
+    "melvorF:Aeris_God_Platebody": makeGear("melvorF:Aeris_God_Platebody", "melvorD:Platebody", {
+      rangedAttackBonus: 30,
+      damageReductionPct: 8,
+    }),
+    "melvorD:Ancient_Arrows": makeGear("melvorD:Ancient_Arrows", "melvorD:Quiver", {
+      ammoType: 0,
+      rangedStrengthBonus: 68,
+    }),
+    "melvorF:Stormsnap": makeGear("melvorF:Stormsnap", "melvorD:Weapon", {
+      attackType: "ranged",
+      ammoTypeRequired: 0,
+      is2H: true,
+      occupiesSlots: ["melvorD:Shield"],
+      attackSpeedMs: 3200,
+      rangedAttackBonus: 95,
+      rangedStrengthBonus: 90,
+    }),
+  };
+
+  const monster: MonsterSnapshot = {
+    id: "melvorF:Aeris",
+    name: "Aeris",
+    combatLevel: 650,
+    killCount: 0,
+    isBoss: true,
+    canSlayer: false,
+    maxHitpoints: 10_000,
+    attackType: "ranged",
+    maxHit: 410,
+    attackIntervalMs: 3000,
+    evasionMelee: 18_000,
+    evasionRanged: 55_000,
+    evasionMagic: 35_000,
+    accuracy: 45_000,
+    damageReductionPct: 25,
+    slayerLevelReq: 0,
+    inSlayerArea: false,
+    specialSummary: {
+      expectedDamageMultiplier: 1.35,
+      peakRawHit: 600,
+      hasDragonbreath: false,
+      healPerTurnPct: 0,
+      playerSkipRatio: 0.1,
+    },
+    dropItems: [],
+  };
+
+  return {
+    gamemodeId: "melvorD:Standard",
+    gamemodeName: "Standard",
+    isHardcore: false,
+    isSupportedMode: true,
+    hasExpansionsActive: false,
+    gp: 50_000_000,
+    slayerCoins: 100_000,
+    combat: {
+      maxHitpoints: 990,
+      autoEatThresholdPct: 40,
+      autoEatEfficiencyPct: 100,
+      damageReductionPct: 0,
+      attackIntervalMs: 2200,
+      attackType: "melee",
+      accuracy: 2500,
+      minHit: 1,
+      maxHit: 30,
+      evasionMelee: 2000,
+      evasionRanged: 2000,
+      evasionMagic: 2000,
+      monsterRespawnMs: 3000,
+      hasSlayerBypass: false,
+      slayerAreaNegation: 0,
+    },
+    combatCatalog: {
+      equipment,
+      ownedEquipmentIds: [
+        "melvorD:Rune_Dagger",
+        "melvorF:Ultima_Godsword",
+        "melvorD:Sunset_Rapier",
+        "melvorD:Mirror_Shield",
+        "melvorD:Dragonfire_Shield",
+        "melvorF:Cloudburst_Staff",
+        "melvorF:Aeris_God_Platebody",
+        "melvorD:Ancient_Arrows",
+        "melvorF:Stormsnap",
+      ],
+      spells: [
+        {
+          id: "melvorD:WaterSurge",
+          name: "Water Surge",
+          level: 85,
+          maxHit: 24.5,
+          allowDamageModifiers: true,
+          runesPerCast: [
+            { itemId: "melvorD:Water_Rune", quantity: 10 },
+            { itemId: "melvorD:Blood_Rune", quantity: 1 },
+          ],
+        },
+      ],
+      prayers: [
+        {
+          id: "melvorF:Piety",
+          name: "Piety",
+          level: 85,
+          pointsPerPlayer: 7,
+          pointsPerEnemy: 0,
+          pointsPerRegen: 0,
+          accuracyPct: 0,
+          meleeAccuracyPct: 20,
+          rangedAccuracyPct: 0,
+          magicAccuracyPct: 0,
+          meleeMaxHitPct: 20,
+          rangedMaxHitPct: 0,
+          magicMaxHitPct: 0,
+          minHitFromMaxPct: 0,
+          damageReductionPct: 0,
+          evasionPct: 0,
+          meleeEvasionPct: 0,
+          rangedEvasionPct: 0,
+          magicEvasionPct: 0,
+        },
+      ],
+      slayerCategories: [
+        {
+          id: "melvorF:Master",
+          name: "Master",
+          levelReq: 85,
+          currencyPercent: 10,
+          monsterIds: ["melvorF:DarkKnight"],
+        },
+      ],
+    },
+    skills: {
+      "melvorD:Attack": makeSkill("melvorD:Attack", "Attack", 92, 6_600_000),
+      "melvorD:Strength": makeSkill("melvorD:Strength", "Strength", 92, 6_600_000),
+      "melvorD:Defence": makeSkill("melvorD:Defence", "Defence", 90, 5_400_000),
+      "melvorD:Hitpoints": makeSkill("melvorD:Hitpoints", "Hitpoints", 95, 8_800_000),
+      "melvorD:Ranged": makeSkill("melvorD:Ranged", "Ranged", 92, 6_600_000),
+      "melvorD:Magic": makeSkill("melvorD:Magic", "Magic", 92, 6_600_000),
+      "melvorD:Prayer": makeSkill("melvorD:Prayer", "Prayer", 90, 5_400_000),
+      "melvorD:Slayer": makeSkill("melvorD:Slayer", "Slayer", 90, 5_400_000),
+    },
+    items: {},
+    monsters: {
+      "melvorF:Aeris": monster,
+      "melvorF:DarkKnight": {
+        ...monster,
+        id: "melvorF:DarkKnight",
+        name: "Dark Knight",
+        combatLevel: 350,
+        isBoss: false,
+        canSlayer: true,
+        maxHitpoints: 4500,
+        inSlayerArea: true,
+        slayerLevelReq: 85,
+        damageReductionPct: 5,
+        evasionMelee: 15_000,
+        specialSummary: undefined,
+      },
+    },
+    dungeons: {},
+    pets: {},
+    shopPurchasedIds: [],
+    agilityBuiltObstacleIds: [],
+    astrologyPurchasedLevels: {},
+    summoningMarkCounts: {},
+    townshipTasksCompleted: 0,
+    townshipBuildingCount: 0,
+    farmingPlotCount: 3,
+    globalModifiers: {
+      halveSkillInterval: false,
+      halveSkillXp: false,
+      halveMasteryXp: false,
+      globalDoublingPct: 0,
+      offItemChancePct: 0,
+      combatLootDoublingPct: 0,
+      currencyGainPct: 0,
+      allowSignetDrops: false,
+      woodcuttingTreeLimit: 1,
+      cannotFishJunk: false,
+      fishingSpecialShiftPct: 0,
+      fishingExtraSpecialPct: 0,
+      thievingStealth: 0,
+      thievingStunIntervalPct: 0,
+      thievingAreaUniquePct: 0,
+      flatMiningNodeHp: 0,
+      noMiningNodeDamagePct: 0,
+    },
+    currentProgress: {
+      skillLevelsCurrent: 2200,
+      skillLevelsMax: 2376,
+      masteryCurrent: 45_000,
+      masteryMax: 55_044,
+      itemsCurrent: 1100,
+      itemsMax: 1281,
+      monstersCurrent: 140,
+      monstersMax: 161,
+      petsCurrent: 45,
+      petsMax: 56,
+      totalPercent: 85,
+    },
+  };
+}
+
+describe("combat-sim", () => {
+  it("picks best owned per-style loadouts even when active set wears skilling gear, and enforces 1H swap for Mirror Shield / Dragonfire Shield", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+
+    const melee = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    expect(melee.slots["melvorD:Weapon"]?.id).toBe("melvorF:Ultima_Godsword");
+    expect(melee.slots["melvorD:Shield"]).toBeUndefined();
+    expect(melee.maxHit).toBeGreaterThan(400);
+
+    // Enforcing Mirror Shield in Strange Cave swaps off 2H Ultima to 1H Sunset Rapier.
+    const slayerForce = buildVirtualCombatLoadout({
+      snapshot: snap,
+      style: "melee",
+      mods,
+      progressionMode: "owned",
+      requiredSlayerItemId: "melvorD:Mirror_Shield",
+    });
+    expect(slayerForce.slots["melvorD:Shield"]?.id).toBe("melvorD:Mirror_Shield");
+    expect(slayerForce.slots["melvorD:Weapon"]?.id).toBe("melvorD:Sunset_Rapier");
+
+    // Cloudburst Staff supplies Water Runes infinitely so only Blood Rune remains in runesPerCast.
+    const magic = buildVirtualCombatLoadout({ snapshot: snap, style: "magic", mods, progressionMode: "owned" });
+    expect(magic.slots["melvorD:Weapon"]?.id).toBe("melvorF:Cloudburst_Staff");
+    expect(magic.runesPerCast.map((r) => r.itemId)).toEqual(["melvorD:Blood_Rune"]);
+  });
+
+  it("evaluates enemy specials, Dragonbreath defense, and exact Melvor damage-to-XP ratios", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const aeris = snap.monsters["melvorF:Aeris"]!;
+    const melee = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+
+    const fight = evaluateDetailedMonsterFight({
+      snapshot: snap,
+      monster: aeris,
+      loadout: melee,
+      mods,
+    });
+    expect(fight.secondsPerKill).toBeGreaterThan(15);
+    expect(fight.enemyMaxHitAfterDr).toBeGreaterThan(300);
+    // 10,000 HP = 1,000 normHp -> 4,000 melee XP & 1,330 HP XP.
+    expect(Math.round(fight.xpPerKill.attack + fight.xpPerKill.strength + fight.xpPerKill.defence)).toBe(4000);
+    expect(Math.round(fight.xpPerKill.hitpoints)).toBe(1330);
+    expect(fight.xpPerKill.prayer).toBeGreaterThan(1000);
+
+    // evaluateBestMonsterFight detects unsafe Dragonbreath (600 > 396 Auto-Eat) and swaps 2H Ultima to 1H + Dragonfire Shield.
+    const dragon: MonsterSnapshot = {
+      ...aeris,
+      id: "melvorD:BlackDragon",
+      attackType: "ranged",
+      specialSummary: {
+        expectedDamageMultiplier: 1.4,
+        peakRawHit: 850,
+        hasDragonbreath: true,
+        healPerTurnPct: 0,
+        playerSkipRatio: 0,
+      },
+    };
+    const fDragon = evaluateBestMonsterFight({ snapshot: snap, monster: dragon, mods, progressionMode: "owned" });
+    expect(fDragon.loadout.slots["melvorD:Shield"]?.id).toBe("melvorD:Dragonfire_Shield");
+    expect(fDragon.loadout.slots["melvorD:Weapon"]?.id).toBe("melvorD:Sunset_Rapier");
+    expect(fDragon.isIdleSafe).toBe(true);
+  });
+
+  it("deducts Combat/HP/Prayer/Slayer XP from dungeon/monster grinds instead of double-counting", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+
+    const baseSim = simulateCombatCompletion({ snapshot: snap, mods });
+    const withHugeGrindCredit = simulateCombatCompletion({
+      snapshot: snap,
+      mods,
+      grindCredit: {
+        earnedXp: {
+          attack: 5_000_000,
+          strength: 5_000_000,
+          defence: 5_000_000,
+          hitpoints: 4_000_000,
+          ranged: 5_000_000,
+          magic: 5_000_000,
+          prayer: 8_000_000,
+          slayer: 8_000_000,
+        },
+        foodHpUsed: 0,
+        prayerPointsUsed: 0,
+        runesUsed: 0,
+      },
+    });
+    expect(withHugeGrindCredit.combatSkillsHours).toBeLessThan(baseSim.combatSkillsHours * 0.35);
+
+    const sc = estimateSlayerCoinsPerHour(snap, mods, 90);
+    expect(sc.slayerCoinsPerHour).toBeGreaterThan(20_000);
+  });
+
+  it("extracts real monster equipmentStats and multi-set owned gear in captureCompletionSnapshot", () => {
+    const mockGame = {
+      currentGamemode: { id: "melvorD:Standard", name: "Standard", isPermaDeath: false },
+      registeredNamespaces: { hasNamespace: () => false },
+      gp: { amount: 1_000_000 },
+      slayerCoins: { amount: 5000 },
+      skills: { allObjects: [] },
+      items: {
+        allObjects: [
+          {
+            id: "melvorD:Sunset_Rapier",
+            name: "Sunset Rapier",
+            namespace: "melvorD",
+            sellsFor: { quantity: 100 },
+            validSlots: [{ id: "melvorD:Weapon" }],
+          },
+        ],
+        equipment: {
+          allObjects: [
+            {
+              id: "melvorD:Sunset_Rapier",
+              name: "Sunset Rapier",
+              namespace: "melvorD",
+              attackType: "melee",
+              validSlots: [{ id: "melvorD:Weapon" }],
+              occupies: [],
+              equipmentStats: [
+                { key: "attackSpeed", value: 2400 },
+                { key: "stabAttackBonus", value: 72 },
+                { key: "meleeStrengthBonus", value: 82 },
+              ],
+              modifiers: [],
+              equipRequirements: [{ type: "SkillLevel", level: 70, skill: { id: "melvorD:Attack" } }],
+            },
+          ],
+        },
+      },
+      monsters: {
+        allObjects: [
+          {
+            id: "melvorF:Aeris",
+            name: "Aeris",
+            namespace: "melvorF",
+            combatLevel: 650,
+            isBoss: true,
+            attackType: "ranged",
+            levels: { Hitpoints: 1000, Defence: 450, Ranged: 800, Magic: 500 },
+            equipmentStats: [
+              { key: "attackSpeed", value: 3000 },
+              { key: "resistance", value: 25, damageType: { id: "melvorD:Normal" } },
+              { key: "rangedStrengthBonus", value: 2 },
+              { key: "rangedDefenceBonus", value: 80 },
+            ],
+            lootChance: 100,
+            lootTable: { drops: [], totalWeight: 1 },
+          },
+        ],
+      },
+      dungeons: { allObjects: [] },
+      pets: { allObjects: [] },
+      combat: {
+        player: {
+          attackType: "melee",
+          stats: { maxHitpoints: 990, attackInterval: 2600, accuracy: 1000, minHit: 1, maxHit: 50, evasion: {} },
+          equipment: { equippedArray: [], checkForItem: () => false },
+          equipmentSets: [
+            {
+              equipment: {
+                equippedArray: [{ isEmpty: false, item: { id: "melvorD:Sunset_Rapier" } }],
+              },
+            },
+          ],
+        },
+      },
+      stats: { itemFindCount: () => 1, monsterKillCount: () => 0 },
+      bank: { getQty: () => 0 },
+      modifiers: {},
+      completion: {},
+    } as unknown as Parameters<typeof captureCompletionSnapshot>[0];
+
+    const snap = captureCompletionSnapshot(mockGame);
+    expect(snap.monsters["melvorF:Aeris"]?.damageReductionPct).toBe(25);
+    expect(snap.monsters["melvorF:Aeris"]?.attackIntervalMs).toBe(3000);
+    expect(snap.monsters["melvorF:Aeris"]?.evasionRanged).toBe((450 + 9) * (80 + 64));
+    expect(snap.combatCatalog?.ownedEquipmentIds).toContain("melvorD:Sunset_Rapier");
+    expect(snap.items["melvorD:Sunset_Rapier"]?.equipped).toBe(true);
+  });
+
+  it("applies Auto Eat efficiency as a percentage and assigns 100% melee XP to the trained substyle", () => {
+    const snap60 = makeCombatSnapshot();
+    snap60.combat.autoEatEfficiencyPct = 60;
+    const snap100 = makeCombatSnapshot();
+    snap100.combat.autoEatEfficiencyPct = 100;
+    const mods = emptySimModifiers();
+    const atkLoadout = buildVirtualCombatLoadout({
+      snapshot: snap60,
+      style: "melee",
+      mods,
+      progressionMode: "owned",
+      meleeSubStyle: "Attack",
+    });
+    const monster = snap60.monsters["melvorF:Aeris"]!;
+    const fight60 = evaluateDetailedMonsterFight({ snapshot: snap60, monster, loadout: atkLoadout, mods });
+    const fight100 = evaluateDetailedMonsterFight({ snapshot: snap100, monster, loadout: atkLoadout, mods });
+
+    expect(fight60.foodHpPerHour).toBeGreaterThan(fight100.foodHpPerHour * 1.5);
+    expect(fight60.xpPerKill.attack).toBeGreaterThan(0);
+    expect(fight60.xpPerKill.strength).toBe(0);
+    expect(fight60.xpPerKill.defence).toBe(0);
+  });
+
+  it("derives combat upkeep hours from live Cooking, Runecrafting, and Slayer Resupply rates", () => {
+    const snap = makeCombatSnapshot();
+    snap.skills["melvorD:Cooking"] = {
+      ...makeSkill("melvorD:Cooking", "Cooking", 95, 9_000_000, false),
+      hasMastery: true,
+      masteryActions: [
+        {
+          id: "melvorD:Whale",
+          name: "Whale",
+          levelReq: 95,
+          masteryLevel: 99,
+          masteryXp: 14_000_000,
+          baseIntervalMs: 3000,
+          baseXp: 200,
+          productId: "melvorD:Whale",
+          productQty: 1,
+          healsFor: 48,
+          perfectChancePct: 50,
+          inputs: [{ itemId: "melvorD:Raw_Whale", quantity: 1 }],
+        },
+      ],
+    };
+    snap.skills["melvorD:Runecrafting"] = {
+      ...makeSkill("melvorD:Runecrafting", "Runecrafting", 85, 3_500_000, false),
+      hasMastery: true,
+      masteryActions: [
+        {
+          id: "melvorD:Water_Rune",
+          name: "Water Rune",
+          levelReq: 5,
+          masteryLevel: 99,
+          masteryXp: 14_000_000,
+          baseIntervalMs: 2000,
+          baseXp: 10,
+          productId: "melvorD:Water_Rune",
+          productQty: 8,
+          inputs: [{ itemId: "melvorD:Rune_Essence", quantity: 1 }],
+        },
+      ],
+    };
+    const baseSim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+    const scBoostMods = emptySimModifiers();
+    scBoostMods.slayerCoinGainPct = 50;
+    const boostedSim = simulateCombatCompletion({ snapshot: snap, mods: scBoostMods });
+
+    expect(baseSim.upkeepHours).toBeGreaterThan(0);
+    expect(boostedSim.upkeepHours).toBeLessThan(baseSim.upkeepHours);
+  });
+
+  it("discovers milestone gear dynamically, handles providedRuneQuantities + doubleRuneProvision, and optimizes loadouts via coordinate descent", () => {
+    const snap = makeCombatSnapshot();
+    // Add an unowned Cape_of_Completion (must be excluded) and a custom unowned milestone helmet (must be discovered dynamically).
+    snap.combatCatalog!.equipment["melvorF:Cape_of_Completion"] = makeGear("melvorF:Cape_of_Completion", "melvorD:Cape", {
+      damageReductionPct: 15,
+      meleeStrengthBonus: 50,
+    });
+    snap.combatCatalog!.equipment["melvorF:Custom_God_Helm"] = makeGear("melvorF:Custom_God_Helm", "melvorD:Helmet", {
+      damageReductionPct: 12,
+      meleeStrengthBonus: 20,
+    });
+    const msMelee = buildVirtualCombatLoadout({
+      snapshot: snap,
+      style: "melee",
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+    });
+    expect(msMelee.slots["melvorD:Helmet"]?.id).toBe("melvorF:Custom_God_Helm");
+    expect(msMelee.slots["melvorD:Cape"]?.id).not.toBe("melvorF:Cape_of_Completion");
+
+    // providedRuneQuantities: 4 Water Runes provided, doubled to 8 with doubleRuneProvision -> 2 remaining out of 10.
+    const magicSnap = makeCombatSnapshot();
+    magicSnap.combatCatalog!.equipment["melvorF:Ocean_Song"] = makeGear("melvorF:Ocean_Song", "melvorD:Weapon", {
+      attackType: "magic",
+      attackSpeedMs: 2600,
+      magicAttackBonus: 50,
+      magicDamageBonus: 30,
+      providedRunes: ["melvorD:Water_Rune"],
+      providedRuneQuantities: [{ itemId: "melvorD:Water_Rune", quantity: 4 }],
+    });
+    magicSnap.combatCatalog!.ownedEquipmentIds = ["melvorF:Ocean_Song"];
+    const dblMods = emptySimModifiers();
+    dblMods.magicDoubleRuneProvision = true;
+    const magic = buildVirtualCombatLoadout({
+      snapshot: magicSnap,
+      style: "magic",
+      mods: dblMods,
+      progressionMode: "owned",
+    });
+    expect(magic.runesPerCast).toEqual([
+      { itemId: "melvorD:Water_Rune", quantity: 2 },
+      { itemId: "melvorD:Blood_Rune", quantity: 1 },
+    ]);
+
+    // Structured weapon & monster specialAttacks + live combatTriangle override.
+    snap.combat.combatTriangle = {
+      damageModifier: { melee: { ranged: 1.5, melee: 1, magic: 0.75 }, ranged: { melee: 0.75, ranged: 1, magic: 1.5 }, magic: { melee: 1.5, ranged: 0.75, magic: 1 } },
+      reductionModifier: { melee: { ranged: 1.25, melee: 1, magic: 0.5 }, ranged: { melee: 0.75, ranged: 1, magic: 1.25 }, magic: { melee: 1.25, ranged: 0.75, magic: 1 } },
+    };
+    const specMonster: MonsterSnapshot = {
+      ...snap.monsters["melvorF:Aeris"]!,
+      specialAttacks: [
+        {
+          chance: 50,
+          attackCount: 1,
+          attackIntervalMs: 3000,
+          cantMiss: true,
+          lifestealPct: 0,
+          isDragonbreath: false,
+          stunChance: 0,
+          stunTurns: 0,
+          healPct: 0,
+          damageEntries: [{ kind: "TargetMaxHP", minPct: 30, maxPct: 30, fixedValue: 0, roll: false, character: "Target" }],
+        },
+      ],
+    };
+    const specFight = evaluateBestMonsterFight({
+      snapshot: snap,
+      monster: specMonster,
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+    });
+    expect(specFight.enemyMaxHitAfterDr).toBeGreaterThan(0);
+    expect(specFight.secondsPerKill).toBeGreaterThan(0);
+  });
+
+  it("applies Ranged Rapid (-400ms), ignores halveSkillInterval in combat, tier-gates dungeon gear, and deducts banked food/runes/prayer from upkeep", () => {
+    const snap = makeCombatSnapshot();
+    snap.globalModifiers.halveSkillInterval = true;
+    snap.combatCatalog!.equipment["melvorF:God_Plate"] = makeGear("melvorF:God_Plate", "melvorD:Platebody", {
+      damageReductionPct: 12,
+      dungeonReqId: "melvorF:Air_God_Dungeon",
+    });
+    snap.combatCatalog!.equipment["melvorF:Test_Bow"] = makeGear("melvorF:Test_Bow", "melvorD:Weapon", {
+      attackType: "ranged",
+      attackSpeedMs: 2600,
+      is2H: true,
+      occupiesSlots: ["melvorD:Shield"],
+      rangedAttackBonus: 120,
+      rangedStrengthBonus: 500,
+    });
+    snap.combatCatalog!.ownedEquipmentIds.push("melvorF:Test_Bow");
+
+    // Ranged Rapid subtracts 400ms (2600 -> 2200ms); halveSkillInterval must NOT halve combat speed!
+    const rangedLoadout = buildVirtualCombatLoadout({
+      snapshot: snap,
+      style: "ranged",
+      mods: emptySimModifiers(),
+      progressionMode: "owned",
+    });
+    expect(rangedLoadout.attackSpeedMs).toBe(2200);
+    expect(rangedLoadout.slots["melvorD:Shield"]).toBeUndefined();
+
+    // Tier-gated milestone: God Dungeon platebody requires combat >= 85 (or actual clear), so Lv 50 cannot equip it.
+    const lowTier = buildVirtualCombatLoadout({
+      snapshot: snap,
+      style: "melee",
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+      levelOverrides: { "melvorD:Attack": 50, "melvorD:Strength": 50, "melvorD:Defence": 50, "melvorD:Ranged": 50, "melvorD:Magic": 50 },
+    });
+    expect(lowTier.slots["melvorD:Platebody"]?.id).not.toBe("melvorF:God_Plate");
+
+    const highTier = buildVirtualCombatLoadout({
+      snapshot: snap,
+      style: "melee",
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+      levelOverrides: { "melvorD:Attack": 90, "melvorD:Strength": 90, "melvorD:Defence": 90, "melvorD:Ranged": 90, "melvorD:Magic": 90 },
+    });
+    expect(highTier.slots["melvorD:Platebody"]?.id).toBe("melvorF:God_Plate");
+
+    // Banked food, runes, and prayer points reduce combat upkeepHours cleanly.
+    const upkeepBase = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() }).upkeepHours;
+    snap.combat.prayerPoints = 50_000_000;
+    snap.skills["melvorD:Cooking"] = {
+      ...makeSkill("melvorD:Cooking", "Cooking", 95, 9_000_000, false),
+      hasMastery: true,
+      masteryActions: [
+        {
+          id: "melvorD:Whale",
+          name: "Whale",
+          levelReq: 95,
+          masteryLevel: 99,
+          masteryXp: 14_000_000,
+          baseIntervalMs: 3000,
+          baseXp: 200,
+          productId: "melvorD:Whale",
+          productQty: 1,
+          healsFor: 48,
+          inputs: [],
+        },
+      ],
+    };
+    snap.items["melvorD:Whale"] = {
+      id: "melvorD:Whale",
+      name: "Whale",
+      discovered: true,
+      bankQty: 5_000_000,
+      equipped: false,
+      sellsForGp: 100,
+      type: "Food",
+      category: "Cooking",
+      sources: [],
+    };
+    snap.items["melvorD:Water_Rune"] = {
+      id: "melvorD:Water_Rune",
+      name: "Water Rune",
+      discovered: true,
+      bankQty: 50_000_000,
+      equipped: false,
+      sellsForGp: 1,
+      type: "Rune",
+      category: "Runecrafting",
+      sources: [],
+    };
+    const upkeepCovered = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() }).upkeepHours;
+    expect(upkeepBase).toBeGreaterThan(0);
+    expect(upkeepCovered).toBe(0);
+  });
+
+  it("prices Prayer/Hitpoints/Slayer arrival on concurrent combat XP instead of residual-only hours", () => {
+    const snap = makeCombatSnapshot();
+    snap.skills["melvorD:Prayer"] = makeSkill("melvorD:Prayer", "Prayer", 52, xpForLevel(52));
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+    expect(sim.xpSegments.length).toBeGreaterThan(0);
+
+    const arrival = combatSkillArrival(sim, snap, "melvorD:Prayer", 99);
+    expect(arrival.hours).toBeGreaterThan(0);
+
+    // Independent re-derivation from the exposed segment stream.
+    const need = xpRemaining(snap.skills["melvorD:Prayer"]!.xp, 99);
+    let accXp = 0;
+    let accHours = 0;
+    let walked = -1;
+    for (const seg of sim.xpSegments) {
+      if (seg.prayerXp > 0 && accXp + seg.prayerXp >= need) {
+        walked = accHours + seg.hours * ((need - accXp) / seg.prayerXp);
+        break;
+      }
+      accXp += seg.prayerXp;
+      accHours += seg.hours;
+    }
+    if (walked < 0) walked = accHours;
+    expect(arrival.hours).toBeCloseTo(walked, 6);
+
+    // Solo residual Prayer training means the target is not reached during combat.
+    const concurrentHours = sim.xpSegments.filter((seg) => seg.concurrent).reduce((s, seg) => s + seg.hours, 0);
+    if ((sim.bySkillHours["melvorD:Prayer"] ?? 0) > 0) {
+      expect(arrival.duringCombat).toBe(false);
+      expect(arrival.hours).toBeGreaterThan(concurrentHours);
+    } else {
+      expect(arrival.duringCombat).toBe(true);
+      expect(arrival.hours).toBeLessThanOrEqual(concurrentHours);
+    }
+
+    // Residual totals stay residual-only: arrival never shrinks the combat total below its own sequence.
+    const totalSegmentHours = sim.xpSegments.reduce((s, seg) => s + seg.hours, 0);
+    expect(arrival.hours).toBeLessThanOrEqual(totalSegmentHours + 1e-6);
+
+    const slayer90 = combatSkillArrival(sim, snap, "melvorD:Slayer", 90);
+    const slayer99 = combatSkillArrival(sim, snap, "melvorD:Slayer", 99);
+    expect(slayer90.hours).toBeLessThanOrEqual(slayer99.hours);
+
+    for (const skillId of ["melvorD:Prayer", "melvorD:Hitpoints"]) {
+      let prev = 0;
+      for (const lvl of [60, 70, 80, 90, 95, 99]) {
+        const hours = combatSkillArrival(sim, snap, skillId, lvl).hours;
+        expect(hours).toBeGreaterThanOrEqual(prev);
+        prev = hours;
+      }
+    }
+  });
+
+  it("carries each combat style's own XP on the segments that train it", () => {
+    const snap = makeCombatSnapshot();
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+
+    // Every style segment grants exactly the XP that style still needs after the grind credit.
+    for (const skillId of STYLE_SKILL_IDS) {
+      const segmentTotal = sim.xpSegments.reduce((sum, seg) => sum + styleXpOf(seg, skillId), 0);
+      expect(segmentTotal).toBeCloseTo(sim.remainingXpBySkill[skillId] ?? 0, 6);
+    }
+
+    // A segment trains at most one style, and only the style it is labelled with.
+    for (const seg of sim.xpSegments) {
+      const trained = STYLE_SKILL_IDS.filter((skillId) => styleXpOf(seg, skillId) > 0);
+      expect(trained.length).toBeLessThanOrEqual(1);
+      if (trained.length === 1) expect(trained[0]).toBe(seg.label);
+    }
+  });
+
+  it("keeps the style XP invariant when the grind credit covers a style completely", () => {
+    const snap = makeCombatSnapshot();
+    const sim = simulateCombatCompletion({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      grindCredit: {
+        earnedXp: {
+          attack: 20_000_000,
+          strength: 0,
+          defence: 0,
+          hitpoints: 0,
+          ranged: 0,
+          magic: 0,
+          prayer: 0,
+          slayer: 0,
+        },
+        foodHpUsed: 0,
+        prayerPointsUsed: 0,
+        runesUsed: 0,
+      },
+    });
+
+    expect(sim.remainingXpBySkill["melvorD:Attack"]).toBe(0);
+    const attackXp = sim.xpSegments.reduce((sum, seg) => sum + seg.attackXp, 0);
+    expect(attackXp).toBeCloseTo(0, 6);
+    for (const skillId of STYLE_SKILL_IDS) {
+      const segmentTotal = sim.xpSegments.reduce((sum, seg) => sum + styleXpOf(seg, skillId), 0);
+      expect(segmentTotal).toBeCloseTo(sim.remainingXpBySkill[skillId] ?? 0, 6);
+    }
+  });
+
+  it("prices combat style arrival from the style XP carried by the combat sequence", () => {
+    const snap = makeCombatSnapshot();
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+
+    const arrival = combatSkillArrival(sim, snap, "melvorD:Attack", 99);
+    expect(arrival.hours).toBeGreaterThan(0);
+    expect(arrival.duringCombat).toBe(true);
+
+    // Independent re-derivation from the exposed segment stream.
+    const need = xpRemaining(snap.skills["melvorD:Attack"]!.xp, 99);
+    let accXp = 0;
+    let accHours = 0;
+    let walked = -1;
+    for (const seg of sim.xpSegments) {
+      if (seg.attackXp > 0 && accXp + seg.attackXp >= need) {
+        walked = accHours + seg.hours * ((need - accXp) / seg.attackXp);
+        break;
+      }
+      accXp += seg.attackXp;
+      accHours += seg.hours;
+    }
+    if (walked < 0) walked = accHours;
+    expect(arrival.hours).toBeCloseTo(walked, 6);
+
+    // The arrival never outruns the sequence that produces it.
+    const totalSegmentHours = sim.xpSegments.reduce((s, seg) => s + seg.hours, 0);
+    expect(arrival.hours).toBeLessThanOrEqual(totalSegmentHours + 1e-6);
+  });
+
+  it("keeps combat style arrival monotonic in the target level", () => {
+    const snap = makeCombatSnapshot();
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+
+    let prev = 0;
+    for (const lvl of [90, 93, 95, 97, 99]) {
+      const hours = combatSkillArrival(sim, snap, "melvorD:Attack", lvl).hours;
+      expect(hours).toBeGreaterThanOrEqual(prev);
+      prev = hours;
+    }
+    expect(combatSkillArrival(sim, snap, "melvorD:Attack", 95).hours).toBeGreaterThan(
+      combatSkillArrival(sim, snap, "melvorD:Attack", 93).hours
+    );
+  });
+
+  it("reports no arrival for skill ids that are not combat skills", () => {
+    const snap = makeCombatSnapshot();
+    snap.skills["melvorD:Mining"] = makeSkill("melvorD:Mining", "Mining", 50, xpForLevel(50), false);
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+
+    expect(combatSkillArrival(sim, snap, "melvorD:Mining", 99)).toEqual({ hours: 0, duringCombat: false });
+    expect(combatSkillArrival(sim, snap, "melvorD:NotASkill", 99)).toEqual({ hours: 0, duringCombat: false });
+  });
+
+  it("prices grind-credited Prayer XP over the grind hours instead of treating it as instantly available", () => {
+    const snap = makeCombatSnapshot();
+    snap.skills["melvorD:Prayer"] = makeSkill("melvorD:Prayer", "Prayer", 52, xpForLevel(52));
+    const sim = simulateCombatCompletion({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      grindCredit: {
+        earnedXp: {
+          attack: 0,
+          strength: 0,
+          defence: 0,
+          hitpoints: 0,
+          ranged: 0,
+          magic: 0,
+          prayer: 20_000_000,
+          slayer: 0,
+        },
+        foodHpUsed: 0,
+        prayerPointsUsed: 0,
+        runesUsed: 0,
+      },
+    });
+    // The simulation credits every remaining Prayer XP to the monster grinds, so nothing is left to train solo.
+    expect(sim.remainingXpBySkill["melvorD:Prayer"]).toBe(0);
+
+    const withoutGrindHours = combatSkillArrival(sim, snap, "melvorD:Prayer", 99, 0);
+    const arrival = combatSkillArrival(sim, snap, "melvorD:Prayer", 99, 100);
+    expect(withoutGrindHours.hours).toBeGreaterThan(0);
+    expect(arrival.duringCombat).toBe(true);
+    expect(arrival.hours).toBeGreaterThanOrEqual(withoutGrindHours.hours);
+    expect(arrival.hours).toBeLessThanOrEqual(withoutGrindHours.hours + 100 + 1e-6);
+  });
+
+  it("keeps Prayer XP on base point cost while cost modifiers still drain points", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const aeris = snap.monsters["melvorF:Aeris"]!;
+    const loadout = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const base = evaluateDetailedMonsterFight({ snapshot: snap, monster: aeris, loadout, mods });
+
+    const cheapMods = emptySimModifiers();
+    cheapMods.prayerPointCostPct = -50;
+    cheapMods.flatPrayerCost = -2;
+    const cheapLoadout = buildVirtualCombatLoadout({
+      snapshot: snap,
+      style: "melee",
+      mods: cheapMods,
+      progressionMode: "owned",
+    });
+    const cheap = evaluateDetailedMonsterFight({
+      snapshot: snap,
+      monster: aeris,
+      loadout: cheapLoadout,
+      mods: cheapMods,
+    });
+
+    expect(base.xpPerKill.prayer).toBeGreaterThan(0);
+    expect(cheap.xpPerKill.prayer).toBeCloseTo(base.xpPerKill.prayer, 9);
+    expect(cheap.prayerPointsPerHour).toBeLessThan(base.prayerPointsPerHour);
+  });
+
+  it("scales style XP per kill by the live attack style XP ratio and falls back to 4", () => {
+    const mods = emptySimModifiers();
+    const base = makeCombatSnapshot();
+    const baseLoadout = buildVirtualCombatLoadout({ snapshot: base, style: "melee", mods, progressionMode: "owned" });
+    const baseFight = evaluateDetailedMonsterFight({
+      snapshot: base,
+      monster: base.monsters["melvorF:Aeris"]!,
+      loadout: baseLoadout,
+      mods,
+    });
+    expect(baseFight.xpPerKill.strength).toBe(4000);
+
+    const ratioSnap = makeCombatSnapshot();
+    ratioSnap.combatCatalog!.attackStyleXpRatios = { "melvorD:Strength": 2 };
+    const ratioLoadout = buildVirtualCombatLoadout({ snapshot: ratioSnap, style: "melee", mods, progressionMode: "owned" });
+    const ratioFight = evaluateDetailedMonsterFight({
+      snapshot: ratioSnap,
+      monster: ratioSnap.monsters["melvorF:Aeris"]!,
+      loadout: ratioLoadout,
+      mods,
+    });
+    expect(ratioFight.xpPerKill.strength).toBe(2000);
+    expect(ratioFight.xpPerKill.hitpoints).toBe(baseFight.xpPerKill.hitpoints);
+    expect(ratioFight.xpPerKill.attack).toBe(baseFight.xpPerKill.attack);
+    expect(ratioFight.xpPerKill.defence).toBe(baseFight.xpPerKill.defence);
+    expect(ratioFight.xpPerKill.prayer).toBe(baseFight.xpPerKill.prayer);
+
+    // Styles without a captured ratio keep the 4 fallback.
+    const attackLoadout = buildVirtualCombatLoadout({
+      snapshot: ratioSnap,
+      style: "melee",
+      mods,
+      progressionMode: "owned",
+      meleeSubStyle: "Attack",
+    });
+    const attackFight = evaluateDetailedMonsterFight({
+      snapshot: ratioSnap,
+      monster: ratioSnap.monsters["melvorF:Aeris"]!,
+      loadout: attackLoadout,
+      mods,
+    });
+    expect(attackFight.xpPerKill.attack).toBe(4000);
+  });
+
+  it("counts Prayer XP only for single-attack damage, so multi-attack specials dilute it", () => {
+    const mods = emptySimModifiers();
+    const withSpecial = (attackCount: number): CompletionSnapshot => {
+      const s = makeCombatSnapshot();
+      s.combatCatalog!.equipment["melvorF:Ultima_Godsword"]!.specialAttacks = [
+        {
+          chance: 30,
+          attackCount,
+          attackIntervalMs: 3800,
+          cantMiss: false,
+          lifestealPct: 0,
+          isDragonbreath: false,
+          stunChance: 0,
+          stunTurns: 0,
+          healPct: 0,
+          damageEntries: [],
+        },
+      ];
+      return s;
+    };
+    const fightFor = (s: CompletionSnapshot) => {
+      const loadout = buildVirtualCombatLoadout({ snapshot: s, style: "melee", mods, progressionMode: "owned" });
+      return evaluateDetailedMonsterFight({ snapshot: s, monster: s.monsters["melvorF:Aeris"]!, loadout, mods });
+    };
+
+    const plain = fightFor(makeCombatSnapshot());
+    const single = fightFor(withSpecial(1));
+    const triple = fightFor(withSpecial(3));
+    expect(plain.xpPerKill.prayer).toBeGreaterThan(0);
+    expect(single.xpPerKill.prayer).toBeCloseTo(plain.xpPerKill.prayer, 9);
+    expect(triple.xpPerKill.prayer).toBeLessThan(plain.xpPerKill.prayer);
+    // 30% of attacks strike 3 times: eligible share = 0.7 / (0.7 + 0.3 * 3) = 0.4375.
+    expect(triple.xpPerKill.prayer).toBeCloseTo(plain.xpPerKill.prayer * 0.4375, 9);
+  });
+
+  it("keeps the Prayer share at full value when expected damage is below the DPS floor", () => {
+    const mods = emptySimModifiers();
+    // Absurd evasion drives hit chance (and thus expected damage per attack) far below 1.
+    const lowAcc = (withSpecial: boolean): CompletionSnapshot => {
+      const s = makeCombatSnapshot();
+      const m = s.monsters["melvorF:Aeris"]!;
+      m.evasionMelee = 1e7;
+      m.evasionRanged = 1e7;
+      m.evasionMagic = 1e7;
+      if (withSpecial) {
+        s.combatCatalog!.equipment["melvorF:Ultima_Godsword"]!.specialAttacks = [
+          {
+            chance: 30,
+            attackCount: 1,
+            attackIntervalMs: 3800,
+            cantMiss: false,
+            lifestealPct: 0,
+            isDragonbreath: false,
+            stunChance: 0,
+            stunTurns: 0,
+            healPct: 0,
+            damageEntries: [],
+          },
+        ];
+      }
+      return s;
+    };
+    const fightFor = (s: CompletionSnapshot) => {
+      const loadout = buildVirtualCombatLoadout({ snapshot: s, style: "melee", mods, progressionMode: "owned" });
+      return evaluateDetailedMonsterFight({ snapshot: s, monster: s.monsters["melvorF:Aeris"]!, loadout, mods });
+    };
+
+    const plain = fightFor(lowAcc(false));
+    const single = fightFor(lowAcc(true));
+    // Every damage source is single-attack, so the Prayer share stays 1 even though the
+    // raw expected damage (~1e-5) is far below the max(1, …) DPS floor.
+    expect(single.xpPerKill.prayer).toBeCloseTo(plain.xpPerKill.prayer, 9);
+    // The multi-attack dilution is purely attack-count based at any hit chance.
+    expect(single.xpPerKill.prayer).toBeGreaterThan(0);
+  });
+
+  it("applies curse evasion and accuracy reductions to the monster and selects accuracy-only curses", () => {
+    const mods = emptySimModifiers();
+    const cursed = (curses: CombatCurseSpellSnapshot[]): CompletionSnapshot => {
+      const s = makeCombatSnapshot();
+      s.combatCatalog!.curses = curses;
+      return s;
+    };
+    const fightFor = (s: CompletionSnapshot) => {
+      const loadout = buildVirtualCombatLoadout({ snapshot: s, style: "magic", mods, progressionMode: "owned" });
+      return {
+        loadout,
+        fight: evaluateDetailedMonsterFight({ snapshot: s, monster: s.monsters["melvorF:Aeris"]!, loadout, mods }),
+      };
+    };
+    const decay: CombatCurseSpellSnapshot = {
+      id: "melvorD:Decay",
+      name: "Decay",
+      level: 24,
+      damageTakenPct: 0,
+      evasionReductionPct: 10,
+      accuracyReductionPct: 0,
+      runesPerCast: [],
+    };
+    const blinding: CombatCurseSpellSnapshot = {
+      id: "melvorD:Blinding_III",
+      name: "Blinding III",
+      level: 56,
+      damageTakenPct: 0,
+      evasionReductionPct: 0,
+      accuracyReductionPct: 50,
+      runesPerCast: [],
+    };
+    const anguish: CombatCurseSpellSnapshot = {
+      id: "melvorF:Anguish_III",
+      name: "Anguish III",
+      level: 80,
+      damageTakenPct: 15,
+      evasionReductionPct: 0,
+      accuracyReductionPct: 0,
+      runesPerCast: [],
+    };
+
+    const base = fightFor(makeCombatSnapshot());
+    expect(base.loadout.curseDamageTakenPct).toBe(0);
+    expect(base.fight.hitChance).toBeGreaterThan(0);
+    expect(base.fight.hitChance).toBeLessThan(1);
+    expect(base.fight.foodHpPerHour).toBeGreaterThan(0);
+
+    // Evasion curse: the monster's evasion drops, so the player's hit chance rises.
+    const evaded = fightFor(cursed([decay]));
+    expect(evaded.loadout.curseEvasionReductionPct).toBe(10);
+    expect(evaded.fight.hitChance).toBeGreaterThan(base.fight.hitChance);
+    expect(evaded.fight.playerDps).toBeGreaterThan(base.fight.playerDps);
+
+    // Accuracy curse: the player's hit chance is untouched while incoming damage (food HP) drops.
+    const blinded = fightFor(cursed([blinding]));
+    expect(blinded.loadout.curseDamageTakenPct).toBe(0);
+    expect(blinded.loadout.curseAccuracyReductionPct).toBe(50);
+    expect(blinded.fight.hitChance).toBeCloseTo(base.fight.hitChance, 12);
+    expect(blinded.fight.playerDps).toBeCloseTo(base.fight.playerDps, 9);
+    expect(blinded.fight.foodHpPerHour).toBeLessThan(base.fight.foodHpPerHour);
+
+    // Ranking keeps damage-taken primary; on ties the stronger accuracy/evasion debuff wins.
+    const damageFirst = fightFor(cursed([blinding, anguish])).loadout;
+    expect(damageFirst.curseDamageTakenPct).toBe(15);
+    expect(damageFirst.curseAccuracyReductionPct).toBe(0);
+    const equalAccuracy = { ...blinding, accuracyReductionPct: 10 };
+    const tieBreak = fightFor(cursed([equalAccuracy, decay])).loadout;
+    expect((tieBreak.curseEvasionReductionPct ?? 0) + (tieBreak.curseAccuracyReductionPct ?? 0)).toBe(10);
+  });
+
+  it("reads the live numberMultiplier for max hit and damage-to-XP scaling", () => {
+    const mods = emptySimModifiers();
+    const base = makeCombatSnapshot();
+    const doubled = makeCombatSnapshot();
+    doubled.numberMultiplier = 20;
+    const baseLoadout = buildVirtualCombatLoadout({ snapshot: base, style: "melee", mods, progressionMode: "owned" });
+    const doubledLoadout = buildVirtualCombatLoadout({ snapshot: doubled, style: "melee", mods, progressionMode: "owned" });
+    expect(doubledLoadout.maxHit).toBeGreaterThan(baseLoadout.maxHit * 1.9);
+    expect(doubledLoadout.maxHit).toBeLessThan(baseLoadout.maxHit * 2.1);
+
+    const baseFight = evaluateDetailedMonsterFight({
+      snapshot: base,
+      monster: base.monsters["melvorF:Aeris"]!,
+      loadout: baseLoadout,
+      mods,
+    });
+    const sameMonster = evaluateDetailedMonsterFight({
+      snapshot: doubled,
+      monster: doubled.monsters["melvorF:Aeris"]!,
+      loadout: doubledLoadout,
+      mods,
+    });
+    // 10,000 HP is 1,000 normHp at 10x but only 500 at 20x: half the XP per kill.
+    expect(Math.round(baseFight.xpPerKill.strength)).toBe(4000);
+    expect(Math.round(sameMonster.xpPerKill.strength)).toBe(2000);
+
+    // A monster captured under the same 20x scale carries 20,000 HP and restores the original XP per kill.
+    const scaled = makeCombatSnapshot();
+    scaled.numberMultiplier = 20;
+    scaled.monsters["melvorF:Aeris"] = { ...scaled.monsters["melvorF:Aeris"]!, maxHitpoints: 20_000, maxHit: 820 };
+    const scaledLoadout = buildVirtualCombatLoadout({ snapshot: scaled, style: "melee", mods, progressionMode: "owned" });
+    const scaledFight = evaluateDetailedMonsterFight({
+      snapshot: scaled,
+      monster: scaled.monsters["melvorF:Aeris"]!,
+      loadout: scaledLoadout,
+      mods,
+    });
+    expect(scaledFight.xpPerKill.strength).toBe(baseFight.xpPerKill.strength);
+  });
+
+  it("uses the flat cooking success fallback regardless of recipe mastery and honours a captured chance", () => {
+    const cookingSnap = (masteryLevel: number, successChancePct?: number): CompletionSnapshot => {
+      const s = makeCombatSnapshot();
+      s.skills["melvorD:Cooking"] = {
+        ...makeSkill("melvorD:Cooking", "Cooking", 95, 9_000_000, false),
+        hasMastery: true,
+        masteryActions: [
+          {
+            id: "melvorD:Whale",
+            name: "Whale",
+            levelReq: 95,
+            masteryLevel,
+            masteryXp: 0,
+            baseIntervalMs: 3000,
+            baseXp: 200,
+            productId: "melvorD:Whale",
+            productQty: 1,
+            healsFor: 48,
+            perfectChancePct: 0,
+            successChancePct,
+            inputs: [],
+          },
+        ],
+      };
+      return s;
+    };
+    const mods = emptySimModifiers();
+    const lowMastery = simulateCombatCompletion({ snapshot: cookingSnap(1), mods });
+    const highMastery = simulateCombatCompletion({ snapshot: cookingSnap(99), mods });
+    expect(lowMastery.upkeepHours).toBeGreaterThan(0);
+    expect(highMastery.upkeepHours).toBe(lowMastery.upkeepHours);
+
+    const guaranteed = simulateCombatCompletion({ snapshot: cookingSnap(1, 100), mods });
+    expect(guaranteed.upkeepHours).toBeLessThan(lowMastery.upkeepHours);
+  });
+});
