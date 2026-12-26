@@ -15,10 +15,10 @@ npm run -w @melvor-idle-mods/web preview # preview the production build locally
 
 The Vite configuration in `packages/web/vite.config.ts` uses `base: "./"`, bundles the simulation pipeline into a module Web Worker, aliases `node:zlib` to a bounded `fflate` shim (16 MB decompression limit), and inflates `packages/web/static/catalog.json.gz.b64` into a content-hashed `dist/assets/catalog-<hash>.json` asset.
 
-Automated verification and deployment live in `.github/workflows/pages.yml`:
+Automated verification and deployment are split across two workflows:
 
-- Pull requests targeting `main` run `npm run typecheck`, `npm test`, `npm run validate`, `npm run build:web`, and a bundle audit verifying zero `node:*` imports and a content-hashed minified catalog asset.
-- Pushes to `main` and manual `workflow_dispatch` runs upload `packages/web/dist` and deploy it through `actions/deploy-pages`.
+- `.github/workflows/ci.yml` runs on pushes, pull requests, and merge groups, executing `npm ci`, `npm run typecheck`, `npm test`, `npm run build:web`, and a bundle audit verifying `dist/index.html`, a content-hashed minified catalog (`dist/assets/catalog-*.json`), no unhashed `dist/catalog.json`, and zero `node:*` imports.
+- `.github/workflows/pages.yml` runs on pushes to `main` and manual `workflow_dispatch`, builds and audits `packages/web/dist`, and deploys it through `actions/deploy-pages`.
 - Enable **Settings -> Pages -> Build and deployment -> Source: GitHub Actions** once in the repository settings so the `deploy` job can publish.
 
 ## Static Catalog (`packages/web/static/catalog.json.gz.b64`)

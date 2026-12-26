@@ -545,11 +545,18 @@ export function parseMelvorSave(rawInput: string, options: ParseOptions = {}): P
   }));
 
   if (reader.offset !== headerStart + headerSize) {
+    const headerEnd = headerStart + headerSize;
     const msg = `Header size mismatch: consumed ${reader.offset - headerStart} byte(s), headerSize=${headerSize}`;
     if (!bestEffort) {
       throw new Error(msg);
     }
-    warnings.push(msg);
+    if (headerEnd > decompressed.byteLength) {
+      throw new RangeError(
+        `${msg} (headerEnd ${headerEnd} exceeds decompressed length ${decompressed.byteLength}).`
+      );
+    }
+    warnings.push(`${msg}; resetting offset to ${headerEnd} in best-effort mode.`);
+    reader.offset = headerEnd;
   }
 
   reader.context = "body";
