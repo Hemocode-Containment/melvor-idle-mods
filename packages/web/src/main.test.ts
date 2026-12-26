@@ -273,4 +273,86 @@ describe("Web App UI (mountApp)", () => {
   it("rejects mismatched catalog format versions with an actionable error", () => {
     expect(() => validateCatalog({ format: "cape-catalog-v1" })).toThrow(/Unsupported catalog format/);
   });
+
+  it("disconnects ResizeObservers when filterable tables re-render and when dashboards are replaced", () => {
+    const originalRO = globalThis.ResizeObserver;
+    const instances: Array<{ disconnected: boolean }> = [];
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private record = { disconnected: false };
+      constructor(_cb: ResizeObserverCallback) {
+        instances.push(this.record);
+      }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {
+        this.record.disconnected = true;
+      }
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const workers: Array<{
+        worker: WorkerLike;
+        emit: (msg: WorkerResponse) => void;
+        posted: RunEstimateRequest[];
+      }> = [];
+      const root = document.getElementById("root")!;
+      mountApp(root, {
+        catalogUrl: "./assets/catalog-test.json",
+        createWorker: () => {
+          const entry = {
+            posted: [] as RunEstimateRequest[],
+            worker: null as unknown as WorkerLike,
+            emit: (msg: WorkerResponse) => {
+              entry.worker.onmessage?.({ data: msg } as MessageEvent<WorkerResponse>);
+            },
+          };
+          entry.worker = {
+            onmessage: null,
+            onerror: null,
+            postMessage: (msg) => entry.posted.push(msg),
+            terminate: () => {},
+          };
+          workers.push(entry);
+          return entry.worker;
+        },
+      });
+
+      root.querySelector<HTMLTextAreaElement>("#save-text")!.value = "FAKE_SAVE_STRING";
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      workers[0]!.emit({
+        type: "complete",
+        id: workers[0]!.posted[0]!.id,
+        plan: makeMockPlan(),
+        snapshot: {
+          characterName: "Observer Test",
+          gp: 1_000,
+          slayerCoins: 0,
+          gamemodeId: "melvorD:Standard",
+          gamemodeName: "Standard Mode",
+          isHardcore: false,
+          hasExpansionsActive: false,
+          passiveSlotUnlocked: false,
+        },
+        bankAdvice: makeMockBankAdvice(),
+        names: { skills: {}, dungeons: {}, monsters: {}, items: {}, slayerAreas: {} },
+      });
+
+      // Open Items tab and trigger a filter re-render; the previous table observer must disconnect.
+      root.querySelector<HTMLButtonElement>("#tab-items")!.click();
+      const countBeforeFilter = instances.length;
+      const filterInput = root.querySelector<HTMLInputElement>("#panel-items .table-filter")!;
+      filterInput.value = "Dragon Shield";
+      filterInput.dispatchEvent(new Event("input"));
+      expect(instances.length).toBe(countBeforeFilter + 1);
+      expect(instances[countBeforeFilter - 1]!.disconnected).toBe(true);
+
+      // Switch to Monsters tab (leaving Items detached inside builtPanels), then trigger error replacement.
+      root.querySelector<HTMLButtonElement>("#tab-monsters")!.click();
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      expect(instances.length).toBeGreaterThan(0);
+      expect(instances.every((i) => i.disconnected)).toBe(true);
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+    }
+  });
 });

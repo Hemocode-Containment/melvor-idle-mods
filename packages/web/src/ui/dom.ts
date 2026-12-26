@@ -58,6 +58,26 @@ export interface TableOptions {
   numericCols?: readonly number[];
 }
 
+const scrollCueDisposers = new WeakMap<HTMLElement, () => void>();
+
+/**
+ * Disconnects ResizeObservers, removes scroll listeners, and cancels pending animation frames
+ * for every scroll-cue frame at or inside `root`.
+ */
+export function disposeScrollCues(root: ParentNode): void {
+  if (root instanceof HTMLElement && scrollCueDisposers.has(root)) {
+    scrollCueDisposers.get(root)!();
+    scrollCueDisposers.delete(root);
+  }
+  const frames = root.querySelectorAll?.<HTMLElement>(".table-scroll-frame") ?? [];
+  for (const frame of frames) {
+    const dispose = scrollCueDisposers.get(frame);
+    if (!dispose) continue;
+    dispose();
+    scrollCueDisposers.delete(frame);
+  }
+}
+
 function attachScrollCue(frame: HTMLElement, wrap: HTMLElement): void {
   const update = () => {
     const maxScroll = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
@@ -67,16 +87,29 @@ function attachScrollCue(frame: HTMLElement, wrap: HTMLElement): void {
     frame.setAttribute("data-can-scroll-right", canRight ? "true" : "false");
   };
   wrap.addEventListener("scroll", update, { passive: true });
+  let observer: ResizeObserver | undefined;
   if (typeof ResizeObserver === "function") {
-    const ro = new ResizeObserver(update);
-    ro.observe(wrap);
-    if (wrap.firstElementChild) ro.observe(wrap.firstElementChild);
+    observer = new ResizeObserver(update);
+    observer.observe(wrap);
+    if (wrap.firstElementChild) observer.observe(wrap.firstElementChild);
   }
+  let rafId: number | undefined;
   if (typeof requestAnimationFrame === "function") {
-    requestAnimationFrame(update);
+    rafId = requestAnimationFrame(() => {
+      rafId = undefined;
+      update();
+    });
   } else {
     update();
   }
+  scrollCueDisposers.set(frame, () => {
+    wrap.removeEventListener("scroll", update);
+    observer?.disconnect();
+    if (rafId !== undefined && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+      rafId = undefined;
+    }
+  });
 }
 
 export function createTable(
@@ -156,6 +189,7 @@ export function createFilterableTable(options: FilterableTableOptions): HTMLElem
       needle.length > 0
         ? `Showing ${matched.length.toLocaleString()} of ${indexed.length.toLocaleString()} rows`
         : `${indexed.length.toLocaleString()} rows`;
+    disposeScrollCues(tableHost);
     tableHost.replaceChildren(
       createTable(
         options.headers,

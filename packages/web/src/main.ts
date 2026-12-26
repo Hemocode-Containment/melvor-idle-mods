@@ -131,6 +131,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   let uploadedFileName: string | null = null;
   let activeTab: TabKey = "skills";
   let hasCollapsedForResults = false;
+  let disposeActiveDashboard: (() => void) | null = null;
 
   function clearUploadedFile(): void {
     uploadedSaveText = null;
@@ -186,8 +187,16 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     }
   }
 
+  function clearDashboard(): void {
+    if (disposeActiveDashboard) {
+      disposeActiveDashboard();
+      disposeActiveDashboard = null;
+    }
+  }
+
   function showError(message: string): void {
     controlsPanel.open = true;
+    clearDashboard();
     outputEl.replaceChildren(el("div", { className: "error", role: "alert" }, message));
     statusEl.textContent = "Could not estimate the save.";
   }
@@ -197,7 +206,9 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       controlsPanel.open = false;
       hasCollapsedForResults = true;
     }
+    clearDashboard();
     const rendered = renderDashboard(data, activeTab);
+    disposeActiveDashboard = rendered.dispose;
     outputEl.replaceChildren(rendered.element);
     const tabButtons = rendered.element.querySelectorAll<HTMLButtonElement>('[role="tab"]');
     tabButtons.forEach((btn) => {
@@ -212,6 +223,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     stopWorker();
     hasCollapsedForResults = false;
     setBusy(true);
+    clearDashboard();
     outputEl.replaceChildren();
     statusEl.textContent = "Starting background simulation…";
 

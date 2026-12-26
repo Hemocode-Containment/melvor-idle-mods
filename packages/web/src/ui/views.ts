@@ -5,6 +5,7 @@ import {
   createCard,
   createFilterableTable,
   createTable,
+  disposeScrollCues,
   el,
   fmt,
   humanizeId,
@@ -667,6 +668,7 @@ export interface RenderedDashboard {
   element: HTMLElement;
   activeTab: () => TabKey;
   selectTab: (tab: TabKey) => void;
+  dispose: () => void;
 }
 
 export function renderDashboard(
@@ -800,5 +802,12 @@ export function renderDashboard(
     element: root,
     activeTab: () => currentTab,
     selectTab,
+    dispose: () => {
+      disposeScrollCues(root);
+      for (const panel of builtPanels.values()) {
+        disposeScrollCues(panel);
+      }
+      builtPanels.clear();
+    },
   };
 }
