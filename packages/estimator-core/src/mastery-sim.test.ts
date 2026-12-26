@@ -924,4 +924,51 @@ describe("effectiveActionIntervalMs scopes", () => {
     // flat-token run must bank strictly more pool XP than the unmodified one.
     expect(run(snap1)).toBeGreaterThan(run(snap0));
   });
+
+  it("propagates newly maxed Firemaking log bonuses (+0.25% each) to subsequent skills in simulateAllMastery", () => {
+    const fm = makeSkill({
+      id: "melvorD:Firemaking",
+      name: "Firemaking",
+      masteryActions: [
+        action({ id: "melvorD:Normal_Logs", name: "Normal Logs", masteryLevel: 1, masteryXp: 0 }),
+        action({ id: "melvorD:Oak_Logs", name: "Oak Logs", masteryLevel: 1, masteryXp: 0 }),
+      ],
+    });
+    const cook = makeSkill({
+      id: "melvorD:Cooking",
+      name: "Cooking",
+      masteryActions: [
+        action({ id: "melvorD:Shrimp", name: "Shrimp", masteryLevel: 1, masteryXp: 0 }),
+      ],
+    });
+    const snap = makeSnapshot([fm, cook]);
+    const unitHours = new Map<string, number>();
+    const alloc = buildBankAllocations(snap, emptySimModifiers(), unitHours, "longTerm");
+
+    const withPropagation = simulateAllMastery({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      unitHours,
+      allocation: alloc,
+      levelingHoursBySkill: {},
+    });
+    const withAlreadyCredited = simulateAllMastery({
+      snapshot: snap,
+      mods: { ...emptySimModifiers(), firemaking99LogsCredited: true },
+      unitHours,
+      allocation: alloc,
+      levelingHoursBySkill: {},
+    });
+
+    expect(withPropagation.results.get("melvorD:Firemaking")!.newlyMaxedCount).toBe(2);
+    expect(withPropagation.fmBonusBySkill?.get("melvorD:Firemaking")).toBe(0);
+    expect(withPropagation.fmBonusBySkill?.get("melvorD:Cooking")).toBeCloseTo(0.5, 9);
+    expect(withPropagation.results.get("melvorD:Cooking")!.plan.totalActiveHours).toBeLessThan(
+      withAlreadyCredited.results.get("melvorD:Cooking")!.plan.totalActiveHours
+    );
+    expect(withPropagation.results.get("melvorD:Firemaking")!.plan.totalActiveHours).toBeCloseTo(
+      withAlreadyCredited.results.get("melvorD:Firemaking")!.plan.totalActiveHours,
+      9
+    );
+  });
 });

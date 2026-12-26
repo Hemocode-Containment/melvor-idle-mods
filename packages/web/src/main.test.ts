@@ -139,6 +139,11 @@ describe("Web App UI (mountApp)", () => {
     const textArea = root.querySelector<HTMLTextAreaElement>("#save-text")!;
     const runBtn = root.querySelector<HTMLButtonElement>("#run")!;
     const cancelBtn = root.querySelector<HTMLButtonElement>("#cancel")!;
+    const controlsPanel = root.querySelector<HTMLDetailsElement>(".controls-panel")!;
+
+    expect(controlsPanel.open).toBe(true);
+    expect(root.querySelector('label[for="save-file"]')).not.toBeNull();
+    expect(textArea.getAttribute("aria-label")).toBeTruthy();
 
     textArea.value = "FAKE_SAVE_STRING";
     runBtn.click();
@@ -178,10 +183,22 @@ describe("Web App UI (mountApp)", () => {
 
     expect(runBtn.disabled).toBe(false);
     expect(cancelBtn.hidden).toBe(true);
+    expect(controlsPanel.open).toBe(false);
     expect(root.textContent).toContain("Unsupported gamemode:");
     expect(root.textContent).toContain("Adventure Mode skill unlock gating is not modeled.");
     expect(root.textContent).toContain("Skills (Lv 99)");
     expect(root.textContent).toContain("Passive slot unlocked");
+    expect(root.querySelectorAll(".table-scroll-frame").length).toBeGreaterThan(0);
+    expect(root.querySelectorAll(".summary-panel th.num").length).toBe(3);
+
+    // Home / End keyboard navigation on the tablist
+    const firstTab = root.querySelector<HTMLButtonElement>("#tab-skills")!;
+    firstTab.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    expect(root.querySelector<HTMLButtonElement>("#tab-bank")!.getAttribute("aria-selected")).toBe("true");
+    root.querySelector<HTMLButtonElement>("#tab-bank")!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Home", bubbles: true })
+    );
+    expect(firstTab.getAttribute("aria-selected")).toBe("true");
 
     // Switch to Items & Economy tab and verify all 120 rows render and filter cleanly
     const itemsTab = root.querySelector<HTMLButtonElement>("#tab-items")!;
@@ -199,6 +216,11 @@ describe("Web App UI (mountApp)", () => {
     // Switch to Bank Slots tab and verify non-token pillar source renders
     root.querySelector<HTMLButtonElement>("#tab-bank")!.click();
     expect(root.querySelector("#panel-bank")?.textContent).toContain("Pillar of Generosity");
+
+    // Errors re-open the Save & settings panel so the user can fix input.
+    runBtn.click();
+    workers[1]!.emit({ type: "error", id: workers[1]!.posted[0]!.id, message: "Bad save" });
+    expect(controlsPanel.open).toBe(true);
   });
 
   it("terminates the worker cleanly when Cancel is clicked", () => {

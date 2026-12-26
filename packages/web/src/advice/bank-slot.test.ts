@@ -186,4 +186,80 @@ describe("computeBankSlotAdvice", () => {
     expect(abyssalShop?.claimableNow).toBe(true);
     expect(advice.nextAbyssalShopSlot?.available).toBe(true);
   });
+
+  it("accounts for surveyed-but-undiscovered Cartography POIs without marking them claimableNow", () => {
+    const pois: Record<string, { discovered: boolean; surveyOrder?: number }> = {};
+    for (let i = 0; i < 10; i += 1) pois[`disc_${i}`] = { discovered: true, surveyOrder: i };
+    // Fully surveyed lower-tier POI (surveyOrder set, not 864 XP) -> counts as surveyed ready.
+    pois["ready_low"] = { discovered: false, surveyOrder: 42 };
+    // Mastered POI with cleared surveyOrder (65535) -> counts as surveyed ready via catalog hex XP.
+    pois["ready_mastered"] = { discovered: false, surveyOrder: 65535 };
+    // Partially surveyed 108-619 XP POI with cleared surveyOrder -> excluded from surveyed ready.
+    pois["partial_only"] = { discovered: false, surveyOrder: 65535 };
+
+    const parsed = createSyntheticParsedSave({
+      gameMode: "melvorF:Hardcore",
+      activeNamespaces: ["melvorD", "melvorF", "melvorAoD"],
+      shopPurchased: { "melvorD:Extra_Bank_Slot": 88 },
+      skills: {
+        "melvorAoD:Cartography": {
+          skillSpecific: {
+            worldMaps: {
+              "melvorAoD:Melvor": {
+                pois,
+                hexes: {
+                  "1": { "1": 24 },
+                  "2": { "2": 864 },
+                  "3": { "3": 122 },
+                },
+                bonuses: {},
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const advice = computeBankSlotAdvice(parsed, {
+      cartographyPois: {
+        ready_low: { mapId: "melvorAoD:Melvor", q: 1, r: 1 },
+        ready_mastered: { mapId: "melvorAoD:Melvor", q: 2, r: 2 },
+        partial_only: { mapId: "melvorAoD:Melvor", q: 3, r: 3 },
+      },
+    });
+    const aod11 = advice.tokenSources.find((s) => s.taskId === "melvorAoD:AoD11")!;
+    expect(aod11.claimableNow).toBe(false);
+    expect(aod11.progressLabel).toBe("10 / 20 discovered · 2 surveyed ready");
+    // 10 remaining: 2 ready to travel (0.01h each) + 8 unsurveyed (0.18h each) = 1.46h.
+    expect(aod11.hoursEstimate).toBeCloseTo(2 * 0.01 + 8 * 0.18, 6);
+    expect(aod11.note).toMatch(/hidden POIs/i);
+
+    // Without catalog coordinates, surveyOrder still detects ready_low (not ready_mastered).
+    const fallbackAdvice = computeBankSlotAdvice(parsed);
+    const fallbackAod11 = fallbackAdvice.tokenSources.find((s) => s.taskId === "melvorAoD:AoD11")!;
+    expect(fallbackAod11.progressLabel).toBe("10 / 20 discovered · 1 surveyed ready");
+    expect(fallbackAod11.hoursEstimate).toBeCloseTo(1 * 0.01 + 9 * 0.18, 6);
+
+    // Even when discovered + surveyedReady >= target, task must stay claimableNow: false.
+    const almostPois: Record<string, { discovered: boolean; surveyOrder?: number }> = {};
+    for (let i = 0; i < 15; i += 1) almostPois[`d_${i}`] = { discovered: true, surveyOrder: i };
+    for (let i = 0; i < 10; i += 1) almostPois[`r_${i}`] = { discovered: false, surveyOrder: 100 + i };
+    const almostParsed = createSyntheticParsedSave({
+      gameMode: "melvorF:Hardcore",
+      activeNamespaces: ["melvorD", "melvorF", "melvorAoD"],
+      shopPurchased: { "melvorD:Extra_Bank_Slot": 88 },
+      skills: {
+        "melvorAoD:Cartography": {
+          skillSpecific: {
+            worldMaps: { "melvorAoD:Melvor": { pois: almostPois, hexes: {}, bonuses: {} } },
+          },
+        },
+      },
+    });
+    const almostAod11 = computeBankSlotAdvice(almostParsed).tokenSources.find(
+      (s) => s.taskId === "melvorAoD:AoD11"
+    )!;
+    expect(almostAod11.claimableNow).toBe(false);
+    expect(almostAod11.hoursEstimate).toBeCloseTo(5 * 0.01, 6);
+  });
 });

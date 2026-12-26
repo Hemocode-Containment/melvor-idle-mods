@@ -113,4 +113,39 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(adventureSnap.isSupportedMode).toBe(false);
     expect(adventureSnap.unsupportedReason).toBeTruthy();
   });
+
+  it("includes Melvor realm-scoped masteryXP modifiers in skill modQuery", () => {
+    const wcPoolCap =
+      catalog.skillTemplates.find((s) => s.id === "melvorD:Woodcutting")?.baseMasteryPoolCap ?? 4_500_000;
+    const withoutPool = createSyntheticParsedSave({
+      skills: {
+        "melvorD:Woodcutting": {
+          xp: 1_000_000,
+          unlocked: true,
+          mastery: { actionMastery: {}, masteryPool: { "melvorD:Melvor": 0 } },
+        },
+      },
+    });
+    const withPoolAndWreath = createSyntheticParsedSave({
+      equipment: [{ slot: "melvorD:Helmet", item: "melvorAoD:Golden_Wreath" }],
+      skills: {
+        "melvorD:Woodcutting": {
+          xp: 1_000_000,
+          unlocked: true,
+          mastery: {
+            actionMastery: {},
+            masteryPool: { "melvorD:Melvor": Math.ceil(wcPoolCap * 0.15) },
+          },
+        },
+      },
+    });
+
+    const baseSnap = buildSnapshotFromSave(withoutPool, catalog);
+    const boostedSnap = buildSnapshotFromSave(withPoolAndWreath, catalog);
+
+    expect(boostedSnap.skills["melvorD:Woodcutting"]!.masteryXpModPct).toBeCloseTo(
+      baseSnap.skills["melvorD:Woodcutting"]!.masteryXpModPct + 8,
+      6
+    );
+  });
 });

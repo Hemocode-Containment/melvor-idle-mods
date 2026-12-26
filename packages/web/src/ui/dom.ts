@@ -54,34 +54,67 @@ export function createCard(label: string, value: string, subtext?: string): HTML
   );
 }
 
+export interface TableOptions {
+  numericCols?: readonly number[];
+}
+
+function attachScrollCue(frame: HTMLElement, wrap: HTMLElement): void {
+  const update = () => {
+    const maxScroll = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+    const canLeft = wrap.scrollLeft > 1;
+    const canRight = maxScroll > 1 && wrap.scrollLeft < maxScroll - 1;
+    frame.setAttribute("data-can-scroll-left", canLeft ? "true" : "false");
+    frame.setAttribute("data-can-scroll-right", canRight ? "true" : "false");
+  };
+  wrap.addEventListener("scroll", update, { passive: true });
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(update);
+    ro.observe(wrap);
+    if (wrap.firstElementChild) ro.observe(wrap.firstElementChild);
+  }
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(update);
+  } else {
+    update();
+  }
+}
+
 export function createTable(
   headers: readonly string[],
   rows: ReadonlyArray<readonly string[]>,
-  emptyMessage = "None."
+  emptyMessage = "None.",
+  options?: TableOptions
 ): HTMLElement {
   if (rows.length === 0) {
     return el("p", { className: "muted" }, emptyMessage);
   }
+  const numericSet = new Set(options?.numericCols ?? []);
   const thead = el(
     "thead",
     undefined,
     el(
       "tr",
       undefined,
-      ...headers.map((h) => el("th", { scope: "col" }, h))
+      ...headers.map((h, i) =>
+        el("th", { scope: "col", className: numericSet.has(i) ? "num" : undefined }, h)
+      )
     )
   );
   const tbody = el("tbody");
   for (const row of rows) {
     const tr = document.createElement("tr");
-    for (const cell of row) {
+    row.forEach((cell, i) => {
       const td = document.createElement("td");
+      if (numericSet.has(i)) td.className = "num";
       td.textContent = cell;
       tr.appendChild(td);
-    }
+    });
     tbody.appendChild(tr);
   }
-  return el("div", { className: "table-wrap" }, el("table", undefined, thead, tbody));
+  const wrap = el("div", { className: "table-wrap" }, el("table", undefined, thead, tbody));
+  const frame = el("div", { className: "table-scroll-frame" }, wrap);
+  attachScrollCue(frame, wrap);
+  return frame;
 }
 
 export interface FilterableTableOptions {
@@ -89,6 +122,7 @@ export interface FilterableTableOptions {
   rows: ReadonlyArray<{ cells: readonly string[]; searchText?: string }>;
   placeholder: string;
   emptyMessage?: string;
+  numericCols?: readonly number[];
 }
 
 export function createFilterableTable(options: FilterableTableOptions): HTMLElement {
@@ -126,7 +160,8 @@ export function createFilterableTable(options: FilterableTableOptions): HTMLElem
       createTable(
         options.headers,
         matched.map((m) => m.cells),
-        needle ? "No matching rows." : (options.emptyMessage ?? "None.")
+        needle ? "No matching rows." : (options.emptyMessage ?? "None."),
+        options.numericCols ? { numericCols: options.numericCols } : undefined
       )
     );
   };

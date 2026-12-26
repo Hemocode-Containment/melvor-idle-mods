@@ -55,6 +55,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     min: "1",
     max: "24",
     step: "1",
+    inputmode: "numeric",
     className: "input-uptime",
   });
   const metricSelect = el(
@@ -67,6 +68,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     id: "save-text",
     rows: "3",
     placeholder: "Paste exported Melvor Idle v1.3.1 save string here, or drop a save file onto this box…",
+    "aria-label": "Exported Melvor Idle save string",
     className: "save-textarea",
     spellcheck: "false",
   });
@@ -78,6 +80,36 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   );
   const outputEl = el("div", { id: "output" });
 
+  const fileField = el(
+    "label",
+    { for: "save-file", className: "file-field" },
+    el("span", { className: "file-field-label" }, "Save file"),
+    fileInput
+  );
+  const textAreaLabel = el(
+    "label",
+    { for: "save-text", className: "sr-only" },
+    "Exported Melvor Idle save string"
+  );
+  const controlsPanel = el(
+    "details",
+    { className: "controls-panel", open: true },
+    el("summary", { className: "controls-toggle" }, "Save & settings"),
+    el(
+      "div",
+      { className: "controls" },
+      fileField,
+      runButton,
+      cancelButton,
+      el("label", { className: "setting-field" }, "Fidelity", fidelitySelect),
+      el("label", { className: "setting-field" }, "Uptime (h/day)", uptimeInput),
+      el("label", { className: "setting-field" }, "Roadmap metric", metricSelect)
+    ),
+    loadedFilePill,
+    textAreaLabel,
+    textArea
+  );
+
   const header = el(
     "header",
     undefined,
@@ -88,18 +120,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       "Runs 100% locally in your browser — your save file never leaves your device."
     ),
     statusEl,
-    el(
-      "div",
-      { className: "controls" },
-      fileInput,
-      runButton,
-      cancelButton,
-      el("label", undefined, "Fidelity", fidelitySelect),
-      el("label", undefined, "Uptime (h/day)", uptimeInput),
-      el("label", undefined, "Roadmap metric", metricSelect)
-    ),
-    loadedFilePill,
-    textArea
+    controlsPanel
   );
 
   root.replaceChildren(header, outputEl);
@@ -109,6 +130,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   let uploadedSaveText: string | null = null;
   let uploadedFileName: string | null = null;
   let activeTab: TabKey = "skills";
+  let hasCollapsedForResults = false;
 
   function clearUploadedFile(): void {
     uploadedSaveText = null;
@@ -127,7 +149,11 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       statusEl.textContent = "Cleared loaded file.";
     });
     loadedFilePill.replaceChildren(
-      el("span", undefined, `Loaded file: ${name} (${(uploadedSaveText.length / 1024).toFixed(1)} KB)`),
+      el(
+        "span",
+        { className: "loaded-file-name" },
+        `Loaded file: ${name} (${(uploadedSaveText.length / 1024).toFixed(1)} KB)`
+      ),
       clearBtn
     );
     loadedFilePill.hidden = false;
@@ -161,11 +187,16 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   }
 
   function showError(message: string): void {
+    controlsPanel.open = true;
     outputEl.replaceChildren(el("div", { className: "error", role: "alert" }, message));
     statusEl.textContent = "Could not estimate the save.";
   }
 
   function renderResults(data: DashboardRenderData): void {
+    if (!hasCollapsedForResults) {
+      controlsPanel.open = false;
+      hasCollapsedForResults = true;
+    }
     const rendered = renderDashboard(data, activeTab);
     outputEl.replaceChildren(rendered.element);
     const tabButtons = rendered.element.querySelectorAll<HTMLButtonElement>('[role="tab"]');
@@ -179,6 +210,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   function startEstimate(rawSave: string): void {
     const token = ++runToken;
     stopWorker();
+    hasCollapsedForResults = false;
     setBusy(true);
     outputEl.replaceChildren();
     statusEl.textContent = "Starting background simulation…";

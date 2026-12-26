@@ -1071,6 +1071,7 @@ function buildFiremakingCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
       applyModifiers: (mods) => {
         mods.globalMasteryXpPct += 0.25 * unmaxed;
         addSkillRec(mods.skillMasteryBonusPct, FIREMAKING_SKILL_ID, -0.25 * unmaxed);
+        mods.firemaking99LogsCredited = true;
       },
       rationale: "Each Firemaking log at Mastery 99 grants +0.25% global Mastery XP.",
       navTarget: { kind: "skill", skillId: FIREMAKING_SKILL_ID, label: "Go to Firemaking" },
@@ -3662,6 +3663,9 @@ function mergeSimModifiers(base: SimModifiers, delta: SimModifiers): SimModifier
       ...(base.unlockedSynergyKeys ?? []),
       ...(delta.unlockedSynergyKeys ?? []),
     ]);
+  }
+  if (base.firemaking99LogsCredited || delta.firemaking99LogsCredited) {
+    out.firemaking99LogsCredited = true;
   }
   if (base.excludedSkillLevelingIds === "all" || delta.excludedSkillLevelingIds === "all") {
     out.excludedSkillLevelingIds = "all";
