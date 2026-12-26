@@ -127,7 +127,7 @@ describe("buildSnapshotFromSave (always-run CI synthetic fixtures)", () => {
     const adventureSnap = buildSnapshotFromSave(adventureSave, catalog);
     expect(adventureSnap.isSupportedMode).toBe(false);
     expect(adventureSnap.unsupportedReason).toBeTruthy();
-  }, 20_000);
+  });
 });
 
 describe.skipIf(!hasExampleSave)("buildSnapshotFromSave on example_save.txt", () => {

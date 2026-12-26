@@ -39,6 +39,10 @@ GitHub Actions required checks remain the merge gate, because contributors can o
 
 See [packages/web/README.md](packages/web/README.md) for the catalog format and web app architecture.
 
+## Testing
+
+Every unit test and lifecycle hook must finish in under one minute. `vitest.config.ts` enforces this limit with `testTimeout: 60_000` and `hookTimeout: 60_000`, and Vitest fails any test that hits the timeout. Do not override a unit test timeout above 60 seconds. If a test legitimately takes too long to finish in under one minute, simplify it, refactor it, or move it to an integration test.
+
 ## GitHub Pages
 
 The `Deploy Web App to GitHub Pages` workflow publishes `packages/web/dist` on every push to `main`. Enable it once under `Settings -> Pages -> Build and deployment -> Source: GitHub Actions` so the deploy job has permission to publish.

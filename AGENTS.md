@@ -11,6 +11,12 @@ Store static Melvor Idle v1.3.1 game mechanics, item/skill rules, and progressio
 3. **Wiki-to-reference capture**: Whenever a task requires looking up Melvor Idle v1.3.1 facts from the wiki that are missing locally, query the wiki as needed and record the concise, verified facts under `.agents/references/`.
 4. **Granularity & normalization**: Keep reference files small and single-purpose. If a file grows large or spans multiple distinct mechanics, break it out and normalize it into narrower topic files, and keep [INDEX.md](.agents/references/INDEX.md) updated as the canonical lookup map.
 
+## Testing Standards
+
+1. Every unit test and hook must finish in under 1 minute (`testTimeout: 60_000` and `hookTimeout: 60_000` in [vitest.config.ts](vitest.config.ts)).
+2. A timeout is a test failure; never suppress timeouts, retry away hangs, or raise a unit test timeout past 60 seconds.
+3. If a test legitimately cannot finish in under 1 minute, simplify it, refactor it, or move it out of the unit test suite into an integration test.
+
 ## Git Commits and Pull Requests (HemoBot)
 
 Use the host `hemobot` CLI (backed by the `hemobot-agent` GitHub App) for publishing commits and opening pull requests in `Hemocode-Containment/melvor-idle-mods`:
