@@ -23,9 +23,19 @@ npm install
 npm run typecheck
 npm test
 npm run build:web
+npm run audit:web
+npm run ci
 npm run -w @melvor-idle-mods/web dev
 npm run -w @melvor-idle-mods/web preview
 ```
+
+Enable the repository-local pre-commit hook (which runs `CI=true npm run ci` to mirror GitHub Actions, skipping untracked `example_save.txt` fixtures) once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+GitHub Actions required checks remain the merge gate, because contributors can opt out of or skip local hooks.
 
 See [packages/web/README.md](packages/web/README.md) for the catalog format and web app architecture.
 

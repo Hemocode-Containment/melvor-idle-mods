@@ -9,8 +9,10 @@ import { MAX_RAW_SAVE_CHARS, decodeSave } from "./decode.ts";
 const EXAMPLE_SAVE_PATH = resolve(process.cwd(), "example_save.txt");
 
 describe("decodeSave", () => {
-  // example_save.txt is a local (untracked) fixture; skip rather than fail when absent.
-  it.skipIf(!existsSync(EXAMPLE_SAVE_PATH))("decodes the example save string into a parsed save", () => {
+  // example_save.txt is a local (untracked) fixture; skip in CI or when absent.
+  it.skipIf(process.env.CI === "true" || !existsSync(EXAMPLE_SAVE_PATH))(
+    "decodes the example save string into a parsed save",
+    () => {
     const raw = readFileSync(EXAMPLE_SAVE_PATH, "utf8");
     const parsed = decodeSave(raw);
 

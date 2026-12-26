@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+# Match GitHub Actions CI so untracked local fixtures (example_save.txt) do not drift from CI.
+CI=true npm run ci

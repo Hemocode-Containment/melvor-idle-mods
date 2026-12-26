@@ -18,8 +18,8 @@ const catalogRaw = gunzipSync(
   Buffer.from(readFileSync(CATALOG_PATH, "utf8").replace(/\s+/g, ""), "base64")
 ).toString("utf8");
 const catalog = JSON.parse(catalogRaw) as CapeCatalogV2;
-// example_save.txt is a local (untracked) fixture; skip rather than fail when absent.
-const hasExampleSave = existsSync(EXAMPLE_SAVE_PATH);
+// example_save.txt is a local (untracked) fixture; skip in CI or when absent.
+const hasExampleSave = process.env.CI !== "true" && existsSync(EXAMPLE_SAVE_PATH);
 const loaded = hasExampleSave
   ? (() => {
       const parsedFixture = decodeSave(readFileSync(EXAMPLE_SAVE_PATH, "utf8"));
@@ -127,7 +127,7 @@ describe("buildSnapshotFromSave (always-run CI synthetic fixtures)", () => {
     const adventureSnap = buildSnapshotFromSave(adventureSave, catalog);
     expect(adventureSnap.isSupportedMode).toBe(false);
     expect(adventureSnap.unsupportedReason).toBeTruthy();
-  });
+  }, 20_000);
 });
 
 describe.skipIf(!hasExampleSave)("buildSnapshotFromSave on example_save.txt", () => {

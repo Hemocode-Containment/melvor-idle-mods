@@ -35,12 +35,4 @@ jobs:
         run: npm run build:web
 
       - name: Audit web bundle
-        run: |
-          set -euo pipefail
-          test -f packages/web/dist/index.html
-          test ! -f packages/web/dist/catalog.json
-          ls packages/web/dist/assets/catalog-*.json
-          if grep -R -E "node:(zlib|fs|path)" packages/web/dist/assets/; then
-            echo "Found forbidden node:* import in browser bundle" >&2
-            exit 1
-          fi
+        run: npm run audit:web
