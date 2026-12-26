@@ -22,6 +22,7 @@ Run these from the repository root:
 npm install
 npm run typecheck
 npm test
+npm run test:integration   # requires untracked local example_save.txt
 npm run build:web
 npm run audit:web
 npm run ci
@@ -29,7 +30,7 @@ npm run -w @melvor-idle-mods/web dev
 npm run -w @melvor-idle-mods/web preview
 ```
 
-Enable the repository-local pre-commit hook (which runs `CI=true npm run ci` to mirror GitHub Actions, skipping untracked `example_save.txt` fixtures) once per clone:
+Enable the repository-local pre-commit hook (which runs `npm run ci` to mirror GitHub Actions) once per clone:
 
 ```bash
 git config core.hooksPath .githooks
@@ -41,7 +42,9 @@ See [packages/web/README.md](packages/web/README.md) for the catalog format and 
 
 ## Testing
 
-Every unit test and lifecycle hook must finish in under one minute. `vitest.config.ts` enforces this limit with `testTimeout: 60_000` and `hookTimeout: 60_000`, and Vitest fails any test that hits the timeout. Do not override a unit test timeout above 60 seconds. If a test legitimately takes too long to finish in under one minute, simplify it, refactor it, or move it to an integration test.
+Every unit test and lifecycle hook must finish in under one minute. `vitest.config.ts` enforces this limit with `testTimeout: 60_000` and `hookTimeout: 60_000`, and Vitest fails any test that hits the timeout. Do not override a unit test timeout above 60 seconds. If a test legitimately takes too long to finish in under one minute, simplify it, refactor it, or move it to an integration test (`*.integration.test.ts`).
+
+Do not skip tests (no `.skip`, `.skipIf`, or `.todo`). Remove unnecessary tests, or move tests that depend on external or untracked local fixtures into `*.integration.test.ts` and run them with `npm run test:integration` (`vitest.integration.config.ts`). Unit tests default to `environment: "node"`; add `// @vitest-environment happy-dom` only in files that use DOM globals.
 
 ## GitHub Pages
 

@@ -10,6 +10,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:watch": "vitest",
     "build:web": "npm run -w @melvor-idle-mods/web build",
     "audit:web": "node packages/web/scripts/audit-bundle.mjs",

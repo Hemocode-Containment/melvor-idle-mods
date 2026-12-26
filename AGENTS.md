@@ -16,6 +16,8 @@ Store static Melvor Idle v1.3.1 game mechanics, item/skill rules, and progressio
 1. Every unit test and hook must finish in under 1 minute (`testTimeout: 60_000` and `hookTimeout: 60_000` in [vitest.config.ts](vitest.config.ts)).
 2. A timeout is a test failure; never suppress timeouts, retry away hangs, or raise a unit test timeout past 60 seconds.
 3. If a test legitimately cannot finish in under 1 minute, simplify it, refactor it, or move it out of the unit test suite into an integration test.
+4. Never skip tests (no `.skip`, `.skipIf`, or `.todo`). Remove tests that are no longer needed, or move tests that depend on external or untracked fixtures into `*.integration.test.ts` (run via `npm run test:integration`).
+5. Default Vitest tests to `environment: "node"`; add `// @vitest-environment happy-dom` only in test files that require DOM globals.
 
 ## Git Commits and Pull Requests (HemoBot)
 

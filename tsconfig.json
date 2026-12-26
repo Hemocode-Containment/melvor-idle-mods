@@ -3,6 +3,7 @@
   "include": [
     "packages/*/src/**/*.ts",
     "vitest.config.ts",
+    "vitest.integration.config.ts",
     "node_modules/melvor-idle-mod-dts/src/gameTypes/**/*.d.ts"
   ]
 }

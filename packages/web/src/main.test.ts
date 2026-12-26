@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
 import type { BankSlotRecommendation } from "./advice/bank-slot.ts";

@@ -1,28 +1,9 @@
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { zlibSync } from "fflate";
 import { inflateSync as browserInflateSync } from "../shims/node-zlib.ts";
 import { MAX_RAW_SAVE_CHARS, decodeSave } from "./decode.ts";
 
-// Vitest runs from the repo root under happy-dom (import.meta.url is not a file: URL).
-const EXAMPLE_SAVE_PATH = resolve(process.cwd(), "example_save.txt");
-
 describe("decodeSave", () => {
-  // example_save.txt is a local (untracked) fixture; skip in CI or when absent.
-  it.skipIf(process.env.CI === "true" || !existsSync(EXAMPLE_SAVE_PATH))(
-    "decodes the example save string into a parsed save",
-    () => {
-    const raw = readFileSync(EXAMPLE_SAVE_PATH, "utf8");
-    const parsed = decodeSave(raw);
-
-    expect(parsed.header.saveVersion).toBe(131);
-    expect(parsed.characterName.length).toBeGreaterThan(0);
-    expect(Object.keys(parsed.skills).length).toBeGreaterThan(0);
-    expect(Object.keys(parsed.bank.tabs[0] ?? {}).length).toBeGreaterThanOrEqual(0);
-    expect(parsed.gameMode.length).toBeGreaterThan(0);
-  });
-
   it("throws a clear error for empty, invalid, or oversized input", () => {
     expect(() => decodeSave("   ")).toThrow(/empty/i);
     expect(() => decodeSave("not-a-valid-save")).toThrow(/decode save/i);
