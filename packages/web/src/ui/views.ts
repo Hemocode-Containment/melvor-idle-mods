@@ -5,6 +5,7 @@ import {
   createCard,
   createFilterableTable,
   createTable,
+  disposeScrollCues,
   el,
   fmt,
   humanizeId,
@@ -130,7 +131,9 @@ function buildSummaryPanel(data: DashboardRenderData): HTMLElement {
     panel.appendChild(
       createTable(
         ["Category", "Progress", "%", "Active h", "Wall h"],
-        catRows
+        catRows,
+        "None.",
+        { numericCols: [2, 3, 4] }
       )
     );
   }
@@ -173,6 +176,7 @@ function buildSkillsTab(data: DashboardRenderData): HTMLElement {
       headers: ["Skill", "Active h", "Gather h", "Wall h", "Actions", "Pool %", "Next action", "Notes"],
       rows: summaryRows,
       placeholder: "Filter skills or next actions…",
+      numericCols: [1, 2, 3, 4],
     })
   );
 
@@ -204,10 +208,14 @@ function buildSkillsTab(data: DashboardRenderData): HTMLElement {
       ),
       createTable(
         ["Action", "Levels", "Active h", "Gather h", "Actions", "Banked", "Reason"],
-        stepRows
+        stepRows,
+        "None.",
+        { numericCols: [2, 3, 4] }
       ),
       skill.poolTargets.length > 0
-        ? createTable(["Pool target", "Levels", "Pool XP", "Reason"], poolRows)
+        ? createTable(["Pool target", "Levels", "Pool XP", "Reason"], poolRows, "None.", {
+            numericCols: [2],
+          })
         : null
     );
     wrap.appendChild(details);
@@ -233,7 +241,9 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
         fmt(e.damageReductionPct, 1),
         fmt(e.attackSpeedMs, 0),
         fmt(e.upkeepHours, 2),
-      ])
+      ]),
+      "None.",
+      { numericCols: [3, 4, 5, 6, 7, 8] }
     );
 
   if (summary) {
@@ -262,7 +272,7 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
     : [];
   wrap.append(
     el("h3", undefined, "Combat XP by skill"),
-    createTable(["Skill", "Hours", "Remaining XP"], xpRows)
+    createTable(["Skill", "Hours", "Remaining XP"], xpRows, "None.", { numericCols: [1, 2] })
   );
 
   const segRows = (xp?.xpSegments ?? []).map((seg) => [
@@ -294,7 +304,9 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
         "Hitpoints",
         "Slayer",
       ],
-      segRows
+      segRows,
+      "None.",
+      { numericCols: [1, 3, 4, 5, 6, 7, 8, 9, 10] }
     )
   );
 
@@ -316,21 +328,27 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
         (Object.entries(grind.grindCredit.earnedXp) as Array<[string, number]>).map(([k, v]) => [
           humanizeId(k, names.skills),
           fmt(v, 0),
-        ])
+        ]),
+        "None.",
+        { numericCols: [1] }
       ),
       createTable(
         ["Dungeon", "Clears credited"],
         Object.entries(grind.dungeonClearsCredited).map(([k, v]) => [
           humanizeId(k, names.dungeons),
           fmt(v, 0),
-        ])
+        ]),
+        "None.",
+        { numericCols: [1] }
       ),
       createTable(
         ["Slayer area", "Kills credited"],
         Object.entries(grind.slayerAreaKillsCredited).map(([k, v]) => [
           humanizeId(k, names.slayerAreas),
           fmt(v, 0),
-        ])
+        ]),
+        "None.",
+        { numericCols: [1] }
       )
     );
   } else {
@@ -353,6 +371,7 @@ function buildMonstersTab(data: DashboardRenderData): HTMLElement {
       rows,
       placeholder: "Filter monsters or combat styles…",
       emptyMessage: "All base-game monsters discovered.",
+      numericCols: [1],
     })
   );
 }
@@ -382,6 +401,7 @@ function buildPetsTab(data: DashboardRenderData): HTMLElement {
       rows,
       placeholder: "Filter pets or sources…",
       emptyMessage: "All base-game pets unlocked.",
+      numericCols: [2, 3, 4, 5],
     })
   );
 }
@@ -428,6 +448,7 @@ function buildItemsTab(data: DashboardRenderData): HTMLElement {
       rows,
       placeholder: "Search missing items or sources…",
       emptyMessage: "All base-game items discovered.",
+      numericCols: [2],
     })
   );
   return wrap;
@@ -501,7 +522,8 @@ function buildRoadmapTab(data: DashboardRenderData): HTMLElement {
     createTable(
       ["Step", "Unlock", "Category", "Acquire h", "Net saved h", "Cumulative h", "Projected h", "Rationale"],
       roadmapRows,
-      plan.unlocksPending ? "Calculating roadmap…" : "No beneficial unlocks remaining."
+      plan.unlocksPending ? "Calculating roadmap…" : "No beneficial unlocks remaining.",
+      { numericCols: [0, 3, 4, 5, 6] }
     )
   );
 
@@ -516,7 +538,9 @@ function buildRoadmapTab(data: DashboardRenderData): HTMLElement {
           fmt(rec.acquisitionHours, 2),
           fmt(rec.netTimeSavedHours, 2),
           fmt(rec.roiHoursPerHour, 2),
-        ])
+        ]),
+        "None.",
+        { numericCols: [2, 3, 4] }
       )
     );
   }
@@ -609,6 +633,7 @@ function buildBankTab(advice: BankSlotRecommendation): HTMLElement {
       rows,
       placeholder: "Filter bank-slot sources (shop, pillar, museum, township, astrology)…",
       emptyMessage: "No remaining bank-slot sources.",
+      numericCols: [2],
     })
   );
 
@@ -628,7 +653,9 @@ function buildBankTab(advice: BankSlotRecommendation): HTMLElement {
           BANK_KIND_LABELS[s.kind],
           `+${s.slotsGranted}`,
           s.progressLabel ?? "Completed",
-        ])
+        ]),
+        "None.",
+        { numericCols: [2] }
       )
     );
     wrap.appendChild(completedDetails);
@@ -641,11 +668,13 @@ export interface RenderedDashboard {
   element: HTMLElement;
   activeTab: () => TabKey;
   selectTab: (tab: TabKey) => void;
+  dispose: () => void;
 }
 
 export function renderDashboard(
   data: DashboardRenderData,
-  initialTab: TabKey = "skills"
+  initialTab: TabKey = "skills",
+  onSelectTab?: (tab: TabKey) => void
 ): RenderedDashboard {
   const root = el("div", { className: "dashboard" });
   root.appendChild(buildSummaryPanel(data));
@@ -705,7 +734,7 @@ export function renderDashboard(
   const buttons = new Map<TabKey, HTMLButtonElement>();
   let currentTab: TabKey = initialTab;
 
-  const selectTab = (key: TabKey) => {
+  const selectTab = (key: TabKey, notify = true) => {
     currentTab = key;
     for (const spec of tabSpecs) {
       const btn = buttons.get(spec.key)!;
@@ -713,6 +742,9 @@ export function renderDashboard(
       btn.setAttribute("aria-selected", selected ? "true" : "false");
       btn.tabIndex = selected ? 0 : -1;
       btn.classList.toggle("active", selected);
+      if (selected && typeof btn.scrollIntoView === "function") {
+        btn.scrollIntoView({ inline: "nearest", block: "nearest" });
+      }
     }
     let panel = builtPanels.get(key);
     if (!panel) {
@@ -730,6 +762,7 @@ export function renderDashboard(
       builtPanels.set(key, panel);
     }
     panelHost.replaceChildren(panel);
+    if (notify) onSelectTab?.(key);
   };
 
   tabSpecs.forEach((spec, idx) => {
@@ -749,12 +782,13 @@ export function renderDashboard(
     );
     btn.addEventListener("click", () => selectTab(spec.key));
     btn.addEventListener("keydown", (ev) => {
-      if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
+      let nextIdx: number | undefined;
+      if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabSpecs.length;
+      else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabSpecs.length) % tabSpecs.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = tabSpecs.length - 1;
+      if (nextIdx === undefined) return;
       ev.preventDefault();
-      const nextIdx =
-        ev.key === "ArrowRight"
-          ? (idx + 1) % tabSpecs.length
-          : (idx - 1 + tabSpecs.length) % tabSpecs.length;
       const nextSpec = tabSpecs[nextIdx]!;
       selectTab(nextSpec.key);
       buttons.get(nextSpec.key)?.focus();
@@ -764,11 +798,18 @@ export function renderDashboard(
   });
 
   root.append(tabList, panelHost);
-  selectTab(currentTab);
+  selectTab(currentTab, false);
 
   return {
     element: root,
     activeTab: () => currentTab,
     selectTab,
+    dispose: () => {
+      disposeScrollCues(root);
+      for (const panel of builtPanels.values()) {
+        disposeScrollCues(panel);
+      }
+      builtPanels.clear();
+    },
   };
 }

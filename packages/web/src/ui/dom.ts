@@ -54,34 +54,100 @@ export function createCard(label: string, value: string, subtext?: string): HTML
   );
 }
 
+export interface TableOptions {
+  numericCols?: readonly number[];
+}
+
+const scrollCueDisposers = new WeakMap<HTMLElement, () => void>();
+
+/**
+ * Disconnects ResizeObservers, removes scroll listeners, and cancels pending animation frames
+ * for every scroll-cue frame at or inside `root`.
+ */
+export function disposeScrollCues(root: ParentNode): void {
+  if (root instanceof HTMLElement && scrollCueDisposers.has(root)) {
+    scrollCueDisposers.get(root)!();
+    scrollCueDisposers.delete(root);
+  }
+  const frames = root.querySelectorAll?.<HTMLElement>(".table-scroll-frame") ?? [];
+  for (const frame of frames) {
+    const dispose = scrollCueDisposers.get(frame);
+    if (!dispose) continue;
+    dispose();
+    scrollCueDisposers.delete(frame);
+  }
+}
+
+function attachScrollCue(frame: HTMLElement, wrap: HTMLElement): void {
+  const update = () => {
+    const maxScroll = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+    const canLeft = wrap.scrollLeft > 1;
+    const canRight = maxScroll > 1 && wrap.scrollLeft < maxScroll - 1;
+    frame.setAttribute("data-can-scroll-left", canLeft ? "true" : "false");
+    frame.setAttribute("data-can-scroll-right", canRight ? "true" : "false");
+  };
+  wrap.addEventListener("scroll", update, { passive: true });
+  let observer: ResizeObserver | undefined;
+  if (typeof ResizeObserver === "function") {
+    observer = new ResizeObserver(update);
+    observer.observe(wrap);
+    if (wrap.firstElementChild) observer.observe(wrap.firstElementChild);
+  }
+  let rafId: number | undefined;
+  if (typeof requestAnimationFrame === "function") {
+    rafId = requestAnimationFrame(() => {
+      rafId = undefined;
+      update();
+    });
+  } else {
+    update();
+  }
+  scrollCueDisposers.set(frame, () => {
+    wrap.removeEventListener("scroll", update);
+    observer?.disconnect();
+    if (rafId !== undefined && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+      rafId = undefined;
+    }
+  });
+}
+
 export function createTable(
   headers: readonly string[],
   rows: ReadonlyArray<readonly string[]>,
-  emptyMessage = "None."
+  emptyMessage = "None.",
+  options?: TableOptions
 ): HTMLElement {
   if (rows.length === 0) {
     return el("p", { className: "muted" }, emptyMessage);
   }
+  const numericSet = new Set(options?.numericCols ?? []);
   const thead = el(
     "thead",
     undefined,
     el(
       "tr",
       undefined,
-      ...headers.map((h) => el("th", { scope: "col" }, h))
+      ...headers.map((h, i) =>
+        el("th", { scope: "col", className: numericSet.has(i) ? "num" : undefined }, h)
+      )
     )
   );
   const tbody = el("tbody");
   for (const row of rows) {
     const tr = document.createElement("tr");
-    for (const cell of row) {
+    row.forEach((cell, i) => {
       const td = document.createElement("td");
+      if (numericSet.has(i)) td.className = "num";
       td.textContent = cell;
       tr.appendChild(td);
-    }
+    });
     tbody.appendChild(tr);
   }
-  return el("div", { className: "table-wrap" }, el("table", undefined, thead, tbody));
+  const wrap = el("div", { className: "table-wrap" }, el("table", undefined, thead, tbody));
+  const frame = el("div", { className: "table-scroll-frame" }, wrap);
+  attachScrollCue(frame, wrap);
+  return frame;
 }
 
 export interface FilterableTableOptions {
@@ -89,6 +155,7 @@ export interface FilterableTableOptions {
   rows: ReadonlyArray<{ cells: readonly string[]; searchText?: string }>;
   placeholder: string;
   emptyMessage?: string;
+  numericCols?: readonly number[];
 }
 
 export function createFilterableTable(options: FilterableTableOptions): HTMLElement {
@@ -122,11 +189,13 @@ export function createFilterableTable(options: FilterableTableOptions): HTMLElem
       needle.length > 0
         ? `Showing ${matched.length.toLocaleString()} of ${indexed.length.toLocaleString()} rows`
         : `${indexed.length.toLocaleString()} rows`;
+    disposeScrollCues(tableHost);
     tableHost.replaceChildren(
       createTable(
         options.headers,
         matched.map((m) => m.cells),
-        needle ? "No matching rows." : (options.emptyMessage ?? "None.")
+        needle ? "No matching rows." : (options.emptyMessage ?? "None."),
+        options.numericCols ? { numericCols: options.numericCols } : undefined
       )
     );
   };

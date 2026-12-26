@@ -139,6 +139,11 @@ describe("Web App UI (mountApp)", () => {
     const textArea = root.querySelector<HTMLTextAreaElement>("#save-text")!;
     const runBtn = root.querySelector<HTMLButtonElement>("#run")!;
     const cancelBtn = root.querySelector<HTMLButtonElement>("#cancel")!;
+    const controlsPanel = root.querySelector<HTMLDetailsElement>(".controls-panel")!;
+
+    expect(controlsPanel.open).toBe(true);
+    expect(root.querySelector('label[for="save-file"]')).not.toBeNull();
+    expect(textArea.getAttribute("aria-label")).toBeTruthy();
 
     textArea.value = "FAKE_SAVE_STRING";
     runBtn.click();
@@ -178,10 +183,22 @@ describe("Web App UI (mountApp)", () => {
 
     expect(runBtn.disabled).toBe(false);
     expect(cancelBtn.hidden).toBe(true);
+    expect(controlsPanel.open).toBe(false);
     expect(root.textContent).toContain("Unsupported gamemode:");
     expect(root.textContent).toContain("Adventure Mode skill unlock gating is not modeled.");
     expect(root.textContent).toContain("Skills (Lv 99)");
     expect(root.textContent).toContain("Passive slot unlocked");
+    expect(root.querySelectorAll(".table-scroll-frame").length).toBeGreaterThan(0);
+    expect(root.querySelectorAll(".summary-panel th.num").length).toBe(3);
+
+    // Home / End keyboard navigation on the tablist
+    const firstTab = root.querySelector<HTMLButtonElement>("#tab-skills")!;
+    firstTab.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    expect(root.querySelector<HTMLButtonElement>("#tab-bank")!.getAttribute("aria-selected")).toBe("true");
+    root.querySelector<HTMLButtonElement>("#tab-bank")!.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Home", bubbles: true })
+    );
+    expect(firstTab.getAttribute("aria-selected")).toBe("true");
 
     // Switch to Items & Economy tab and verify all 120 rows render and filter cleanly
     const itemsTab = root.querySelector<HTMLButtonElement>("#tab-items")!;
@@ -199,6 +216,11 @@ describe("Web App UI (mountApp)", () => {
     // Switch to Bank Slots tab and verify non-token pillar source renders
     root.querySelector<HTMLButtonElement>("#tab-bank")!.click();
     expect(root.querySelector("#panel-bank")?.textContent).toContain("Pillar of Generosity");
+
+    // Errors re-open the Save & settings panel so the user can fix input.
+    runBtn.click();
+    workers[1]!.emit({ type: "error", id: workers[1]!.posted[0]!.id, message: "Bad save" });
+    expect(controlsPanel.open).toBe(true);
   });
 
   it("terminates the worker cleanly when Cancel is clicked", () => {
@@ -250,5 +272,159 @@ describe("Web App UI (mountApp)", () => {
 
   it("rejects mismatched catalog format versions with an actionable error", () => {
     expect(() => validateCatalog({ format: "cape-catalog-v1" })).toThrow(/Unsupported catalog format/);
+  });
+
+  it("disconnects ResizeObservers when filterable tables re-render and when dashboards are replaced", () => {
+    const originalRO = globalThis.ResizeObserver;
+    const instances: Array<{ disconnected: boolean }> = [];
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private record = { disconnected: false };
+      constructor(_cb: ResizeObserverCallback) {
+        instances.push(this.record);
+      }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {
+        this.record.disconnected = true;
+      }
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const workers: Array<{
+        worker: WorkerLike;
+        emit: (msg: WorkerResponse) => void;
+        posted: RunEstimateRequest[];
+      }> = [];
+      const root = document.getElementById("root")!;
+      mountApp(root, {
+        catalogUrl: "./assets/catalog-test.json",
+        createWorker: () => {
+          const entry = {
+            posted: [] as RunEstimateRequest[],
+            worker: null as unknown as WorkerLike,
+            emit: (msg: WorkerResponse) => {
+              entry.worker.onmessage?.({ data: msg } as MessageEvent<WorkerResponse>);
+            },
+          };
+          entry.worker = {
+            onmessage: null,
+            onerror: null,
+            postMessage: (msg) => entry.posted.push(msg),
+            terminate: () => {},
+          };
+          workers.push(entry);
+          return entry.worker;
+        },
+      });
+
+      root.querySelector<HTMLTextAreaElement>("#save-text")!.value = "FAKE_SAVE_STRING";
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      workers[0]!.emit({
+        type: "complete",
+        id: workers[0]!.posted[0]!.id,
+        plan: makeMockPlan(),
+        snapshot: {
+          characterName: "Observer Test",
+          gp: 1_000,
+          slayerCoins: 0,
+          gamemodeId: "melvorD:Standard",
+          gamemodeName: "Standard Mode",
+          isHardcore: false,
+          hasExpansionsActive: false,
+          passiveSlotUnlocked: false,
+        },
+        bankAdvice: makeMockBankAdvice(),
+        names: { skills: {}, dungeons: {}, monsters: {}, items: {}, slayerAreas: {} },
+      });
+
+      // Open Items tab and trigger a filter re-render; the previous table observer must disconnect.
+      root.querySelector<HTMLButtonElement>("#tab-items")!.click();
+      const countBeforeFilter = instances.length;
+      const filterInput = root.querySelector<HTMLInputElement>("#panel-items .table-filter")!;
+      filterInput.value = "Dragon Shield";
+      filterInput.dispatchEvent(new Event("input"));
+      expect(instances.length).toBe(countBeforeFilter + 1);
+      expect(instances[countBeforeFilter - 1]!.disconnected).toBe(true);
+
+      // Switch to Monsters tab (leaving Items detached inside builtPanels), then trigger error replacement.
+      root.querySelector<HTMLButtonElement>("#tab-monsters")!.click();
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      expect(instances.length).toBeGreaterThan(0);
+      expect(instances.every((i) => i.disconnected)).toBe(true);
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+    }
+  });
+
+  it("persists keyboard tab selection across baseline and complete renders", () => {
+    const workers: Array<{
+      worker: WorkerLike;
+      emit: (msg: WorkerResponse) => void;
+      posted: RunEstimateRequest[];
+    }> = [];
+    const root = document.getElementById("root")!;
+    mountApp(root, {
+      catalogUrl: "./assets/catalog-test.json",
+      createWorker: () => {
+        const entry = {
+          posted: [] as RunEstimateRequest[],
+          worker: null as unknown as WorkerLike,
+          emit: (msg: WorkerResponse) => {
+            entry.worker.onmessage?.({ data: msg } as MessageEvent<WorkerResponse>);
+          },
+        };
+        entry.worker = {
+          onmessage: null,
+          onerror: null,
+          postMessage: (msg) => entry.posted.push(msg),
+          terminate: () => {},
+        };
+        workers.push(entry);
+        return entry.worker;
+      },
+    });
+
+    root.querySelector<HTMLTextAreaElement>("#save-text")!.value = "FAKE_SAVE_STRING";
+    root.querySelector<HTMLButtonElement>("#run")!.click();
+    const reqId = workers[0]!.posted[0]!.id;
+    const payload = {
+      id: reqId,
+      plan: makeMockPlan(),
+      snapshot: {
+        characterName: "Keyboard Test",
+        gp: 1_000,
+        slayerCoins: 0,
+        gamemodeId: "melvorD:Standard",
+        gamemodeName: "Standard Mode",
+        isHardcore: false,
+        hasExpansionsActive: false,
+        passiveSlotUnlocked: false,
+      },
+      bankAdvice: makeMockBankAdvice(),
+      names: { skills: {}, dungeons: {}, monsters: {}, items: {}, slayerAreas: {} },
+    };
+
+    workers[0]!.emit({ type: "baseline", ...payload });
+    root
+      .querySelector<HTMLButtonElement>("#tab-skills")!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    expect(root.querySelector<HTMLButtonElement>("#tab-bank")!.getAttribute("aria-selected")).toBe("true");
+
+    workers[0]!.emit({ type: "complete", ...payload });
+    expect(root.querySelector<HTMLButtonElement>("#tab-bank")!.getAttribute("aria-selected")).toBe("true");
+
+    root
+      .querySelector<HTMLButtonElement>("#tab-bank")!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    expect(root.querySelector<HTMLButtonElement>("#tab-skills")!.getAttribute("aria-selected")).toBe("true");
+
+    root
+      .querySelector<HTMLButtonElement>("#tab-skills")!
+      .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    expect(root.querySelector<HTMLButtonElement>("#tab-combat")!.getAttribute("aria-selected")).toBe("true");
+
+    root.querySelector<HTMLButtonElement>("#run")!.click();
+    workers[1]!.emit({ type: "complete", ...payload, id: workers[1]!.posted[0]!.id });
+    expect(root.querySelector<HTMLButtonElement>("#tab-combat")!.getAttribute("aria-selected")).toBe("true");
   });
 });

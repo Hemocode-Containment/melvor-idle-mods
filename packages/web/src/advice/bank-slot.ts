@@ -75,17 +75,21 @@ export interface BankSlotAdviceOptions {
   passiveGpPerHour?: number;
   /** Override current GP (defaults to `parsed.header.gp`). */
   currentGp?: number;
+  /** Optional static Cartography POI coordinate lookup (used to detect surveyed-but-undiscovered POIs). */
+  cartographyPois?: Record<string, { mapId?: string; q?: number; r?: number }>;
 }
 
 const HARDCORE_GP_SHOP_CAP = 88;
 const ABYSSAL_SLOT_COST_AP = 5_000_000;
 const ABYSSAL_AP_PER_HOUR_FALLBACK = 500_000;
 const CARTOGRAPHY_HEX_MASTERED_SURVEYS = 864;
+const CARTOGRAPHY_SURVEY_ORDER_UNSET = 65535;
 const ELEMENTAL_GOD_DUNGEON_CHEST_HOURS_ESTIMATE = 0.5;
 const ELEMENTAL_GOD_DUNGEON_TOKEN_RATE_PCT = 1.25;
 const MUSEUM_DONATION_HOURS_EACH = 0.35;
 const CARTOGRAPHY_HEX_MASTERY_HOURS_EACH = 0.6;
 const CARTOGRAPHY_POI_HOURS_EACH = 0.18;
+const CARTOGRAPHY_POI_TRAVEL_HOURS_EACH = 0.01;
 
 const ROSANIYA_SLOT_INDEX = 1;
 const ROSANIYA_COSTS = [50, 100, 200, 400, 800] as const;
@@ -339,7 +343,7 @@ type CartographySkillEntry = {
       string,
       {
         hexes?: Record<string, Record<string, number>>;
-        pois?: Record<string, { discovered?: boolean }>;
+        pois?: Record<string, { discovered?: boolean; surveyOrder?: number }>;
         bonuses?: Record<string, boolean>;
       }
     >;
@@ -411,19 +415,48 @@ function readMuseumState(parsed: ParsedMelvorSave): {
   return { donatedCount, claimedFlags };
 }
 
-function readCartographyState(parsed: ParsedMelvorSave): {
+function readCartographyState(
+  parsed: ParsedMelvorSave,
+  cartographyPois?: BankSlotAdviceOptions["cartographyPois"]
+): {
   discoveredMelvorPois: number;
+  surveyedReadyMelvorPois: number;
   masteredMelvorHexes: number;
   claimedBonuses: Record<string, boolean>;
 } {
   const entry = parsed.skills?.["melvorAoD:Cartography"] as CartographySkillEntry | undefined;
   const melvorMap = entry?.skillSpecific?.worldMaps?.["melvorAoD:Melvor"];
+  const pois = melvorMap?.pois ?? {};
+  const hexes = melvorMap?.hexes ?? {};
+  const poiIds = new Set<string>(Object.keys(pois));
+  for (const [id, meta] of Object.entries(cartographyPois ?? {})) {
+    if (!meta.mapId || meta.mapId === "melvorAoD:Melvor") {
+      poiIds.add(id);
+    }
+  }
+
   let discoveredMelvorPois = 0;
-  for (const poi of Object.values(melvorMap?.pois ?? {})) {
-    if (poi?.discovered) discoveredMelvorPois += 1;
+  let surveyedReadyMelvorPois = 0;
+  for (const poiId of poiIds) {
+    const poi = pois[poiId];
+    if (poi?.discovered) {
+      discoveredMelvorPois += 1;
+      continue;
+    }
+    const hasSurveyOrder =
+      typeof poi?.surveyOrder === "number" && poi.surveyOrder !== CARTOGRAPHY_SURVEY_ORDER_UNSET;
+    const coords = cartographyPois?.[poiId];
+    const hexXp =
+      coords && typeof coords.q === "number" && typeof coords.r === "number"
+        ? hexes[String(coords.q)]?.[String(coords.r)]
+        : undefined;
+    const isMastered = typeof hexXp === "number" && hexXp >= CARTOGRAPHY_HEX_MASTERED_SURVEYS;
+    if (hasSurveyOrder || isMastered) {
+      surveyedReadyMelvorPois += 1;
+    }
   }
   let masteredMelvorHexes = 0;
-  for (const col of Object.values(melvorMap?.hexes ?? {})) {
+  for (const col of Object.values(hexes)) {
     for (const surveys of Object.values(col ?? {})) {
       if (typeof surveys === "number" && surveys >= CARTOGRAPHY_HEX_MASTERED_SURVEYS) {
         masteredMelvorHexes += 1;
@@ -434,7 +467,7 @@ function readCartographyState(parsed: ParsedMelvorSave): {
   for (const [key, val] of Object.entries(melvorMap?.bonuses ?? {})) {
     if (val === true) claimedBonuses[key] = true;
   }
-  return { discoveredMelvorPois, masteredMelvorHexes, claimedBonuses };
+  return { discoveredMelvorPois, surveyedReadyMelvorPois, masteredMelvorHexes, claimedBonuses };
 }
 
 function readBuiltPillars(parsed: ParsedMelvorSave): Set<string> {
@@ -744,7 +777,9 @@ function evaluateAllSources(
   }
 
   // 8. Township tasks awarding `melvorF:Bank_Slot_Token` (gated on active namespaces; completed = claimed).
-  const cartoPois = hasAoD ? readCartographyState(parsed).discoveredMelvorPois : 0;
+  const cartoState = hasAoD ? readCartographyState(parsed, options.cartographyPois) : undefined;
+  const cartoPois = cartoState?.discoveredMelvorPois ?? 0;
+  const cartoSurveyedReady = cartoState?.surveyedReadyMelvorPois ?? 0;
   for (const task of TOWNSHIP_TOKEN_TASKS) {
     if (!activeNs.has(task.namespace)) continue;
     const claimed = completedTasks.has(task.taskId);
@@ -752,6 +787,8 @@ function evaluateAllSources(
     let target = 1;
     let unit = "";
     let estimatedHours = 0;
+    let progressLabel: string;
+    let note: string | undefined;
 
     if (task.goal.type === "item") {
       current = bankQty.get(task.goal.itemId) ?? 0;
@@ -759,17 +796,36 @@ function evaluateAllSources(
       unit = task.goal.unitLabel;
       const remFrac = Math.max(0, target - current) / Math.max(1, target);
       estimatedHours = remFrac * task.goal.baseHours;
+      progressLabel = claimed
+        ? "Completed"
+        : `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} ${unit}`;
     } else if (task.goal.type === "monster") {
       current = parsed.stats?.monsters?.[task.goal.monsterId]?.KilledByPlayer ?? 0;
       target = task.goal.qty;
       unit = task.goal.unitLabel;
       const remFrac = Math.max(0, target - current) / Math.max(1, target);
       estimatedHours = remFrac * task.goal.baseHours;
+      progressLabel = claimed
+        ? "Completed"
+        : `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} ${unit}`;
     } else {
       current = cartoPois;
       target = task.goal.qty;
-      unit = "POIs";
-      estimatedHours = Math.max(0, target - current) * CARTOGRAPHY_POI_HOURS_EACH;
+      const remaining = Math.max(0, target - current);
+      const readyToTravel = Math.min(remaining, cartoSurveyedReady);
+      const unsurveyed = Math.max(0, remaining - readyToTravel);
+      estimatedHours =
+        readyToTravel * CARTOGRAPHY_POI_TRAVEL_HOURS_EACH +
+        unsurveyed * CARTOGRAPHY_POI_HOURS_EACH;
+      progressLabel = claimed
+        ? "Completed"
+        : cartoSurveyedReady > 0
+          ? `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} discovered · ${cartoSurveyedReady.toLocaleString()} surveyed ready`
+          : `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} POIs`;
+      if (!claimed && remaining > 0 && cartoSurveyedReady > 0) {
+        note =
+          "Surveyed POIs still require traveling to discover (~0.01h each); hidden POIs may require gear or prerequisite unlocks.";
+      }
     }
 
     const claimableNow = !claimed && current >= target;
@@ -782,9 +838,8 @@ function evaluateAllSources(
         taskId: task.taskId,
         claimed,
         claimableNow,
-        progressLabel: claimed
-          ? "Completed"
-          : `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} ${unit}`,
+        progressLabel,
+        ...(note ? { note } : {}),
         hoursEstimate: claimed || claimableNow ? 0 : estimatedHours,
       })
     );

@@ -146,6 +146,7 @@ export async function runEstimatePipeline(
       activeGpPerHour: job.initialPlan.economySummary?.activeGpPerHour,
       passiveGpPerHour: job.initialPlan.economySummary?.passiveGpPerHour,
       currentGp: snapshot.gp,
+      cartographyPois: catalog.cartographyPois,
     });
 
     emit({
@@ -180,6 +181,7 @@ export async function runEstimatePipeline(
       activeGpPerHour: finalPlan.economySummary?.activeGpPerHour,
       passiveGpPerHour: finalPlan.economySummary?.passiveGpPerHour,
       currentGp: snapshot.gp,
+      cartographyPois: catalog.cartographyPois,
     });
 
     emit({

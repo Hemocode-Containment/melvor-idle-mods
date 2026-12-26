@@ -128,6 +128,8 @@ export interface SimModifiers {
   skillPetLocationChancePct?: number;
   /** Skills whose 1->99 leveling must be completed before this unlock activates (`"all"` for Max Skillcape). */
   excludedSkillLevelingIds?: Set<string> | "all";
+  /** True when a counterfactual already credited Firemaking Lv 99 log bonuses globally. */
+  firemaking99LogsCredited?: boolean;
 }
 
 export function emptySimModifiers(): SimModifiers {
@@ -595,6 +597,8 @@ export interface SimulateSkillResult {
   produced?: Map<string, number>;
   finalPoolPct: number;
   reachedTarget: boolean;
+  /** Number of actions in this skill that crossed from <99 to 99 during this simulation. */
+  newlyMaxedCount?: number;
 }
 
 function fmtK(n: number): string {
@@ -1401,6 +1405,10 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     whyNote,
   };
 
+  const newlyMaxedCount = isFiremaking
+    ? states.filter((st) => st.startLevel < BASE_GAME_MASTERY_CAP && st.level >= BASE_GAME_MASTERY_CAP).length
+    : undefined;
+
   return {
     plan,
     residualActiveHours,
@@ -1410,6 +1418,7 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     produced,
     finalPoolPct,
     reachedTarget,
+    ...(newlyMaxedCount !== undefined ? { newlyMaxedCount } : {}),
   };
 }
 
@@ -1430,6 +1439,8 @@ export interface SimulateAllParams {
 export interface SimulateAllResult {
   results: Map<string, SimulateSkillResult>;
   budgets: Map<string, Map<string, number>>;
+  /** Global Mastery XP bonus (%) propagated from newly maxed Firemaking logs to each skill. */
+  fmBonusBySkill?: Map<string, number>;
 }
 
 /**
@@ -1524,32 +1535,54 @@ export function simulateAllMastery(params: SimulateAllParams): SimulateAllResult
     }
   };
 
+  const fmBonusBySkill = new Map<string, number>();
+  let fmGlobalBonusPct = 0;
+
   for (const skill of skills) {
+    const appliedFmBonus = skill.id === FIREMAKING_ID ? 0 : fmGlobalBonusPct;
+    const prevFmBonus = params.reuse?.fmBonusBySkill?.get(skill.id) ?? 0;
     const reusable = params.reuse?.results.get(skill.id);
     const skip =
-      reusable !== undefined && params.affected !== undefined && params.affected !== "all" && !params.affected.has(skill.id);
+      reusable !== undefined &&
+      params.affected !== undefined &&
+      params.affected !== "all" &&
+      !params.affected.has(skill.id) &&
+      appliedFmBonus === prevFmBonus;
+    let res: SimulateSkillResult;
     if (skip && reusable) {
       applyFlowToBank(reusable);
-      results.set(skill.id, reusable);
+      res = reusable;
       const prevBudget = params.reuse?.budgets.get(skill.id);
       if (prevBudget) budgets.set(skill.id, prevBudget);
-      continue;
+    } else {
+      const budget = new Map(remainingBank);
+      budgets.set(skill.id, new Map(budget));
+      const skillMods =
+        appliedFmBonus > 0
+          ? { ...mods, globalMasteryXpPct: mods.globalMasteryXpPct + appliedFmBonus }
+          : mods;
+      res = simulateSkillMastery({
+        snapshot,
+        skill,
+        mods: skillMods,
+        unitHours,
+        bankBudget: budget,
+        skillLevelingActiveHours: levelingHoursBySkill[skill.id] ?? 0,
+        dailyUptimeHours: params.dailyUptimeHours,
+      });
+      applyFlowToBank(res);
     }
-    const budget = new Map(remainingBank);
-    budgets.set(skill.id, new Map(budget));
-    const res = simulateSkillMastery({
-      snapshot,
-      skill,
-      mods,
-      unitHours,
-      bankBudget: budget,
-      skillLevelingActiveHours: levelingHoursBySkill[skill.id] ?? 0,
-      dailyUptimeHours: params.dailyUptimeHours,
-    });
-    applyFlowToBank(res);
     results.set(skill.id, res);
+    fmBonusBySkill.set(skill.id, appliedFmBonus);
+    if (
+      skill.id === FIREMAKING_ID &&
+      !mods.firemaking99LogsCredited &&
+      (res.newlyMaxedCount ?? 0) > 0
+    ) {
+      fmGlobalBonusPct = res.newlyMaxedCount! * 0.25;
+    }
   }
-  return { results, budgets };
+  return { results, budgets, fmBonusBySkill };
 }
 
 const DOWNSTREAM_MASTERY_CACHE = new WeakMap<CompletionSnapshot, Map<string, Set<string>>>();

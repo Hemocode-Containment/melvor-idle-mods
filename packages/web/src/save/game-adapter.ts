@@ -206,7 +206,7 @@ function buildVirtualSkills(
       ...(template.masteryModifiedIntervalMs !== undefined
         ? { masteryModifiedInterval: template.masteryModifiedIntervalMs }
         : {}),
-      modQuery: { skillId: template.id } satisfies ModifierQuery,
+      modQuery: { skillId: template.id, realmId: realm.id } satisfies ModifierQuery,
       modifyInterval: (baseIntervalMs: number, action: unknown) => {
         const actionRecord = asRecord(action);
         const actionId = actionRecord?.id;
