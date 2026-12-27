@@ -287,6 +287,14 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(bonus("melvorF:MonkeyBars")).toBe(0); // Reduced skill interval.
   });
 
+  it.each([0, 10])("does not carry Reaper Potion lifesteal into a replacement loadout (%i charges)", (charges) => {
+    const save = createSyntheticParsedSave({
+      activeNamespaces: ["melvorD", "melvorF", "melvorTotH"],
+      potionsActive: { "melvorD:Combat": { item: "melvorTotH:Reaper_Potion_IV", charges } },
+    });
+    expect(buildSnapshotFromSave(save, catalog).combat.passiveModifiers?.bleedLifestealPct).toBe(0);
+  });
+
   it("ignores depleted active potions with 0 charges", () => {
     const depletedSave = createSyntheticParsedSave({
       potionsActive: {

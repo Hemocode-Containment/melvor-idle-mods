@@ -1182,10 +1182,14 @@ export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatal
   const woodcutting = buildWoodcutting(catalog, modifiers, virtualItemsById);
   const bankQty = buildBankQty(parsed);
 
-  const activePotions = new Map<unknown, { item: { id: string }; charges: number }>();
+  const activePotions = new Map<unknown, { item: { id: string; stats?: { modifiers: Record<string, unknown>[] } }; charges: number }>();
   for (const [skillId, active] of Object.entries(parsed.potions?.active ?? {})) {
     const skillObj = skills.find((s) => asRecord(s)?.id === skillId);
-    activePotions.set(skillObj ?? { id: skillId }, { item: { id: active.item }, charges: active.charges });
+    // The simulator replaces the combat potion. Supply its applied stats so the snapshot can subtract them.
+    const stats = skillId === "melvorD:Combat" && active.charges > 0
+      ? { modifiers: toRawModifiers(allItems[active.item]?.statModifiers ?? catalog.itemStatModifiers[active.item]) }
+      : undefined;
+    activePotions.set(skillObj ?? { id: skillId }, { item: { id: active.item, stats }, charges: active.charges });
   }
 
   const upgradesPurchased = new Map<unknown, number>();
