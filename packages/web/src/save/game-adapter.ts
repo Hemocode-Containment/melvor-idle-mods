@@ -13,6 +13,7 @@ import {
   collectActiveModifiers,
   createModifierTable,
   DEFAULT_REALM_ID,
+  resolveEquippedWeapon,
   type ModifierQuery,
   type ModifierTableLike,
 } from "./modifiers.ts";
@@ -812,8 +813,7 @@ function buildCombatPlayer(
   const apply = (value: number, pct: number): number => Math.floor(value * (1 + pct / 100));
   const numberMultiplier = 10;
 
-  const weaponSlot = activeSlots.find((slot) => slot.slot === "melvorD:Weapon" && slot.equipped && slot.item);
-  const weaponExtra = weaponSlot?.item ? allEquipment[weaponSlot.item] : undefined;
+  const weaponExtra = resolveEquippedWeapon(activeSlots, allEquipment);
   const is2H = weaponExtra?.is2H ?? (weaponExtra?.occupiesSlots ?? []).includes("melvorD:Shield");
   const twoHandModifier = is2H ? 2 : 1;
   const attackType = weaponExtra?.attackType ?? "melee";

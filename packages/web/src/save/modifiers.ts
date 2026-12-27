@@ -1,6 +1,6 @@
 import { xpToLevel } from "@melvor-idle-mods/estimator-core";
 import type { ModEffectSpec } from "@melvor-idle-mods/estimator-core";
-import type { CapeCatalogV2, ItemConditionStatic } from "./catalog-capture.ts";
+import type { CapeCatalogV2, ItemConditionStatic, ItemEquipmentStatic } from "./catalog-capture.ts";
 import type { ParsedSaveFile } from "./decode.ts";
 
 // The estimator models Melvor even when the player saved with the Abyss selected.
@@ -161,15 +161,27 @@ function addEffects(
   }
 }
 
+export function resolveEquippedWeapon(
+  slots: ParsedSaveFile["combat"]["player"]["equipmentSets"][number]["equipment"],
+  equipment: CapeCatalogV2["allItemEquipment"]
+): ItemEquipmentStatic | undefined {
+  let quiver: ItemEquipmentStatic | undefined;
+  for (const slot of slots) {
+    if (!slot.equipped || !slot.item) continue;
+    if (slot.slot === "melvorD:Weapon") return equipment[slot.item];
+    if (slot.slot === "melvorD:Quiver") quiver = equipment[slot.item];
+  }
+  // Throwing weapons are saved in the Quiver; ordinary ammunition does not occupy Weapon.
+  return quiver?.occupiesSlots?.includes("melvorD:Weapon") ? quiver : undefined;
+}
+
 export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCatalogV2): ActiveModifier[] {
   const out: ActiveModifier[] = [];
   const allItems = catalog.allItemModifiers ?? {};
   const setIndex = parsed.combat.player.equipmentSet ?? 0;
   const equipmentSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
-  const weaponSlot = (equipmentSet?.equipment ?? []).find(
-    (slot) => slot.slot === "melvorD:Weapon" && slot.equipped && slot.item
-  );
-  const weaponAttackType = catalog.allItemEquipment?.[weaponSlot?.item ?? ""]?.attackType ?? "melee";
+  const activeSlots = equipmentSet?.equipment ?? [];
+  const weaponAttackType = resolveEquippedWeapon(activeSlots, catalog.allItemEquipment ?? {})?.attackType ?? "melee";
 
   // Only conditions the save decides are evaluated; ones that depend on the fight in progress stay unmet.
   const conditionHolds = (cond: ItemConditionStatic, itemId: string): boolean => {
@@ -226,7 +238,7 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
   };
 
   // Equipment of the active loadout.
-  for (const slot of equipmentSet?.equipment ?? []) {
+  for (const slot of activeSlots) {
     if (slot.equipped && slot.item) addItem(slot.item, `equipment:${slot.slot}`);
   }
 

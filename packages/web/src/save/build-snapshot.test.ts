@@ -231,6 +231,71 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(buildSnapshotFromSave(createSyntheticParsedSave({ equipment: [golbin] }), catalog).combatGp?.perHit).toBeGreaterThan(0);
   });
 
+  it.each([
+    ["melvorD:Bronze_Throwing_Knife", 2000],
+    ["melvorF:Bronze_Javelin", 2200],
+  ] as const)("keeps Knight's Defender inactive when %s occupies Weapon from the Quiver", (item, interval) => {
+    const save = createSyntheticParsedSave({
+      equipment: [
+        { slot: "melvorD:Quiver", item },
+        { slot: "melvorD:Shield", item: "melvorF:Knights_Defender" },
+      ],
+    });
+    expect(collectActiveModifiers(save, catalog).filter((mod) => mod.source.endsWith("Knights_Defender:conditional"))).toEqual([]);
+    const { combat } = buildSnapshotFromSave(save, catalog);
+    expect(combat.attackType).toBe("ranged");
+    expect(combat.attackIntervalMs).toBe(interval);
+    expect(combat.passiveModifiers?.flatAttackIntervalMs).toBe(0);
+  });
+
+  it("keeps Knight's Defender active with ordinary ammunition and no weapon or a melee weapon", () => {
+    const arrows = "melvorD:Bronze_Arrows";
+    // Even a ranged attack type is not enough to make ammunition occupy Weapon.
+    const ammoCatalog = {
+      ...catalog,
+      allItemEquipment: {
+        ...catalog.allItemEquipment,
+        [arrows]: { ...catalog.allItemEquipment[arrows]!, attackType: "ranged" },
+      },
+    };
+    const equipment = [
+      { slot: "melvorD:Quiver", item: arrows },
+      { slot: "melvorD:Shield", item: "melvorF:Knights_Defender" },
+    ];
+    const unarmedSave = createSyntheticParsedSave({ equipment });
+    const conditional = collectActiveModifiers(unarmedSave, ammoCatalog)
+      .filter((mod) => mod.source.endsWith("Knights_Defender:conditional"))
+      .map((mod) => [mod.effect.modifierId, mod.effect.value]);
+    expect(conditional).toEqual([
+      ["melvorD:flatMeleeDefenceBonus", 7],
+      ["melvorD:flatAttackInterval", -100],
+      ["melvorD:flatResistance", -3],
+    ]);
+    const unarmed = buildSnapshotFromSave(unarmedSave, ammoCatalog);
+    expect(unarmed.combat.attackType).toBe("melee");
+    expect(unarmed.combat.attackIntervalMs).toBe(3900);
+    expect(unarmed.combat.passiveModifiers?.flatAttackIntervalMs).toBe(0);
+
+    equipment.push({ slot: "melvorD:Weapon", item: "melvorD:Bronze_Sword" });
+    const armed = buildSnapshotFromSave(createSyntheticParsedSave({ equipment }), ammoCatalog);
+    expect(armed.combat.attackType).toBe("melee");
+    expect(armed.combat.attackIntervalMs).toBe(2300);
+  });
+
+  it("prefers the Weapon slot over a weapon-occupying Quiver item", () => {
+    const save = createSyntheticParsedSave({
+      equipment: [
+        { slot: "melvorD:Quiver", item: "melvorD:Bronze_Throwing_Knife" },
+        { slot: "melvorD:Weapon", item: "melvorD:Bronze_Sword" },
+        { slot: "melvorD:Shield", item: "melvorF:Knights_Defender" },
+      ],
+    });
+    expect(collectActiveModifiers(save, catalog).some((mod) =>
+      mod.source.endsWith("Knights_Defender:conditional")
+    )).toBe(true);
+    expect(buildSnapshotFromSave(save, catalog).combat.attackType).toBe("melee");
+  });
+
   it("applies damage-type conditions of equipped items, such as the Slayer Harvest Scroll", () => {
     const equipment = [{ slot: "melvorD:Consumable", item: "melvorF:Slayer_Harvest_Scroll" }];
     const snap = buildSnapshotFromSave(createSyntheticParsedSave({ equipment }), catalog);
