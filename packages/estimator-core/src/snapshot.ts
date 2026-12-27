@@ -4,6 +4,7 @@ import {
   DEFAULT_THIEVING_PERCEPTION,
   NUMBER_MULTIPLIER,
   SUMMONING_MARK_LEVELS,
+  CONDITIONAL_GEAR,
 } from "./rates.ts";
 import type {
   AstrologyConstellationSnapshot,
@@ -274,21 +275,23 @@ function baseIntervalForLive(act: Record<string, unknown>, fallbackSkillBase = 0
   return Math.max(0, own > 0 ? own : fallbackSkillBase);
 }
 
+/** A currency query also scoped to Normal damage (all base-game monsters), for resistance-based payouts. */
+function normalResistanceQuery(gameObj: Game, currency: unknown, currencyQuery: object): object {
+  const queryClass = currencyQuery.constructor;
+  if (queryClass === Object || !("damageTypes" in gameObj)) return { ...currencyQuery, damageTypeId: "melvorD:Normal" };
+  const damageTypes = gameObj.damageTypes as { getObjectByID?: (id: string) => unknown };
+  // Same class the game builds its own scoped queries with.
+  const Query = queryClass as new (scope: { currency: unknown; damageType: unknown }) => object;
+  return new Query({ currency, damageType: damageTypes.getObjectByID?.("melvorD:Normal") });
+}
+
 /** Live combat GP modifiers, beyond the global GP% share. */
 function readCombatGpBonuses(gameObj: Game): CombatGpBonuses {
   const gp = gameObj.gp as unknown as { modQuery?: unknown } | undefined;
   const mods = gameObj.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
   const currencyQuery = gp?.modQuery;
   if (!currencyQuery || typeof mods?.getValue !== "function") return {};
-  // Resistance-based payouts are also scoped by damage type; base-game monsters use Normal damage.
-  let resistanceQuery: unknown = { ...(currencyQuery as object), damageTypeId: "melvorD:Normal" };
-  const queryClass = (currencyQuery as object).constructor;
-  if (queryClass !== Object && "damageTypes" in gameObj) {
-    const damageTypes = gameObj.damageTypes as { getObjectByID?: (id: string) => unknown };
-    // Same class the game builds its own scoped queries with.
-    const Query = queryClass as new (scope: { currency: unknown; damageType: unknown }) => object;
-    resistanceQuery = new Query({ currency: gp, damageType: damageTypes.getObjectByID?.("melvorD:Normal") });
-  }
+  const resistanceQuery = normalResistanceQuery(gameObj, gp, currencyQuery as object);
   const read = (id: string, q: unknown = currencyQuery): number => num(safeCall(() => mods.getValue!(id, q), 0), 0);
   return {
     combatGainPct: read("melvorD:currencyGainFromCombat"),
@@ -3153,25 +3156,11 @@ function getStaticBaseCatalog(gameObj: Game): StaticBaseCatalog {
 
 function collectAllEquippedSetItemIds(gameObj: Game): {
   anySetEquippedIds: Set<string>;
-  activeSetEquippedItems: Array<{ modifiers?: RawModEntry[]; equipmentStats?: RawEquipStat[] }>;
+  activeSetEquippedItems: EquipmentItem[];
 } {
   const anySetEquippedIds = new Set<string>();
-  const activeSetEquippedItems: Array<{ modifiers?: RawModEntry[]; equipmentStats?: RawEquipStat[] }> = [];
-  const player = gameObj.combat?.player as unknown as {
-    equipment?: {
-      equippedArray?: Array<{
-        isEmpty?: boolean;
-        providesStats?: boolean;
-        occupiedBy?: unknown;
-        item?: { id?: string; modifiers?: RawModEntry[]; equipmentStats?: RawEquipStat[] };
-      }>;
-    };
-    equipmentSets?: Array<{
-      equipment?: {
-        equippedArray?: Array<{ isEmpty?: boolean; item?: { id?: string } }>;
-      };
-    }>;
-  } | undefined;
+  const activeSetEquippedItems: EquipmentItem[] = [];
+  const player = gameObj.combat?.player;
 
   for (const eq of player?.equipment?.equippedArray ?? []) {
     if (!eq || eq.isEmpty || !eq.item?.id) continue;
@@ -3349,7 +3338,7 @@ function buildItemsSnapshot(
 
 function computePassiveCombatModifiers(
   gameObj: Game,
-  activeSetItems: Array<{ modifiers?: RawModEntry[]; equipmentStats?: RawEquipStat[] }>
+  activeSetItems: readonly EquipmentItem[]
 ): PassiveCombatModifiers {
   const gm = gameObj.modifiers as unknown as Record<string, unknown> | undefined;
   const gVal = (key: string, query?: unknown): number => {
@@ -3363,16 +3352,37 @@ function computePassiveCombatModifiers(
     return num(gm?.[shortKey] ?? gm?.[key], 0);
   };
   const eqSub: Record<string, number> = {};
-  const addSubMods = (rawMods: readonly RawModEntry[] | undefined): void => {
+  const addSubMods = (rawMods: readonly RawModEntry[] | undefined, mult = 1): void => {
     const md = readRawModMap(rawMods);
     for (const [k, v] of Object.entries(md)) {
-      eqSub[k] = (eqSub[k] ?? 0) + v;
+      eqSub[k] = (eqSub[k] ?? 0) + v * mult;
     }
   };
   // Subtract equipped items (including Passive slot), active prayers, active combat potion,
   // active summoning synergy, active aurora spell, and currently active Slayer area debuffs.
+  const liveConditions = gameObj.combat?.activeConditionalModifiers;
+  const styleNow = gameObj.combat?.player?.attackType;
   for (const item of activeSetItems) {
     addSubMods(item.modifiers);
+    // Wolf is not re-equipped by the loadout, so its lifesteal stays with the current familiar payout.
+    if (item.id === "melvorF:Summoning_Familiar_Wolf") {
+      eqSub["melvorD:lifesteal"] = (eqSub["melvorD:lifesteal"] ?? 0) - (readRawModMap(item.modifiers)["melvorD:lifesteal"] ?? 0);
+    }
+    if (liveConditions) {
+      // The manager keys by condition identity, including inactive entries and non-gear sources.
+      for (const condition of item.conditionalModifiers ?? []) {
+        const active = liveConditions.get(condition);
+        if (active?.isActive) addSubMods(condition.modifiers, active.mult);
+      }
+      continue;
+    }
+    // The save adapter reconstructs Normal damage and player style, but not HP or target conditions.
+    const bonus = CONDITIONAL_GEAR[item.id];
+    if (bonus && bonus.maxHitPct === undefined && (!bonus.style || bonus.style === styleNow)) {
+      eqSub["melvorD:flatAttackInterval"] = (eqSub["melvorD:flatAttackInterval"] ?? 0) + (bonus.flatAttackIntervalMs ?? 0);
+      eqSub["melvorD:lifesteal"] = (eqSub["melvorD:lifesteal"] ?? 0) + (bonus.lifestealPct ?? 0);
+      eqSub["melvorD:flatResistance"] = (eqSub["melvorD:flatResistance"] ?? 0) + (bonus.damageReductionPct ?? 0);
+    }
   }
   const playerRaw = gameObj.combat?.player as unknown as {
     activePrayers?: Iterable<{ stats?: { modifiers?: RawModEntry[] } }>;
@@ -3426,7 +3436,19 @@ function computePassiveCombatModifiers(
     ? gVal("melvorD:damageDealtToMonstersInArea", slayerAreaQuery)
     : readModifierNumber(gameObj.modifiers, "damageDealtToMonstersInArea");
 
+  const scResistanceQuery = scQuery
+    ? normalResistanceQuery(gameObj, gameObj.slayerCoins, scQuery as object)
+    : undefined;
+
   return {
+    ...(scQuery
+      ? {
+          slayerCoinGainPct: gVal("melvorD:currencyGain", scQuery),
+          slayerCoinLifestealPct: gVal("melvorD:currencyGainFromLifesteal", scQuery),
+          slayerCoinMagicTaskDamagePct: gVal("melvorD:currencyGainPerMagicDamageDealtOnSlayerTask", scQuery),
+          slayerCoinPerTaskHitPerResistance: gVal("melvorD:flatCurrencyGainOnHitOnSlayerTask", scResistanceQuery),
+        }
+      : {}),
     accuracyPct: sub("melvorD:accuracyRating", "accuracyRating"),
     meleeAccuracyPct: sub("melvorD:meleeAccuracyRating", "meleeAccuracyRating"),
     rangedAccuracyPct: sub("melvorD:rangedAccuracyRating", "rangedAccuracyRating"),

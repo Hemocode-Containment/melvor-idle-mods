@@ -11,7 +11,7 @@ import {
   simulateCombatCompletion,
 } from "./combat-sim.ts";
 import { xpForLevel, xpRemaining } from "./rates.ts";
-import { monsterCoinGp } from "./combat-sim.ts";
+import { emptyPassive, monsterCoinGp } from "./combat-sim.ts";
 import type { CombatGpBonuses } from "./types.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import { captureCompletionSnapshot } from "./snapshot.ts";
@@ -429,7 +429,7 @@ describe("combat-sim", () => {
      expect(result).toBeCloseTo(
        best.coinEvents.hits * 8 +
        best.coinEvents.firstHits * 2 * monster.combatLevel +
-       best.coinEvents.enemyFirstHits * (best.coinEvents.playerDrPct > 0 ? best.coinEvents.playerDrPct + 5 : 0)
+       best.coinEvents.enemyFirstHits * (best.coinEvents.playerDrPct > 0 ? Math.floor(best.coinEvents.playerDrPct) + 5 : 0)
      );
    });
 
@@ -470,7 +470,8 @@ describe("combat-sim", () => {
      expect(fight.coinEvents.lifestealHealing).toBeCloseTo(healing);
      snap.combatGp = { lifestealPct: 100, flatPerReward: 7 };
      const gp = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: {}, fights: [{ monster, count: 1, fight }] });
-     expect(gp).toBeCloseTo(healing + 7 * active / cycle * 0.5);
+     const lifestealHits = active / cycle * 0.5;
+     expect(gp).toBeCloseTo(lifestealHits * (Math.floor(healing / lifestealHits) + 7));
    });
 
   it("pays no healing bonuses without incoming damage", () => {
@@ -494,7 +495,8 @@ describe("combat-sim", () => {
       fights: [{ monster, count: 1, fight }] });
     expect(gp()).toBe(0);
     fight.loadout.slots["melvorD:Weapon"] = { ...fight.loadout.slots["melvorD:Weapon"]!, id: "melvorF:Confetti_Crossbow" };
-    expect(gp()).toBeCloseTo(fight.coinEvents.damage * 25);
+    const { hits, damage } = fight.coinEvents;
+    expect(gp()).toBeCloseTo(hits * Math.floor(damage * 25 / hits));
   });
 
    it("prices mixed task and non-task kills using the corresponding fight", () => {
@@ -506,13 +508,29 @@ describe("combat-sim", () => {
      const ordinary = evaluateBestMonsterFight({ snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: false });
      const task = evaluateBestMonsterFight({ snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true });
      expect(task.coinEvents.hits).toBeLessThan(ordinary.coinEvents.hits);
-     const price = (events: typeof ordinary.coinEvents) => events.hits * 17 + events.damage * 0.5;
+     const price = ({ hits, damage }: typeof ordinary.coinEvents) => hits * (17 + Math.floor(damage * 0.5 / hits));
      const gp = monsterCoinGp({
        snapshot: snap, extraPct: 0, kills: { [monster.id]: 3 }, onTask: { [monster.id]: 1 },
        fights: [{ monster, count: 2, fight: ordinary }, { monster, count: 1, fight: task, onTask: true }],
      });
      expect(gp).toBeCloseTo(2 * price(ordinary.coinEvents) + price(task.coinEvents));
    });
+
+  it("rounds repeated sub-coin damage awards after percentage bonuses and before flat bonuses", () => {
+    const snapshot = makeCombatSnapshot();
+    const monster = snapshot.monsters["melvorF:Aeris"]!;
+    const base = evaluateBestMonsterFight({ snapshot, monster, mods: emptySimModifiers(), progressionMode: "milestone" });
+    const fight = { ...base, coinEvents: { ...base.coinEvents, hits: 4, firstHits: 4, damage: 30 } };
+    const gp = (extraPct: number, flatPerReward: number) => {
+      snapshot.combatGp = { damagePct: 10, flatPerReward };
+      return monsterCoinGp({ snapshot, extraPct, kills: {}, fights: [{ monster, count: 1, fight }] });
+    };
+    // Each hit earns 0.75 GP before modifiers. Only the percentage bonus can lift it to a whole coin.
+    expect(gp(0, 0)).toBe(0);
+    expect(gp(50, 0)).toBe(4);
+    expect(gp(0, 2)).toBe(8);
+    expect(gp(50, -2)).toBe(0);
+  });
 
   it("pays coin effects per event, compounding the flat per-payout bonus, with drops only on coin kills", () => {
     const id = "melvorF:Aeris";
@@ -545,10 +563,260 @@ describe("combat-sim", () => {
     // Each hit is its own payout, so each also earns the flat bonus.
     const perHit = gp({ perHit: 3, flatPerReward: 100 }, "dungeonKills");
     expect(perHit).toBeCloseTo(2 * coinEvents.hits * 103);
-    expect(gp({ damagePct: 50 }, "dungeonKills")).toBeCloseTo(2 * coinEvents.damage * 0.5);
+    const damageAward = Math.floor(coinEvents.damage * 0.5 / coinEvents.hits);
+    expect(gp({ damagePct: 50 }, "dungeonKills")).toBeCloseTo(2 * coinEvents.hits * damageAward);
     expect(gp({ slayerDropGainPct: 50 }, "kills", 1)).toBe(250);
     expect(gp({}, "kills", 0, "melvorF:Dragon|melvorF:GolbinThief")).toBeCloseTo(200 * (1 + 1 / 6));
   });
+  it("applies conditional gear only when its condition holds", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const monster = { ...snap.monsters["melvorF:Aeris"]!, attackType: "ranged" as const };
+    const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const fight = (id: string, attackType: "ranged" | "magic") => {
+      const amulet = { ...base.slots["melvorD:Weapon"]!, id };
+      const loadout = { ...base, damageReductionPct: 20, slots: { ...base.slots, "melvorD:Amulet": amulet } };
+      return evaluateDetailedMonsterFight({ snapshot: snap, monster: { ...monster, attackType }, loadout, mods });
+    };
+    const sapphire = "melvorF:Gold_Sapphire_Necklace";
+    expect(fight(sapphire, "ranged").coinEvents.playerDrPct).toBeGreaterThan(fight("x", "ranged").coinEvents.playerDrPct);
+    expect(fight(sapphire, "magic").coinEvents.playerDrPct).toBe(fight("x", "magic").coinEvents.playerDrPct);
+
+    const weapon = base.slots["melvorD:Weapon"]!;
+    const plain = snap.combatCatalog!.equipment[weapon.id]!;
+    snap.combatCatalog!.equipment["melvorD:Ancient_Sword"] = { ...plain, id: "melvorD:Ancient_Sword", maxHitPct: 20 };
+    snap.combatCatalog!.ownedEquipmentIds = ["melvorD:Ancient_Sword"];
+    const sword = buildVirtualCombatLoadout({ snapshot: { ...snap }, style: "melee", mods, progressionMode: "owned" });
+    snap.combatCatalog!.equipment["melvorD:Ancient_Sword"] = { ...plain, id: "melvorD:Plain_Sword", maxHitPct: 0 };
+    const plainSword = buildVirtualCombatLoadout({ snapshot: { ...snap }, style: "melee", mods, progressionMode: "owned" });
+    // The +20% is cancelled, so it hits exactly like the same sword without it.
+    expect(sword.maxHit).toBe(plainSword.maxHit);
+  });
+
+  it.each(["owned", "milestone"] as const)("selects Elder Crown before %s filtering and pruning", (progressionMode) => {
+    const snap = makeCombatSnapshot();
+    const crown = makeGear("melvorF:Elder_Crown", "melvorD:Helmet");
+    const helmet = makeGear("melvorD:Bronze_Helmet", "melvorD:Helmet", { meleeDefenceBonus: 1 });
+    const fillers = Array.from({ length: 6 }, (_, n) =>
+      makeGear(`test:Helmet_${n}`, "melvorD:Helmet", { meleeDefenceBonus: n + 2 })
+    );
+    snap.combatCatalog!.equipment = Object.fromEntries([crown, helmet, ...fillers].map((item) => [item.id, item]));
+    snap.combatCatalog!.ownedEquipmentIds = progressionMode === "owned" ? [crown.id, helmet.id] : [helmet.id];
+    const loadout = buildVirtualCombatLoadout({
+      snapshot: snap, style: "melee", mods: emptySimModifiers(), progressionMode,
+      levelOverrides: { "melvorD:Slayer": 1 },
+    });
+    expect(loadout.slots["melvorD:Helmet"]?.id).toBe(crown.id);
+    expect(loadout.attackSpeedMs).toBe(3900);
+    expect(loadout.lifestealPct).toBe(10);
+    expect(crown.flatAttackIntervalMs).toBe(0);
+    expect(crown.lifestealPct).toBe(0);
+  });
+
+  it("ranks Ancient Sword after cancelling its conditional damage bonus", () => {
+    const snap = makeCombatSnapshot();
+    const sword = makeGear("melvorD:Ancient_Sword", "melvorD:Weapon", {
+      attackType: "melee", maxHitPct: 20, meleeStrengthBonus: 50,
+    });
+    const scimitar = makeGear("melvorD:Dragon_Scimitar", "melvorD:Weapon", {
+      attackType: "melee", meleeStrengthBonus: 60,
+    });
+    snap.combatCatalog!.equipment = { [sword.id]: sword, [scimitar.id]: scimitar };
+    snap.combatCatalog!.ownedEquipmentIds = [sword.id, scimitar.id];
+    const loadout = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods: emptySimModifiers() });
+    expect(loadout.slots["melvorD:Weapon"]?.id).toBe(scimitar.id);
+    expect(sword.maxHitPct).toBe(20);
+  });
+
+  it.each(["no", "weaker"])("retains owned milestone gear with %s unowned alternatives", (alternatives) => {
+    const snapshot = makeCombatSnapshot();
+    const catalog = snapshot.combatCatalog!;
+    const dagger = catalog.equipment["melvorD:Rune_Dagger"]!;
+    const platebody = catalog.equipment["melvorF:Aeris_God_Platebody"]!;
+    const defender = makeGear("melvorF:Knights_Defender", "melvorD:Shield", { damageReductionPct: 8 });
+    catalog.equipment = { [dagger.id]: dagger, [platebody.id]: platebody, [defender.id]: defender };
+    catalog.ownedEquipmentIds = [dagger.id, platebody.id, defender.id];
+    if (alternatives === "weaker") {
+      catalog.equipment["test:Sword"] = makeGear("test:Sword", "melvorD:Weapon", {
+        attackType: "melee",
+        meleeStrengthBonus: 1,
+      });
+      catalog.equipment["test:Platebody"] = makeGear("test:Platebody", "melvorD:Platebody", { damageReductionPct: 1 });
+      catalog.equipment["test:Shield"] = makeGear("test:Shield", "melvorD:Shield", { damageReductionPct: 1 });
+    }
+
+    const { slots } = buildVirtualCombatLoadout({
+      snapshot,
+      style: "melee",
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+    });
+    expect(slots["melvorD:Weapon"]?.id).toBe(dagger.id);
+    expect(slots["melvorD:Platebody"]?.id).toBe(platebody.id);
+    expect(slots["melvorD:Shield"]).toMatchObject({ id: defender.id, flatAttackIntervalMs: -100 });
+  });
+
+  it("ranks Knight's Defender using melee-only effects without leaking them into other styles", () => {
+    const snap = makeCombatSnapshot();
+    const defender = makeGear("melvorF:Knights_Defender", "melvorD:Shield", { damageReductionPct: 5 });
+    const shield = makeGear("test:Shield", "melvorD:Shield", { damageReductionPct: 3 });
+    const meleeWeapon = makeGear("test:Melee", "melvorD:Weapon", { attackType: "melee" });
+    const rangedWeapon = makeGear("test:Ranged", "melvorD:Weapon", { attackType: "ranged" });
+    snap.combatCatalog!.equipment = Object.fromEntries(
+      [defender, shield, meleeWeapon, rangedWeapon].map((item) => [item.id, item])
+    );
+    snap.combatCatalog!.ownedEquipmentIds = [defender.id, shield.id, meleeWeapon.id, rangedWeapon.id];
+    const mods = emptySimModifiers();
+    const melee = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods });
+    const ranged = buildVirtualCombatLoadout({ snapshot: snap, style: "ranged", mods });
+    expect(melee.slots["melvorD:Shield"]?.id).toBe(shield.id);
+    expect(ranged.slots["melvorD:Shield"]?.id).toBe(defender.id);
+
+    const onlyDefender = { ...snap, combatCatalog: { ...snap.combatCatalog!, ownedEquipmentIds: [defender.id, meleeWeapon.id] } };
+    const plain = { ...snap, combatCatalog: {
+      ...snap.combatCatalog!, equipment: { [shield.id]: { ...defender, id: shield.id }, [meleeWeapon.id]: meleeWeapon },
+      ownedEquipmentIds: [shield.id, meleeWeapon.id],
+    } };
+    const withDefender = buildVirtualCombatLoadout({ snapshot: onlyDefender, style: "melee", mods });
+    const withoutBonus = buildVirtualCombatLoadout({ snapshot: plain, style: "melee", mods });
+    expect(withDefender.attackSpeedMs).toBe(withoutBonus.attackSpeedMs - 100);
+    expect(withDefender.evasionMelee - withoutBonus.evasionMelee).toBe((90 + 9) * 7);
+    expect(withDefender.damageReductionPct).toBe(withoutBonus.damageReductionPct - 3);
+    expect(defender.damageReductionPct).toBe(5);
+  });
+
+  it("selects Sand Treaders for their conditional interval and applies it once", () => {
+    const snap = makeCombatSnapshot();
+    const treaders = makeGear("melvorF:Sand_Treaders", "melvorD:Boots");
+    const boots = makeGear("test:Boots", "melvorD:Boots", { meleeDefenceBonus: 1 });
+    snap.combatCatalog!.equipment = { [treaders.id]: treaders, [boots.id]: boots };
+    snap.combatCatalog!.ownedEquipmentIds = [treaders.id, boots.id];
+    const loadout = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods: emptySimModifiers() });
+    expect(loadout.slots["melvorD:Boots"]?.id).toBe(treaders.id);
+    expect(loadout.attackSpeedMs).toBe(3900);
+    expect(treaders.flatAttackIntervalMs).toBe(0);
+  });
+
+  it.each([
+    { active: 0, projected: 0, task: 20 },
+    { active: 0, projected: 50, task: 20 },
+    { active: 25, projected: 25, task: 0 },
+  ])("floors each Slayer Coin effect separately with $active% live, $projected% projected and $task% task gain", ({ active, projected, task }) => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.attackType = "melee";
+    // Only the special heals, so ordinary hits must not dilute its payout.
+    snap.combatCatalog!.equipment["melvorF:Cloudburst_Staff"]!.specialAttacks = [
+      coinSpecial({ chance: 50, attackCount: 1, lifestealPct: 20 }),
+    ];
+    snap.combat.passiveModifiers = {
+      ...emptyPassive(),
+      slayerCoinGainPct: active,
+      slayerTaskCurrencyPct: task,
+      slayerCoinLifestealPct: 50,
+      slayerCoinMagicTaskDamagePct: 40,
+      slayerCoinPerTaskHitPerResistance: 1,
+    };
+    const mods = emptySimModifiers();
+    mods.slayerCoinGainPct = projected;
+    const rate = estimateSlayerCoinsPerHour(snap, mods, 99);
+    const { fight, count } = rate.fightsPerHour[0]!;
+    const { hits, damage, lifestealHits, lifestealHealing } = fight.coinEvents;
+    expect(fight.style).toBe("magic");
+    expect(lifestealHits).toBeGreaterThan(0);
+    expect(lifestealHits).toBeLessThan(hits);
+
+    const gain = 1 + (active + projected) / 100;
+    const startingHp = monster.maxHitpoints / (snap.numberMultiplier ?? 10);
+    const reward = Math.floor(startingHp * (1 + (active + projected + task) / 100));
+    const healingCoins = lifestealHits * Math.floor((lifestealHealing / lifestealHits) * 0.5 * gain);
+    const damageCoins = hits * Math.floor((damage / hits) * 0.4 * gain);
+    const hitCoins = hits * Math.floor(monster.damageReductionPct * gain);
+    expect(healingCoins).toBeGreaterThan(0);
+    expect(damageCoins).toBeGreaterThan(0);
+    expect(rate.slayerCoinsPerHour / count).toBeCloseTo(reward + healingCoins + damageCoins + hitCoins);
+  });
+
+  it("does not pool sub-coin lifesteal payments across hits", () => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.attackType = "melee";
+    snap.combat.passiveModifiers = { ...emptyPassive(), lifestealPct: 2, slayerCoinLifestealPct: 50 };
+    const rate = estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+    const { fight, count } = rate.fightsPerHour[0]!;
+    const { lifestealHits, lifestealHealing } = fight.coinEvents;
+    expect(lifestealHits).toBeGreaterThan(1);
+    expect(lifestealHealing * 0.5).toBeGreaterThanOrEqual(1);
+    expect((lifestealHealing / lifestealHits) * 0.5).toBeLessThan(1);
+    expect(rate.slayerCoinsPerHour / count).toBeCloseTo(Math.floor(monster.maxHitpoints / (snap.numberMultiplier ?? 10)));
+  });
+
+  it("pays resistance-based Slayer Coins but no magic damage bonus on melee tasks", () => {
+    const rate = (slayerCoinMagicTaskDamagePct: number, slayerCoinPerTaskHitPerResistance = 0) => {
+      const snap = makeCombatSnapshot();
+      snap.monsters["melvorF:Aeris"] = { ...snap.monsters["melvorF:Aeris"]!, damageReductionPct: 10 };
+      snap.combatCatalog!.slayerCategories = [
+        { id: "melvorF:SlayerEasy", name: "Easy", levelReq: 1, currencyPercent: 10, monsterIds: ["melvorF:Aeris"] },
+      ];
+      snap.globalModifiers = { ...snap.globalModifiers, currencyGainPct: 0 };
+      snap.combat.passiveModifiers = { ...emptyPassive(), slayerCoinMagicTaskDamagePct, slayerCoinPerTaskHitPerResistance };
+      return estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99).slayerCoinsPerHour;
+    };
+    const base = rate(0);
+    expect(rate(0, 1)).toBeGreaterThan(base);
+    expect(rate(40)).toBe(base);
+  });
+
+  it.each([
+    { scenario: "a healing target", hp: 4500, healPerTurnPct: 0.01 },
+    { scenario: "a short fight with a summon", hp: 10, healPerTurnPct: 0 },
+  ])("pays magic task bonuses on player damage but task rewards on starting HP against $scenario", ({ hp, healPerTurnPct }) => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.attackType = "melee";
+    monster.maxHitpoints = hp;
+    monster.specialSummary = { ...snap.monsters["melvorF:Aeris"]!.specialSummary!, healPerTurnPct, playerSkipRatio: 0 };
+    if (!healPerTurnPct) snap.skills["melvorD:Summoning"] = makeSkill("melvorD:Summoning", "Summoning", 90, 5_400_000);
+
+    const rate = (slayerCoinMagicTaskDamagePct: number) => {
+      snap.combat.passiveModifiers = { ...emptyPassive(), slayerTaskCurrencyPct: 25, slayerCoinMagicTaskDamagePct };
+      return estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+    };
+    const base = rate(0);
+    const boosted = rate(40);
+    const { fight, count } = boosted.fightsPerHour[0]!;
+    const startingHp = hp / (snap.numberMultiplier ?? 10);
+    const { damage, hits, summonDamage } = fight.coinEvents;
+    expect(fight.style).toBe("magic");
+    if (healPerTurnPct) {
+      expect(damage).toBeGreaterThan(startingHp);
+    } else {
+      // The model prorates a partial attack cycle rather than charging a full overkill hit.
+      expect(hits).toBeLessThan(1);
+      expect(damage).toBeLessThan(startingHp);
+      expect(damage + summonDamage).toBeCloseTo(startingHp);
+    }
+    expect(base.slayerCoinsPerHour / count).toBeCloseTo(Math.floor(startingHp * 1.25));
+    expect((boosted.slayerCoinsPerHour - base.slayerCoinsPerHour) / count).toBeCloseTo(hits * Math.floor((damage / hits) * 0.4));
+  });
+
+  it("uses live Slayer Coin gain rather than GP gain for task rewards and combat payouts", () => {
+    const snap = makeCombatSnapshot();
+    const rate = (slayerCoinGainPct: number, gpGainPct: number) => {
+      snap.globalModifiers = { ...snap.globalModifiers, currencyGainPct: gpGainPct };
+      snap.combat.passiveModifiers = { ...emptyPassive(), slayerCoinGainPct, slayerCoinPerTaskHitPerResistance: 1 };
+      return estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+    };
+
+    const base = rate(0, 0);
+    expect(rate(0, 75).slayerCoinsPerHour).toBeCloseTo(base.slayerCoinsPerHour);
+    const boosted = rate(30, 75);
+    const { monster, fight, count } = boosted.fightsPerHour[0]!;
+    const reward = Math.floor((monster.maxHitpoints / (snap.numberMultiplier ?? 10)) * 1.3);
+    const hitCoins = fight.coinEvents.hits * Math.floor(monster.damageReductionPct * 1.3);
+    expect(boosted.slayerCoinsPerHour / count).toBeCloseTo(reward + hitCoins);
+  });
+
   it("picks best owned per-style loadouts even when active set wears skilling gear, and enforces 1H swap for Mirror Shield / Dragonfire Shield", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();
@@ -573,6 +841,51 @@ describe("combat-sim", () => {
     const magic = buildVirtualCombatLoadout({ snapshot: snap, style: "magic", mods, progressionMode: "owned" });
     expect(magic.slots["melvorD:Weapon"]?.id).toBe("melvorF:Cloudburst_Staff");
     expect(magic.runesPerCast.map((r) => r.itemId)).toEqual(["melvorD:Blood_Rune"]);
+  });
+
+  it("combines Knight's Defender and necklace resistance before clamping", () => {
+    const snapshot = makeCombatSnapshot();
+    const catalog = snapshot.combatCatalog!;
+    const shield = makeGear("melvorF:Knights_Defender", "melvorD:Shield");
+    const necklace = makeGear("melvorF:Gold_Sapphire_Necklace", "melvorD:Amulet");
+    catalog.equipment[shield.id] = shield;
+    catalog.equipment[necklace.id] = necklace;
+    catalog.ownedEquipmentIds = ["melvorD:Rune_Dagger", shield.id, necklace.id];
+    const monster = snapshot.monsters["melvorF:Aeris"]!;
+    const mods = emptySimModifiers();
+    const loadout = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    expect(loadout.slots["melvorD:Shield"]?.id).toBe(shield.id);
+    expect(loadout.slots["melvorD:Amulet"]?.id).toBe(necklace.id);
+    expect(evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods }).coinEvents.playerDrPct).toBe(0);
+  });
+
+  it("uses fractional Magic resistance for a random enemy's worst hit despite the Sapphire necklace", () => {
+    const snapshot = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = {
+      ...base, damageReductionPct: 41, flatMaxHitpoints: 0, maxHitpointsPct: 0,
+      slots: { ...base.slots, "melvorD:Amulet": makeGear("melvorF:Gold_Sapphire_Necklace", "melvorD:Amulet", {}) },
+    };
+    snapshot.combat.autoEatThresholdPct = 40;
+    const monster = { ...snapshot.monsters["melvorF:Aeris"]!, attackType: "random" as const };
+    const fight = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods, maxHpOverride: 1150 });
+    // Magic leaves 41% × 0.75 = 30.75% DR. Only the final hit is floored.
+    expect(fight.enemyMaxHitAfterDr).toBe(415);
+    expect(fight.isIdleSafe).toBe(true); // Auto-eat at 460 HP.
+
+    const lowerHp = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods, maxHpOverride: 1035 });
+    expect(lowerHp.isIdleSafe).toBe(false); // Auto-eat at 414 HP.
+  });
+
+  it("does not apply the player's reversed damage triangle to a Magic enemy attacking melee", () => {
+    const snapshot = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = { ...base, damageReductionPct: 0 };
+    const monster = { ...snapshot.monsters["melvorF:Aeris"]!, attackType: "magic" as const };
+    const fight = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods });
+    expect(fight.enemyMaxHitAfterDr).toBe(600);
   });
 
   it("evaluates enemy specials, Dragonbreath defense, and exact Melvor damage-to-XP ratios", () => {
@@ -651,7 +964,11 @@ describe("combat-sim", () => {
     expect(gp()).toBe(0);
     snap.combatGp = { rangedDamagePct: 100 };
     expect(clear.xpPerClear.ranged).toBeGreaterThan(0);
-    expect(gp()).toBeCloseTo(1.5 * clear.xpPerClear.ranged / 4);
+    const gpPerClear = clear.fights.reduce((sum, { fight }) => {
+      const { hits } = fight.coinEvents;
+      return sum + hits * Math.floor(fight.xpPerKill.ranged / 4 / hits);
+    }, 0);
+    expect(gp()).toBeCloseTo(1.5 * gpPerClear);
     expect(credit.killsByMonster).toEqual({ [boss]: 1.5 });
   });
 
@@ -695,6 +1012,27 @@ describe("combat-sim", () => {
     return snap;
   }
 
+  it.each([
+    ["melee", 1],
+    ["ranged", 2],
+    ["magic", 6],
+    ["random", 3],
+  ] as const)("uses the %s enemy's style for the flat Slayer task reward", (attackType, bonus) => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.attackType = attackType;
+    snap.combat.passiveModifiers = {
+      ...emptyPassive(),
+      flatSlayerTaskCurrencyMelee: 1,
+      flatSlayerTaskCurrencyRanged: 2,
+      flatSlayerTaskCurrencyMagic: 6,
+    };
+    const rate = estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+    expect(rate.slayerCoinsPerHour / rate.fightsPerHour[0]!.count).toBeCloseTo(
+      monster.maxHitpoints / (snap.numberMultiplier ?? 10) + bonus * monster.combatLevel
+    );
+  });
+
   it("credits the eligible Slayer task mix when only Hitpoints remains", () => {
     const snap = makeHpTrainingSnapshot();
     const mods = emptySimModifiers();
@@ -735,7 +1073,13 @@ describe("combat-sim", () => {
     expect(price()).toBeCloseTo(drops);
     snap.combatGp = { meleeDamagePct: 100 };
     const kills = xpRemaining(xpForLevel(98), 99) / 1800;
-    expect(price() - drops).toBeCloseTo(kills * knight.maxHitpoints / (snap.numberMultiplier ?? 10));
+    expect(sim.trainingFights.reduce((sum, entry) => sum + entry.count, 0)).toBeCloseTo(kills);
+    const damagePerKill = knight.maxHitpoints / (snap.numberMultiplier ?? 10);
+    const expected = sim.trainingFights.reduce((sum, { count, fight }) => {
+      const { hits } = fight.coinEvents;
+      return sum + count * hits * Math.floor(damagePerKill / hits);
+    }, 0);
+    expect(price() - drops).toBeCloseTo(expected);
   });
 
   it.each([95, 98])("credits only additional kills on the faster Attack target at Hitpoints level %i", (hpLevel) => {

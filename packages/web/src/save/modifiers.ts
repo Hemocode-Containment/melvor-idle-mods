@@ -1,6 +1,6 @@
 import { xpToLevel } from "@melvor-idle-mods/estimator-core";
 import type { ModEffectSpec } from "@melvor-idle-mods/estimator-core";
-import type { CapeCatalogV2 } from "./catalog-capture.ts";
+import type { CapeCatalogV2, ItemConditionStatic, ItemEquipmentStatic } from "./catalog-capture.ts";
 import type { ParsedSaveFile } from "./decode.ts";
 
 // The estimator models Melvor even when the player saved with the Abyss selected.
@@ -161,36 +161,108 @@ function addEffects(
   }
 }
 
+export function resolveEquippedWeapon(
+  slots: ParsedSaveFile["combat"]["player"]["equipmentSets"][number]["equipment"],
+  equipment: CapeCatalogV2["allItemEquipment"]
+): ItemEquipmentStatic | undefined {
+  let quiver: ItemEquipmentStatic | undefined;
+  for (const slot of slots) {
+    if (!slot.equipped || !slot.item) continue;
+    if (slot.slot === "melvorD:Weapon") return equipment[slot.item];
+    if (slot.slot === "melvorD:Quiver") quiver = equipment[slot.item];
+  }
+  // Throwing weapons are saved in the Quiver; ordinary ammunition does not occupy Weapon.
+  return quiver?.occupiesSlots?.includes("melvorD:Weapon") ? quiver : undefined;
+}
+
+export function getActiveSummoningSynergy(
+  parsed: ParsedSaveFile,
+  catalog: CapeCatalogV2
+): { key: string; familiarIds: string[]; modifiers: ModEffectSpec[] } | undefined {
+  const setIndex = parsed.combat.player.equipmentSet ?? 0;
+  const equipmentSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
+  const marks = [...catalog.summoningTemplates, ...(catalog.activeOnlySummoning?.marks ?? [])];
+  const familiarIds = (equipmentSet?.equipment ?? [])
+    .filter((slot) => slot.equipped && slot.item && (slot.slot === "melvorD:Summon1" || slot.slot === "melvorD:Summon2"))
+    .map((slot) => marks.find((mark) => mark.productItemId === slot.item)?.id)
+    .filter((id): id is string => Boolean(id))
+    .sort();
+  if (familiarIds.length !== 2) return undefined;
+
+  const summonSpecific = parsed.skills["melvorD:Summoning"]?.skillSpecific as
+    | { marksUnlocked?: Record<string, number> }
+    | undefined;
+  const marksUnlocked = summonSpecific?.marksUnlocked ?? {};
+  const markLevels = catalog.data.skillCatalog?.summoningMarkLevels ?? [1, 6, 16, 31, 46, 61];
+  const markLevelFor = (id: string): number => {
+    const index = markLevels.findIndex((required) => (marksUnlocked[id] ?? 0) < required);
+    return index === -1 ? markLevels.length : index;
+  };
+  const [a, b] = familiarIds as [string, string];
+  const tierA = marks.find((mark) => mark.id === a)?.tier;
+  const tierB = marks.find((mark) => mark.id === b)?.tier;
+  if (tierA === undefined || tierB === undefined || tierA >= markLevelFor(b) || tierB >= markLevelFor(a)) return undefined;
+
+  const key = familiarIds.join("|");
+  const modifiers = (catalog.data.synergyCatalog ?? []).find((synergy) => synergy.key === key)?.modifiers
+    ?? catalog.activeOnlySummoning?.modifiers[key];
+  return modifiers === undefined ? undefined : { key, familiarIds, modifiers };
+}
+
 export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCatalogV2): ActiveModifier[] {
   const out: ActiveModifier[] = [];
   const allItems = catalog.allItemModifiers ?? {};
+  const setIndex = parsed.combat.player.equipmentSet ?? 0;
+  const equipmentSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
+  const activeSlots = equipmentSet?.equipment ?? [];
+  const weaponAttackType = resolveEquippedWeapon(activeSlots, catalog.allItemEquipment ?? {})?.attackType ?? "melee";
+
+  // Only conditions the save decides are evaluated; ones that depend on the fight in progress stay unmet.
+  const conditionHolds = (cond: ItemConditionStatic, itemId: string): boolean => {
+    let quantity: number;
+    switch (cond.conditionType) {
+      case "ItemCharge":
+        quantity = parsed.itemCharges?.[cond.itemId ?? itemId] ?? 0;
+        break;
+      case "BankItem":
+        quantity = parsed.bank.tabs.reduce((sum, tab) => sum + (tab[cond.itemId ?? ""] ?? 0), 0);
+        break;
+      case "DamageType":
+        // Base-game combat only deals Normal damage.
+        return cond.damageTypeId === "melvorD:Normal";
+      case "AttackType":
+        return cond.attackType === weaponAttackType;
+      case "Every":
+        return cond.all !== undefined && cond.all.every((sub) => conditionHolds(sub, itemId));
+      default:
+        return false;
+    }
+    const rhs = cond.value ?? 0;
+    switch (cond.operator) {
+      case ">":
+        return quantity > rhs;
+      case ">=":
+        return quantity >= rhs;
+      case "==":
+      case "===":
+        return quantity === rhs;
+      case "<":
+        return quantity < rhs;
+      case "<=":
+        return quantity <= rhs;
+      default:
+        return quantity > 0;
+    }
+  };
+
   const addItem = (itemId: string | undefined, source: string): void => {
     if (!itemId) return;
     const extra = allItems[itemId];
     if (extra) {
       addEffects(out, `${source}:${itemId}:item`, extra.modifiers);
       addEffects(out, `${source}:${itemId}:stats`, extra.statModifiers);
-      const itemCharges = parsed.itemCharges ?? {};
       for (const cond of extra.conditionalModifiers ?? []) {
-        if (cond.conditionType !== "ItemCharge") continue;
-        const chargeItemId = cond.itemId ?? itemId;
-        const charges = itemCharges[chargeItemId] ?? 0;
-        const rhs = cond.value ?? 0;
-        const matched =
-          cond.operator === ">"
-            ? charges > rhs
-            : cond.operator === ">="
-              ? charges >= rhs
-              : cond.operator === "===" || cond.operator === "=="
-                ? charges === rhs
-                : cond.operator === "<"
-                  ? charges < rhs
-                  : cond.operator === "<="
-                    ? charges <= rhs
-                    : charges > 0;
-        if (matched) {
-          addEffects(out, `${source}:${itemId}:conditional`, cond.modifiers);
-        }
+        if (conditionHolds(cond, itemId)) addEffects(out, `${source}:${itemId}:conditional`, cond.modifiers);
       }
       return;
     }
@@ -200,17 +272,11 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
   };
 
   // Equipment of the active loadout.
-  const setIndex = parsed.combat.player.equipmentSet ?? 0;
-  const equipmentSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
-  for (const slot of equipmentSet?.equipment ?? []) {
+  for (const slot of activeSlots) {
     if (slot.equipped && slot.item) addItem(slot.item, `equipment:${slot.slot}`);
   }
 
   // Active combat attack style modifiers.
-  const weaponSlot = (equipmentSet?.equipment ?? []).find(
-    (slot) => slot.slot === "melvorD:Weapon" && slot.equipped && slot.item
-  );
-  const weaponAttackType = catalog.allItemEquipment?.[weaponSlot?.item ?? ""]?.attackType ?? "melee";
   const styleId =
     weaponAttackType === "ranged"
       ? parsed.combat.player.rangedType
@@ -371,36 +437,8 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
     });
   }
 
-  // Active summoning synergy from equipped familiars (only when mark levels unlock the synergy).
-  const familiarSlots = (equipmentSet?.equipment ?? []).filter(
-    (slot) => slot.equipped && slot.item && (slot.slot === "melvorD:Summon1" || slot.slot === "melvorD:Summon2")
-  );
-  const familiarIds = familiarSlots
-    .map((slot) => catalog.summoningTemplates.find((m) => m.productItemId === slot.item)?.id)
-    .filter((id): id is string => Boolean(id))
-    .sort();
-  if (familiarIds.length === 2) {
-    const summonSpecific = parsed.skills["melvorD:Summoning"]?.skillSpecific as
-      | { marksUnlocked?: Record<string, number> }
-      | undefined;
-    const marksUnlocked = summonSpecific?.marksUnlocked ?? {};
-    const markLevels = catalog.data.skillCatalog?.summoningMarkLevels ?? [1, 6, 16, 31, 46, 61];
-    const markLevelFor = (markId: string): number => {
-      const count = marksUnlocked[markId] ?? 0;
-      const idx = markLevels.findIndex((required) => count < required);
-      return idx === -1 ? markLevels.length : idx;
-    };
-    const tierById = new Map(catalog.summoningTemplates.map((m) => [m.id, m.tier]));
-    const [famA, famB] = familiarIds as [string, string];
-    const unlocked =
-      (tierById.get(famA) ?? 0) < markLevelFor(famB) &&
-      (tierById.get(famB) ?? 0) < markLevelFor(famA);
-    if (unlocked) {
-      const key = familiarIds.join("|");
-      const synergy = (catalog.data.synergyCatalog ?? []).find((s) => s.key === key);
-      addEffects(out, `synergy:${key}`, synergy?.modifiers);
-    }
-  }
+  const synergy = getActiveSummoningSynergy(parsed, catalog);
+  if (synergy) addEffects(out, `synergy:${synergy.key}`, synergy.modifiers);
 
   return out;
 }

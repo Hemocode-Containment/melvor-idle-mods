@@ -9,6 +9,8 @@ import {
   TICK_INTERVAL_MS,
   combatTriangleDrMultiplier,
   combatTriangleMultiplier,
+  CONDITIONAL_GEAR,
+  STYLE_MATCHUP_NECKLACES,
   computeHitChance,
   effectivePreservationRatio,
   meanMonsterDropGp,
@@ -213,7 +215,7 @@ interface CachedStaticCombatIndex {
   eligibleMilestoneBySlot: Map<string, CombatEquipmentItemSnapshot[]>;
 }
 
-const COMBAT_INDEX_CACHE = new WeakMap<CompletionSnapshot, CachedStaticCombatIndex>();
+const COMBAT_INDEX_CACHE = new WeakMap<CompletionSnapshot, Record<CombatStyle, CachedStaticCombatIndex>>();
 
 export function combatModsCacheKey(mods: SimModifiers): string {
   const fh = mods.flatHiddenSkillLevel
@@ -229,7 +231,7 @@ const VIRTUAL_LOADOUT_CACHE = new WeakMap<CompletionSnapshot, Map<string, Virtua
 const BEST_FIGHT_CACHE = new WeakMap<CompletionSnapshot, Map<string, DetailedMonsterFightResult>>();
 const DUNGEON_CLEAR_CACHE = new WeakMap<CompletionSnapshot, Map<string, DungeonClearResult>>();
 
-function emptyPassive(): PassiveCombatModifiers {
+export function emptyPassive(): PassiveCombatModifiers {
   return {
     accuracyPct: 0,
     meleeAccuracyPct: 0,
@@ -259,6 +261,20 @@ function emptyPassive(): PassiveCombatModifiers {
     flatSlayerTaskCurrencyMagic: 0,
     slayerAreaNegation: 0,
     hasSlayerBypass: false,
+  };
+}
+
+/** Resolve combat assumptions before comparing gear, without changing the snapshot's base stats. */
+function effectiveGear(item: CombatEquipmentItemSnapshot, style?: CombatStyle): CombatEquipmentItemSnapshot {
+  const bonus = CONDITIONAL_GEAR[item.id];
+  if (!bonus || (bonus.style && bonus.style !== style)) return item;
+  return {
+    ...item,
+    maxHitPct: item.maxHitPct + (bonus.maxHitPct ?? 0),
+    lifestealPct: item.lifestealPct + (bonus.lifestealPct ?? 0),
+    flatAttackIntervalMs: item.flatAttackIntervalMs + (bonus.flatAttackIntervalMs ?? 0),
+    meleeDefenceBonus: item.meleeDefenceBonus + (bonus.meleeDefenceBonus ?? 0),
+    damageReductionPct: item.damageReductionPct + (bonus.damageReductionPct ?? 0),
   };
 }
 
@@ -371,78 +387,96 @@ function isStrictlyDominated(a: CombatEquipmentItemSnapshot, b: CombatEquipmentI
 
 const PRUNED_SLOT_CACHE = new WeakMap<CompletionSnapshot, Map<string, CombatEquipmentItemSnapshot[]>>();
 
-function getCombatIndex(snapshot: CompletionSnapshot): CachedStaticCombatIndex {
-  const cached = COMBAT_INDEX_CACHE.get(snapshot);
-  if (cached) return cached;
-
-  const catalog = snapshot.combatCatalog;
-  const ownedSet = new Set(catalog?.ownedEquipmentIds ?? []);
-  const milestoneSet = new Set(ownedSet);
-  const idCleared = (snapshot.dungeons["melvorF:Impending_Darkness"]?.completions ?? 0) > 0;
-  if (catalog) {
-    for (const [id, item] of Object.entries(catalog.equipment)) {
-      if (ownedSet.has(id)) continue;
-      if (!hasAnyCombatStat(item)) continue;
-      if (id === "melvorF:Cape_of_Completion") continue;
-      if (item.dungeonReqId === "melvorF:Impending_Darkness" && !idCleared) continue;
-      milestoneSet.add(id);
+function pruneMilestoneSlot(
+  slot: string,
+  list: CombatEquipmentItemSnapshot[],
+  ownedSet: Set<string>
+): CombatEquipmentItemSnapshot[] {
+  if (list.length <= 6) return list;
+  const isWeapon = slot === "melvorD:Weapon";
+  const groups = new Map<string, CombatEquipmentItemSnapshot[]>();
+  for (const it of list) {
+    const reqSig = [...it.skillReqs]
+      .sort((a, b) => a.skillId.localeCompare(b.skillId))
+      .map((r) => `${r.skillId}:${r.level}`)
+      .join(",");
+    const gKey = `${it.attackType ?? ""}|${it.ammoTypeRequired ?? ""}|${it.ammoType ?? ""}|${it.is2H ? 1 : 0}|${it.dungeonReqId ?? ""}|${reqSig}`;
+    let g = groups.get(gKey);
+    if (!g) {
+      g = [];
+      groups.set(gKey, g);
+    }
+    g.push(it);
+  }
+  const kept: CombatEquipmentItemSnapshot[] = [];
+  for (const g of groups.values()) {
+    for (const a of g) {
+      if (ownedSet.has(a.id) || !g.some((b) => b !== a && isStrictlyDominated(a, b, isWeapon))) {
+        kept.push(a);
+      }
     }
   }
+  return kept;
+}
 
-  const buildSlotMap = (ids: Set<string>, pruneDominated: boolean): Map<string, CombatEquipmentItemSnapshot[]> => {
-    const map = new Map<string, CombatEquipmentItemSnapshot[]>();
-    if (!catalog) return map;
-    for (const id of ids) {
-      const item = catalog.equipment[id];
-      if (!item) continue;
-      for (const slot of item.validSlots) {
-        let list = map.get(slot);
-        if (!list) {
-          list = [];
-          map.set(slot, list);
-        }
-        list.push(item);
-      }
-    }
-    if (pruneDominated) {
-      for (const [slot, list] of map.entries()) {
-        if (list.length <= 6) continue;
-        const isWeapon = slot === "melvorD:Weapon";
-        const groups = new Map<string, CombatEquipmentItemSnapshot[]>();
-        for (const it of list) {
-          const reqSig = [...it.skillReqs]
-            .sort((a, b) => a.skillId.localeCompare(b.skillId))
-            .map((r) => `${r.skillId}:${r.level}`)
-            .join(",");
-          const gKey = `${it.attackType ?? ""}|${it.ammoTypeRequired ?? ""}|${it.ammoType ?? ""}|${it.is2H ? 1 : 0}|${it.dungeonReqId ?? ""}|${reqSig}`;
-          let g = groups.get(gKey);
-          if (!g) {
-            g = [];
-            groups.set(gKey, g);
-          }
-          g.push(it);
-        }
-        const kept: CombatEquipmentItemSnapshot[] = [];
-        for (const g of groups.values()) {
-          for (const a of g) {
-            if (ownedSet.has(a.id) || !g.some((b) => b !== a && isStrictlyDominated(a, b, isWeapon))) {
-              kept.push(a);
-            }
-          }
-        }
-        map.set(slot, kept);
-      }
-    }
-    return map;
-  };
+function getCombatIndex(snapshot: CompletionSnapshot, style: CombatStyle): CachedStaticCombatIndex {
+  const cached = COMBAT_INDEX_CACHE.get(snapshot);
+  if (cached) return cached[style];
 
-  const built: CachedStaticCombatIndex = {
+  const catalog = snapshot.combatCatalog!;
+  const ownedSet = new Set(catalog.ownedEquipmentIds);
+  const makeIndex = (): CachedStaticCombatIndex => ({
     ownedSet,
-    eligibleOwnedBySlot: buildSlotMap(ownedSet, false),
-    eligibleMilestoneBySlot: buildSlotMap(milestoneSet, true),
+    eligibleOwnedBySlot: new Map(),
+    eligibleMilestoneBySlot: new Map(),
+  });
+  const indices = { melee: makeIndex(), ranged: makeIndex(), magic: makeIndex() };
+  const bySlot = new Map<string, Array<{ item: CombatEquipmentItemSnapshot; owned: boolean }>>();
+  const add = (item: CombatEquipmentItemSnapshot, owned: boolean) => {
+    for (const slot of item.validSlots) {
+      let list = bySlot.get(slot);
+      if (!list) {
+        list = [];
+        bySlot.set(slot, list);
+      }
+      list.push({ item, owned });
+    }
   };
-  COMBAT_INDEX_CACHE.set(snapshot, built);
-  return built;
+  // Preserve owned-first tie breaking in both progression modes.
+  for (const id of ownedSet) {
+    const item = catalog.equipment[id];
+    if (item) add(item, true);
+  }
+  const idCleared = (snapshot.dungeons["melvorF:Impending_Darkness"]?.completions ?? 0) > 0;
+  for (const [id, item] of Object.entries(catalog.equipment)) {
+    if (ownedSet.has(id) || id === "melvorF:Cape_of_Completion") continue;
+    if (item.dungeonReqId === "melvorF:Impending_Darkness" && !idCleared) continue;
+    add(item, false);
+  }
+
+  for (const [slot, items] of bySlot) {
+    const candidates = (forStyle?: CombatStyle) => {
+      const owned: CombatEquipmentItemSnapshot[] = [];
+      const milestone: CombatEquipmentItemSnapshot[] = [];
+      for (const entry of items) {
+        const item = effectiveGear(entry.item, forStyle);
+        if (entry.owned) owned.push(item);
+        else if (!hasAnyCombatStat(item)) continue;
+        // Milestone progression keeps every owned item; only unowned upgrades need combat stats.
+        milestone.push(item);
+      }
+      return { owned, milestone: pruneMilestoneSlot(slot, milestone, ownedSet) };
+    };
+    // Only recompute dominance for slots with a style-specific effect (e.g. Knight's Defender).
+    const shared = candidates();
+    for (const st of ["melee", "ranged", "magic"] as const) {
+      const pool = items.some(({ item }) => CONDITIONAL_GEAR[item.id]?.style === st) ? candidates(st) : shared;
+      indices[st].eligibleOwnedBySlot.set(slot, pool.owned);
+      indices[st].eligibleMilestoneBySlot.set(slot, pool.milestone);
+    }
+  }
+  COMBAT_INDEX_CACHE.set(snapshot, indices);
+  return indices[style];
 }
 
 export function counterAttackStyle(
@@ -789,7 +823,7 @@ export function buildVirtualCombatLoadout(params: {
     return fallbackLoadout;
   }
 
-  const idx = getCombatIndex(snapshot);
+  const idx = getCombatIndex(snapshot, style);
   const slotMap = progressionMode === "milestone" ? idx.eligibleMilestoneBySlot : idx.eligibleOwnedBySlot;
   const candidatePool = (slotId: string): CombatEquipmentItemSnapshot[] =>
     (slotMap.get(slotId) ?? []).filter((item) =>
@@ -905,7 +939,7 @@ export function buildVirtualCombatLoadout(params: {
     if (slayerItem && (progressionMode === "milestone" || idx.ownedSet.has(requiredSlayerItemId))) {
       const targetSlot = slayerItem.validSlots[0];
       if (targetSlot) {
-        slots[targetSlot] = slayerItem;
+        slots[targetSlot] = effectiveGear(slayerItem, style);
         if (targetSlot === "melvorD:Shield" && slots["melvorD:Weapon"]?.is2H) {
           // Swap to best 1H weapon if forced into a Slayer shield like Mirror Shield.
           const oneHand = weapons
@@ -982,7 +1016,6 @@ function assembleLoadoutStats(params: {
   const flatMeleeStr = mods.flatMeleeStrengthBonus ?? 0;
   const flatRangedStr = mods.flatRangedStrengthBonus ?? 0;
   const flatMagicDmg = mods.flatMagicDamageBonus ?? 0;
-  const drCap = snapshot.combat.damageReductionCapPct ?? NORMAL_RESISTANCE_CAP_PCT;
   const alreadyHasBypass =
     passive.hasSlayerBypass ||
     mods.hasSlayerBypass ||
@@ -1229,19 +1262,15 @@ function assembleLoadoutStats(params: {
       evMult(baseEvPct + passive.magicEvasionPct + sumEq((s) => s.magicEvasionPct ?? 0) + sumPray((p) => p.magicEvasionPct))
   );
 
-  const drPct = Math.max(
-    0,
-    Math.min(
-      drCap,
-      passive.damageReductionPct +
-        (mods.damageReductionPct ?? 0) +
-        synDrPct +
-        drPotionPct +
-        summonDrPct +
-        sumEq((s) => s.damageReductionPct) +
-        sumPray((p) => p.damageReductionPct)
-    )
-  );
+  // Keep penalties signed until the fight adds matchup bonuses and applies the triangle and cap.
+  const drPct =
+    passive.damageReductionPct +
+    (mods.damageReductionPct ?? 0) +
+    synDrPct +
+    drPotionPct +
+    summonDrPct +
+    sumEq((s) => s.damageReductionPct) +
+    sumPray((p) => p.damageReductionPct);
   const protectPrayer = prayers.find((p) => p.protectFromStyle !== undefined);
   const maxHitpointsPct =
     (passive.maxHitpointsPct ?? 0) + sumEq((s) => s.maxHitpointsPct ?? 0) + sumPray((p) => p.maxHitpointsPct ?? 0);
@@ -1492,28 +1521,24 @@ export function evaluateDetailedMonsterFight(params: {
     effectiveAvgDamagePerHit = Math.max(1, hitChance * afterMods * loadout.specialDamageMultiplier);
   }
 
-  // Incoming combat triangle & DR (worst-case across styles when monster attacks randomly).
-  const incomingTri =
-    monster.attackType === "random"
-      ? Math.max(
-          resolveTriangleDamage(snapshot, "melee", loadout.style),
-          resolveTriangleDamage(snapshot, "ranged", loadout.style),
-          resolveTriangleDamage(snapshot, "magic", loadout.style)
-        )
-      : resolveTriangleDamage(snapshot, monster.attackType, loadout.style);
-  const drTri =
-    monster.attackType === "random"
-      ? Math.min(
-          resolveTriangleDr(snapshot, loadout.style, "melee"),
-          resolveTriangleDr(snapshot, loadout.style, "ranged"),
-          resolveTriangleDr(snapshot, loadout.style, "magic")
-        )
-      : resolveTriangleDr(snapshot, loadout.style, monster.attackType);
+  // Compare complete matchups. A necklace active against one style cannot protect against another.
   const drCap = snapshot.combat.damageReductionCapPct ?? NORMAL_RESISTANCE_CAP_PCT;
-  const totalDr = Math.max(
-    0,
-    Math.min(drCap, Math.floor(loadout.damageReductionPct * drTri))
-  );
+  const amulet = loadout.slots["melvorD:Amulet"];
+  const passiveItem = loadout.slots["melvorD:Passive"];
+  const amuletMatch = amulet && STYLE_MATCHUP_NECKLACES[amulet.id];
+  const passiveMatch = passiveItem && STYLE_MATCHUP_NECKLACES[passiveItem.id];
+  const resistanceAgainst = (enemyStyle: CombatStyle) => {
+    const dr = loadout.damageReductionPct +
+      (amuletMatch?.style === loadout.style && amuletMatch.target === enemyStyle ? 1 : 0) +
+      (passiveMatch?.style === loadout.style && passiveMatch.target === enemyStyle ? 1 : 0);
+    return dr * resolveTriangleDr(snapshot, loadout.style, enemyStyle);
+  };
+  const matchupDr = monster.attackType === "random"
+    ? Math.min(resistanceAgainst("melee"), resistanceAgainst("ranged"), resistanceAgainst("magic"))
+    : resistanceAgainst(monster.attackType);
+  // Only Player applies the triangle to outgoing damage. Enemy hits use fractional player resistance.
+  const totalDr = Math.max(0, Math.min(drCap, matchupDr));
+  const incomingFactor = 1 - totalDr / 100;
   // Dragonbreath reduction applies ONLY to Dragonbreath specials (up to 100% immunity with DFS + modifiers).
   const dbFactor = Math.max(0, 1 - loadout.dragonBreathReductionPct / 100);
 
@@ -1547,10 +1572,7 @@ export function evaluateDetailedMonsterFight(params: {
 
   const mSpecs = monster.specialAttacks;
   let specSkipRatio = monster.specialSummary?.playerSkipRatio ?? 0;
-  let peakRawHitAfterDb =
-    monster.specialSummary?.hasDragonbreath
-      ? (monster.specialSummary?.peakRawHit ?? monster.maxHit) * dbFactor
-      : (monster.specialSummary?.peakRawHit ?? monster.maxHit);
+  let enemyMaxHitAfterDr: number;
   let enemyTurnHealHp = monster.maxHitpoints * (monster.specialSummary?.healPerTurnPct ?? 0);
   let expectedEnemyDmgPerTurn: number;
   let enemyHitsPerTurn = monsterHitChance;
@@ -1564,8 +1586,9 @@ export function evaluateDetailedMonsterFight(params: {
     let weightedSpecDmg = 0;
     let weightedSpecHits = 0;
     let weightedSpecFirstHits = 0;
-    peakRawHitAfterDb = monster.maxHit;
-    let anyStun = false;
+    // A stun can precede any strike, regardless of the order of the special attack list.
+    const stunMult = mSpecs.some((sp) => sp.chance > 0 && sp.stunChance > 0) ? 1.3 : 1;
+    enemyMaxHitAfterDr = Math.floor(monster.maxHit * stunMult * incomingFactor);
     for (const sp of mSpecs) {
       const prob = Math.min(sp.chance / 100, Math.max(0, 1 - totalChance));
       if (prob <= 0) continue;
@@ -1573,7 +1596,6 @@ export function evaluateDetailedMonsterFight(params: {
       const specDb = sp.isDragonbreath ? dbFactor : 1;
       const stunP = sp.stunChance / 100;
       if (stunP > 0) {
-        anyStun = true;
         skipSum += prob * stunP * Math.max(1, sp.stunTurns) * 0.65;
       }
       if (sp.healPct > 0) healHpSum += prob * monster.maxHitpoints * (sp.healPct / 100);
@@ -1602,13 +1624,11 @@ export function evaluateDetailedMonsterFight(params: {
           hitMax = monster.maxHit * (d.maxPct / 100);
           hitAvg = d.roll ? monster.maxHit * ((d.minPct + d.maxPct) / 200) : hitMax;
         }
-        if (i < 2) turnPeak += hitMax * specDb;
+        if (i < 2) turnPeak += Math.floor(hitMax * stunMult * specDb * incomingFactor);
         specAvgDmg += hitAvg * specDb;
       }
-      // Worst-case +30% damage multiplier while stunned for idle safety.
-      const stunMult = anyStun ? 1.3 : 1;
-      peakRawHitAfterDb = Math.max(peakRawHitAfterDb, Math.ceil(turnPeak * stunMult));
-      const expectedActualDmg = prob * effHitP * specAvgDmg * incomingTri * (1 - totalDr / 100);
+      enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, turnPeak);
+      const expectedActualDmg = prob * effHitP * specAvgDmg * incomingFactor;
       weightedSpecDmg += prob * effHitP * specAvgDmg;
       if (sp.lifestealPct > 0) {
         healHpSum += expectedActualDmg * (sp.lifestealPct / 100);
@@ -1623,6 +1643,7 @@ export function evaluateDetailedMonsterFight(params: {
   } else {
     const enemySpecMult = monster.specialSummary?.expectedDamageMultiplier ?? 1;
     const specDb = monster.specialSummary?.hasDragonbreath ? dbFactor : 1;
+    enemyMaxHitAfterDr = Math.floor((monster.specialSummary?.peakRawHit ?? monster.maxHit) * specDb * incomingFactor);
     expectedEnemyDmgPerTurn = monster.maxHit * 0.5 * enemySpecMult * monsterHitChance * specDb;
   }
 
@@ -1633,7 +1654,7 @@ export function evaluateDetailedMonsterFight(params: {
       : 0;
   const enemyAtkSec = Math.max(0.25, monster.attackIntervalMs / 1000);
   const enemyHealPerSec = enemyTurnHealHp / enemyAtkSec;
-  const enemyRawDps = (expectedEnemyDmgPerTurn * incomingTri * (1 - totalDr / 100)) / enemyAtkSec;
+  const enemyRawDps = (expectedEnemyDmgPerTurn * incomingFactor) / enemyAtkSec;
   const passiveMods = snapshot.combat.passiveModifiers ?? emptyPassive();
   const reflectDps =
     enemyRawDps * ((mods.combatReflectPct + (passiveMods.reflectDamagePct ?? 0)) / 100) +
@@ -1648,7 +1669,6 @@ export function evaluateDetailedMonsterFight(params: {
   const activeCombatSec = monster.maxHitpoints / netDps;
   const secondsPerKill = activeCombatSec + respawnSec;
 
-  const enemyMaxHitAfterDr = Math.ceil(peakRawHitAfterDb * incomingTri * (1 - totalDr / 100));
   const autoEatThresholdHp = (maxHp * Math.min(100, autoEatPct)) / 100;
   const isIdleSafe = autoEatPct > 0 && enemyMaxHitAfterDr <= autoEatThresholdHp;
 
@@ -1755,8 +1775,9 @@ export function monsterCoinGp(params: {
   const { snapshot, extraPct, kills, fights, onTask = {} } = params;
   const b = snapshot.combatGp ?? {};
   const pct = snapshot.globalModifiers.currencyGainPct + (b.combatGainPct ?? 0) + extraPct;
+  // CombatManager floors the modified award before adding the flat bonus, not the fight total.
   const paid = (amount: number): number =>
-    amount > 0 ? Math.max(0, amount * (1 + pct / 100) + (b.flatPerReward ?? 0)) : 0;
+    amount > 0 ? Math.max(0, Math.floor(amount * (1 + pct / 100)) + (b.flatPerReward ?? 0)) : 0;
   // Golbin Thief + Dragon pays +200% drop GP while the monster burns. The condition is absent from live
   // modifiers, so use burn uptime: the Dragon applies a 2.5s Burn on 10% of its attacks, one every 3s.
   const burnChance =
@@ -1993,7 +2014,7 @@ export function evaluateBestMonsterFight(params: {
 
   // Pareto-pruned 1-pass coordinate descent over key gear slots to optimize real TTK + idle safety.
   if (snapshot.combatCatalog && (!res.isIdleSafe || monster.isBoss || monster.combatLevel >= 100)) {
-    const idx = getCombatIndex(snapshot);
+    const idx = getCombatIndex(snapshot, preferredStyle);
     const slotMap = progressionMode === "milestone" ? idx.eligibleMilestoneBySlot : idx.eligibleOwnedBySlot;
     const lvl = (id: string): number => effectiveOverrides?.[id] ?? snapshot.skills[id]?.level ?? 1;
     const flatHidden = mods.flatHiddenSkillLevel ?? {};
@@ -2418,7 +2439,9 @@ export function estimateSlayerCoinsPerHour(
 } {
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
   const passive = snapshot.combat.passiveModifiers ?? emptyPassive();
-  const scMult = 1 + (passive.slayerTaskCurrencyPct + mods.slayerCoinGainPct + snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct) / 100;
+  const gainPct = (passive.slayerCoinGainPct ?? 0) + mods.slayerCoinGainPct;
+  const effectMult = Math.max(0, 1 + gainPct / 100);
+  const taskMult = Math.max(0, 1 + (gainPct + passive.slayerTaskCurrencyPct) / 100);
   const cats = snapshot.combatCatalog?.slayerCategories ?? [];
   const unlockedCat = [...cats]
     .filter((c) => c.levelReq <= slayerLevel && c.monsterIds.length > 0)
@@ -2435,7 +2458,7 @@ export function estimateSlayerCoinsPerHour(
     }
     const baseHpSec = 6_000 / (1 + mods.combatDpsBoostPct / 100);
     return {
-      slayerCoinsPerHour: 45_000 * scMult * (1 + mods.slayerAreaDamagePct / 100),
+      slayerCoinsPerHour: 45_000 * taskMult * (1 + mods.slayerAreaDamagePct / 100),
       slayerXpPerHour: baseHpSec * 6 * (1 + mods.globalSkillXpPct / 100),
       combatXpPerHour: baseHpSec * 4 * 6,
       hpXpPerHour: baseHpSec * 1.33 * 6,
@@ -2475,17 +2498,26 @@ export function estimateSlayerCoinsPerHour(
     const kph = 3600 / fight.secondsPerKill;
     fightsPerHour.push({ monster: m, count: kph, fight, onTask: true });
     count += 1;
-    // Key flat Slayer Coin bonuses off the PLAYER'S combat style (`fight.style`), not the monster's style.
-    const flatStyleSc =
-      fight.style === "melee"
-        ? passive.flatSlayerTaskCurrencyMelee
-        : fight.style === "ranged"
-          ? passive.flatSlayerTaskCurrencyRanged
-          : passive.flatSlayerTaskCurrencyMagic;
+    // rewardSlayerTaskCurrency checks the enemy's style, unlike the player's Magic damage bonus.
+    const baseReward = ((m.maxHitpoints / numberMultiplier) * unlockedCat.currencyPercent) / 10;
+    const taskReward = (flatPerLevel: number) =>
+      Math.floor((baseReward + flatPerLevel * m.combatLevel) * taskMult);
     const scPerKill =
-      ((m.maxHitpoints / numberMultiplier) * unlockedCat.currencyPercent) / 10 +
-      flatStyleSc * m.combatLevel;
-    totalScHr += kph * scPerKill * scMult;
+      m.attackType === "melee" ? taskReward(passive.flatSlayerTaskCurrencyMelee) :
+      m.attackType === "ranged" ? taskReward(passive.flatSlayerTaskCurrencyRanged) :
+      m.attackType === "magic" ? taskReward(passive.flatSlayerTaskCurrencyMagic) :
+      (taskReward(passive.flatSlayerTaskCurrencyMelee) + taskReward(passive.flatSlayerTaskCurrencyRanged) +
+        taskReward(passive.flatSlayerTaskCurrencyMagic)) / 3;
+    // The game rounds each award separately. Approximate variable rolls by the mean per eligible hit.
+    const { damage, hits, lifestealHealing, lifestealHits } = fight.coinEvents;
+    const healingSc = lifestealHits > 0 && passive.slayerCoinLifestealPct
+      ? lifestealHits * Math.floor((lifestealHealing / lifestealHits) * passive.slayerCoinLifestealPct / 100 * effectMult)
+      : 0;
+    const magicSc = fight.style === "magic" && hits > 0 && passive.slayerCoinMagicTaskDamagePct
+      ? hits * Math.floor((damage / hits) * passive.slayerCoinMagicTaskDamagePct / 100 * effectMult)
+      : 0;
+    const hitSc = hits * Math.floor((passive.slayerCoinPerTaskHitPerResistance ?? 0) * m.damageReductionPct * effectMult);
+    totalScHr += kph * (scPerKill + healingSc + magicSc + hitSc);
     totalSlayerXpHr += kph * fight.xpPerKill.slayer;
     totalCombatXpHr += kph * (fight.xpPerKill.attack + fight.xpPerKill.strength + fight.xpPerKill.defence + fight.xpPerKill.ranged + fight.xpPerKill.magic);
     totalHpXpHr += kph * fight.xpPerKill.hitpoints;
@@ -2494,7 +2526,7 @@ export function estimateSlayerCoinsPerHour(
 
   if (count === 0) {
     return {
-      slayerCoinsPerHour: 50_000 * scMult,
+      slayerCoinsPerHour: 50_000 * taskMult,
       slayerXpPerHour: 60_000,
       combatXpPerHour: 240_000,
       hpXpPerHour: 80_000,

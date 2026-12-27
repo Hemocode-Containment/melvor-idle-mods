@@ -888,7 +888,7 @@ export function evaluateRemainingCompletion(
   const monsterLog = reuse && !affectsCombat
     ? reuse.monsterLog
     : remainingMonsterFights(snapshot, mods, config.allowManualBossClears);
-  const slayerRates = reuse && !affectsCombat && diff.slayerCoinGainPct === 0 && diff.currencyGainPct === 0
+  const slayerRates = reuse && !affectsCombat && diff.slayerCoinGainPct === 0
     ? reuse.slayerRates
     : estimateSlayerCoinsPerHour(snapshot, mods, snapshot.skills["melvorD:Slayer"]?.level ?? 1);
 
