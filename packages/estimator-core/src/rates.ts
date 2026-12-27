@@ -36,6 +36,18 @@ export function thievingGpFallbackGp(levelReq: number): number {
 }
 
 /**
+ * Mean pickpocketed GP per success before GP%: a uniform 1..max roll (its low end raised by any
+ * minimum-roll bonus) plus flat GP. An NPC with loot data but no currency drop rolls nothing.
+ */
+export function thievingGpPerSuccess(act: SkillSnapshot["masteryActions"][number]): number {
+  const rolledGp =
+    act.maxCurrencyGp !== undefined
+      ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
+      : act.expectedLootGp !== undefined ? 0 : thievingGpFallbackGp(act.levelReq);
+  return rolledGp + (act.thievingFlatGp ?? 0);
+}
+
+/**
  * Mastery-formula action counts — the single convention shared by every `masteryXpPerAction`
  * call site (approved remediation plan §1.1, live-verified in round 1): the modeled BASE-GAME
  * action set drives `U` (unlocked by the player's current skill level) and `N_total`/`M_max`,

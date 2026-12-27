@@ -21,7 +21,7 @@ import {
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
-  thievingGpFallbackGp,
+  thievingGpPerSuccess,
   modifyXp,
   sumRngHours,
   xpForLevel,
@@ -380,7 +380,7 @@ interface DoublingEconomyIndex {
   consumedItemIds: Set<string>;
   consumersByItem: Map<string, Set<string>>;
   thievingByNpcName: Map<string, ThievingNpcLootProfile>;
-  thievingCurrencyGpByActionId: Map<string, number>;
+  thievingCurrencyByActionId: Map<string, { gpPerSuccess: number; gpGainPct: number }>;
   surplusActionMeta: Map<string, { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }>;
   miningNoGemsActionIds: Set<string>;
   avgGemSellGp: number;
@@ -430,14 +430,12 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     }
   }
 
-  const thievingCurrencyGpByActionId = new Map<string, number>();
+  const thievingCurrencyByActionId = new Map<string, { gpPerSuccess: number; gpGainPct: number }>();
   for (const act of snapshot.skills["melvorD:Thieving"]?.masteryActions ?? []) {
-    // What a GP% bonus multiplies: the roll (raised by any minimum-roll bonus) plus flat GP.
-    const rolledGp =
-      act.maxCurrencyGp !== undefined
-        ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
-        : thievingGpFallbackGp(act.levelReq);
-    thievingCurrencyGpByActionId.set(act.id, rolledGp + (act.thievingFlatGp ?? 0));
+    thievingCurrencyByActionId.set(act.id, {
+      gpPerSuccess: thievingGpPerSuccess(act),
+      gpGainPct: act.thievingGpGainPct ?? 0,
+    });
   }
 
   const surplusActionMeta = new Map<
@@ -527,7 +525,7 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     consumedItemIds,
     consumersByItem,
     thievingByNpcName,
-    thievingCurrencyGpByActionId,
+    thievingCurrencyByActionId,
     surplusActionMeta,
     miningNoGemsActionIds,
     avgGemSellGp,
@@ -584,9 +582,12 @@ function computePassiveDoublingCredits(params: {
     let rawSupplySaved = 0;
     for (const step of thievRes.plan.steps) {
       if (step.actionsCount <= 0) continue;
-      if (mods.thievingGpGainPct > 0) {
-        const baseNpcGp = idx.thievingCurrencyGpByActionId.get(step.actionId) ?? 500;
-        passiveGpEarned += step.actionsCount * baseNpcGp * (mods.thievingGpGainPct / 100);
+      // Every success while training pays pickpocketed GP, which item doubling never touches.
+      const currency = idx.thievingCurrencyByActionId.get(step.actionId);
+      if (currency) {
+        const gainPct =
+          snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.thievingGpGainPct + currency.gpGainPct;
+        passiveGpEarned += step.actionsCount * currency.gpPerSuccess * Math.max(0.25, 1 + gainPct / 100);
       }
       const npcProfile = idx.thievingByNpcName.get(step.actionName);
       if (!npcProfile) continue;

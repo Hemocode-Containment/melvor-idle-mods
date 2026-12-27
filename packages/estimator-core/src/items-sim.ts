@@ -15,7 +15,7 @@ import {
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
   sumRngHours,
-  thievingGpFallbackGp,
+  thievingGpPerSuccess,
 } from "./rates.ts";
 import type {
   BaseItemSnapshot,
@@ -272,14 +272,7 @@ export function estimateDynamicGpEconomy(params: {
         npcPerception: act.perception ?? DEFAULT_THIEVING_PERCEPTION,
         stunAvoidancePct: stunAvoidPct,
       });
-      // Exact uniform mean GP drop (1..maxCurrencyGp => ~0.5 * max) + NPC sellable loot.
-      // A minimum-roll bonus raises the low end of 1..max; flat GP then adds, before GP%.
-      const flatGp = act.thievingFlatGp ?? 0;
-      const rolledGp =
-        act.maxCurrencyGp !== undefined
-          ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
-          : act.expectedLootGp !== undefined ? 0 : thievingGpFallbackGp(act.levelReq);
-      const currencyGp = rolledGp + flatGp;
+      const currencyGp = thievingGpPerSuccess(act);
       // The synergies equip the Leprechaun, whose flat GP is already counted if it is worn now.
       const leprechaunGp = snapshot.leprechaunEquipped ? 0 : 50;
       const lootGp = act.expectedLootGp ?? 0;
