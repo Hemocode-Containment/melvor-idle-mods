@@ -321,6 +321,7 @@ function planCombatWithMonsterLog(
   // The coin tally includes only dungeon finals. Earlier rooms still satisfy the monster log.
   const pending = new Map(log.fights);
   for (const dungeon of Object.values(snapshot.dungeons)) {
+    // A pet can need less than one more clear only if the item grind already covers at least one.
     if ((dungeonClears[dungeon.id] ?? 0) + (dungeonPetClears[dungeon.id] ?? 0) > 0) {
       for (const id of dungeon.monsterIds) pending.delete(id);
     }

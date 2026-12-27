@@ -326,6 +326,7 @@ function readThievingGpBonuses(
   return {
     // The global share is already in `globalModifiers.currencyGainPct`.
     thievingGpGainPct: read("melvorD:currencyGain", query) - read("melvorD:currencyGain", gp.modQuery),
+    // The client queries both Thieving-specific bonuses by currency alone. NPC mastery affects currencyGain.
     thievingFlatGp: read("melvorD:flatThievingCurrencyGain", gp.modQuery),
     thievingFlatRewardGp: read("melvorD:flatCurrencyGain", query),
     thievingMinGpPct: read("melvorD:minThievingCurrencyGain", gp.modQuery),
