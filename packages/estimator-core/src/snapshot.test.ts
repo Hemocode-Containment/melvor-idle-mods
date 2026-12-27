@@ -594,6 +594,82 @@ describe("snapshot", () => {
     expect(second.townshipCatalog?.incompleteTasksCount).toBe(0);
   });
 
+  it.each([true, false])("strips only applied Ancient Sword and Guardian Amulet conditions (active: %s)", (isActive) => {
+    const damage = { id: "melvorD:damageDealtToAllMonsters" };
+    const resistance = { id: "melvorD:flatResistance" };
+    const sword = { modifiers: [{ modifier: damage, value: -20 }] };
+    const amulet = {
+      modifiers: [
+        { modifier: resistance, value: 5 },
+        { modifier: { id: "melvorD:attackInterval" }, value: 10 },
+        { modifier: resistance, value: 8, damageType: { id: "melvorItA:Abyssal" } },
+      ],
+    };
+    const weapon = { id: "melvorD:Ancient_Sword", modifiers: [{ modifier: damage, value: 20 }], conditionalModifiers: [sword] };
+    const unrelated = { modifiers: [{ modifier: resistance, value: 3 }] };
+    const snap = captureCompletionSnapshot({
+      combat: {
+        activeConditionalModifiers: new Map([
+          [sword, { isActive, mult: 1 }],
+          [amulet, { isActive, mult: 2 }],
+          [unrelated, { isActive: true, mult: 1 }],
+        ]),
+        player: {
+          equipment: { equippedArray: [
+            { item: weapon },
+            { item: { id: "melvorF:Guardian_Amulet", conditionalModifiers: [amulet] } },
+          ] },
+        },
+      },
+      modifiers: {
+        damageDealtToAllMonsters: isActive ? 7 : 27,
+        flatResistance: isActive ? 13 : 3,
+        attackInterval: isActive ? 16 : -4,
+      },
+    } as unknown as Game);
+    expect(snap.combat.passiveModifiers).toMatchObject({ damageDealtPct: 7, damageReductionPct: 3, attackIntervalPct: -4 });
+  });
+
+  it.each([
+    "melvorF:Gold_Sapphire_Necklace",
+    "melvorF:Gold_Emerald_Necklace",
+    "melvorF:Gold_Diamond_Necklace",
+  ])("removes %s resistance only while the live matchup is active", (id) => {
+    const matchup = { modifiers: [{ modifier: { id: "melvorD:flatResistance" }, value: 1 }] };
+    const item = { id, conditionalModifiers: [matchup] };
+    const active = { isActive: true, mult: 1 };
+    const game = {
+      combat: {
+        activeConditionalModifiers: new Map([[matchup, active]]),
+        player: { equipment: { equippedArray: [{ item, providesStats: false }] } },
+      },
+      modifiers: { flatResistance: 5 },
+    };
+    expect(captureCompletionSnapshot(game as unknown as Game).combat.passiveModifiers?.damageReductionPct).toBe(4);
+    active.isActive = false;
+    game.modifiers.flatResistance = 4;
+    expect(captureCompletionSnapshot(game as unknown as Game).combat.passiveModifiers?.damageReductionPct).toBe(4);
+  });
+
+  it("subtracts reconstructed gear bonuses once without inventing fight conditions for saves", () => {
+    const snap = captureCompletionSnapshot({
+      combat: {
+        player: {
+          attackType: "melee",
+          equipment: { equippedArray: [
+            { item: { id: "melvorF:Elder_Crown" } },
+            { item: { id: "melvorD:Ancient_Sword", modifiers: [{ modifier: { id: "melvorD:damageDealtToAllMonsters" }, value: 20 }] } },
+            { item: { id: "melvorF:Gold_Sapphire_Necklace" } },
+          ] },
+        },
+      },
+      modifiers: { flatAttackInterval: -150, lifesteal: 12, damageDealtToAllMonsters: 24, flatResistance: 6 },
+    } as unknown as Game);
+    expect(snap.combat.passiveModifiers).toMatchObject({
+      flatAttackIntervalMs: -50, lifestealPct: 2, damageDealtPct: 4, damageReductionPct: 6,
+    });
+  });
+
   it("captures v1.3.1 curse statGroups, attack-style XP ratios, constant mastery intervals, and Township pet chance", () => {
     class ConstantIntervalSkill {
       get masteryModifiedInterval(): number {

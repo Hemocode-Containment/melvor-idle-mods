@@ -3156,25 +3156,11 @@ function getStaticBaseCatalog(gameObj: Game): StaticBaseCatalog {
 
 function collectAllEquippedSetItemIds(gameObj: Game): {
   anySetEquippedIds: Set<string>;
-  activeSetEquippedItems: Array<{ modifiers?: RawModEntry[]; equipmentStats?: RawEquipStat[] }>;
+  activeSetEquippedItems: EquipmentItem[];
 } {
   const anySetEquippedIds = new Set<string>();
-  const activeSetEquippedItems: Array<{ modifiers?: RawModEntry[]; equipmentStats?: RawEquipStat[] }> = [];
-  const player = gameObj.combat?.player as unknown as {
-    equipment?: {
-      equippedArray?: Array<{
-        isEmpty?: boolean;
-        providesStats?: boolean;
-        occupiedBy?: unknown;
-        item?: { id?: string; modifiers?: RawModEntry[]; equipmentStats?: RawEquipStat[] };
-      }>;
-    };
-    equipmentSets?: Array<{
-      equipment?: {
-        equippedArray?: Array<{ isEmpty?: boolean; item?: { id?: string } }>;
-      };
-    }>;
-  } | undefined;
+  const activeSetEquippedItems: EquipmentItem[] = [];
+  const player = gameObj.combat?.player;
 
   for (const eq of player?.equipment?.equippedArray ?? []) {
     if (!eq || eq.isEmpty || !eq.item?.id) continue;
@@ -3352,7 +3338,7 @@ function buildItemsSnapshot(
 
 function computePassiveCombatModifiers(
   gameObj: Game,
-  activeSetItems: Array<{ modifiers?: RawModEntry[]; equipmentStats?: RawEquipStat[] }>
+  activeSetItems: readonly EquipmentItem[]
 ): PassiveCombatModifiers {
   const gm = gameObj.modifiers as unknown as Record<string, unknown> | undefined;
   const gVal = (key: string, query?: unknown): number => {
@@ -3366,20 +3352,28 @@ function computePassiveCombatModifiers(
     return num(gm?.[shortKey] ?? gm?.[key], 0);
   };
   const eqSub: Record<string, number> = {};
-  const addSubMods = (rawMods: readonly RawModEntry[] | undefined): void => {
+  const addSubMods = (rawMods: readonly RawModEntry[] | undefined, mult = 1): void => {
     const md = readRawModMap(rawMods);
     for (const [k, v] of Object.entries(md)) {
-      eqSub[k] = (eqSub[k] ?? 0) + v;
+      eqSub[k] = (eqSub[k] ?? 0) + v * mult;
     }
   };
   // Subtract equipped items (including Passive slot), active prayers, active combat potion,
   // active summoning synergy, active aurora spell, and currently active Slayer area debuffs.
+  const liveConditions = gameObj.combat?.activeConditionalModifiers;
+  const styleNow = gameObj.combat?.player?.attackType;
   for (const item of activeSetItems) {
     addSubMods(item.modifiers);
-    // Conditional effects in force now are re-added per loadout, so they leave the baseline too.
-    const bonus = CONDITIONAL_GEAR["id" in item && typeof item.id === "string" ? item.id : ""];
-    const styleNow: string | undefined = gameObj.combat?.player?.attackType;
-    // `Ancient_Sword`'s condition is not met out of combat, so there is nothing of it to remove.
+    if (liveConditions) {
+      // The manager keys by condition identity, including inactive entries and non-gear sources.
+      for (const condition of item.conditionalModifiers ?? []) {
+        const active = liveConditions.get(condition);
+        if (active?.isActive) addSubMods(condition.modifiers, active.mult);
+      }
+      continue;
+    }
+    // The save adapter reconstructs Normal damage and player style, but not HP or target conditions.
+    const bonus = CONDITIONAL_GEAR[item.id];
     if (bonus && bonus.maxHitPct === undefined && (!bonus.style || bonus.style === styleNow)) {
       eqSub["melvorD:flatAttackInterval"] = (eqSub["melvorD:flatAttackInterval"] ?? 0) + (bonus.flatAttackIntervalMs ?? 0);
       eqSub["melvorD:lifesteal"] = (eqSub["melvorD:lifesteal"] ?? 0) + (bonus.lifestealPct ?? 0);
