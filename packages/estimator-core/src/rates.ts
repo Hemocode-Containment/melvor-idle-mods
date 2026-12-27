@@ -118,33 +118,25 @@ export const BLEED_SECONDS = 10;
 export const BLEED_ATTACKS: Record<string, { pctOfHit?: number; fixed?: number; pctMaxHp?: number }> = {
   "melvorD:SunsetStab": { pctOfHit: 200 },
   "melvorF:DeadlyCut": { fixed: 20, pctMaxHp: 4 },
-  // 400% only on a full-health target, so the usual 250% is used.
   "melvorF:Rend": { pctOfHit: 250 },
-  "melvorD:Ram": { pctOfHit: 100 },
+  "melvorF:Ram": { pctOfHit: 100 },
   "melvorF:Cleave": { fixed: 70 },
-  // Bleeds only a poisoned player; assumed poisoned, which can overstate food.
   "melvorF:PenetratingSpikeShot": { fixed: 90 },
 };
 
 /** `melvorF:SavageSpike` deals this much extra (unmultiplied HP) to a bleeding target. */
 export const SAVAGE_SPIKE_BLEEDING_BONUS = 18;
 
-/** Base-game gear that changes bleeds (wiki item pages). */
+/** Blood Ring (TotH) and Darksteel Shield (AoD) are outside the base-game equipment catalog. */
 export const BLEED_GEAR: Record<
   string,
   {
     lifestealPct?: number;
-    /** Extra bleed damage the monster takes. */
-    damagePct?: number;
-    /** Strength (or ranged strength, or Magic damage %) bonus while the monster bleeds. */
-    strengthWhileBleeding?: number;
     /** Chance to bleed an attacker for 300% of the hit taken. */
     reflectChancePct?: number;
     ignoreChancePct?: number;
   }
 > = {
-  "melvorF:Darksteel_Shield": { damagePct: 100 },
-  "melvorF:Blood_Ring": { lifestealPct: 25, strengthWhileBleeding: 15 },
   "melvorF:Elder_Crown": { lifestealPct: 100 },
   "melvorF:Spiked_Shell_Ring": { reflectChancePct: 20 },
   "melvorF:Spiked_Shell_Gloves": { ignoreChancePct: 10 },

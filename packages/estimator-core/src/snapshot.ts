@@ -4,6 +4,7 @@ import {
   DEFAULT_THIEVING_PERCEPTION,
   NUMBER_MULTIPLIER,
   SUMMONING_MARK_LEVELS,
+  BLEED_GEAR,
   CONDITIONAL_GEAR,
 } from "./rates.ts";
 import type {
@@ -3354,28 +3355,28 @@ function computePassiveCombatModifiers(
     return num(gm?.[shortKey] ?? gm?.[key], 0);
   };
   const eqSub: Record<string, number> = {};
-  const addSubMods = (rawMods: readonly RawModEntry[] | undefined, mult = 1): void => {
-    const md = readRawModMap(rawMods);
-    for (const [k, v] of Object.entries(md)) {
-      eqSub[k] = (eqSub[k] ?? 0) + v * mult;
+  const addSubMods = (rawMods: readonly RawModEntry[] | undefined, mult = 1, retain?: string): void => {
+    for (const [k, v] of Object.entries(readRawModMap(rawMods))) {
+      if (k !== retain) eqSub[k] = (eqSub[k] ?? 0) + v * mult;
     }
   };
   // Subtract equipped items (including Passive slot), active prayers, active combat potion,
   // active summoning synergy, active aurora spell, and currently active Slayer area debuffs.
   const liveConditions = gameObj.combat?.activeConditionalModifiers;
+  const subtractLiveConditions = (conditions: readonly ConditionalModifier[] | undefined): void => {
+    if (!liveConditions || !conditions) return;
+    // The manager keys by condition identity, including inactive entries and non-gear sources.
+    for (const condition of conditions) {
+      const active = liveConditions.get(condition);
+      if (active?.isActive) addSubMods(condition.modifiers, active.mult);
+    }
+  };
   const styleNow = gameObj.combat?.player?.attackType;
   for (const item of activeSetItems) {
-    addSubMods(item.modifiers);
-    // Wolf is not re-equipped by the loadout, so its lifesteal stays with the current familiar payout.
-    if (item.id === "melvorF:Summoning_Familiar_Wolf") {
-      eqSub["melvorD:lifesteal"] = (eqSub["melvorD:lifesteal"] ?? 0) - (readRawModMap(item.modifiers)["melvorD:lifesteal"] ?? 0);
-    }
+    // The loadout does not re-equip the active familiars or reapply their lifesteal.
+    addSubMods(item.modifiers, 1, item.id === "melvorF:Summoning_Familiar_Wolf" ? "melvorD:lifesteal" : undefined);
     if (liveConditions) {
-      // The manager keys by condition identity, including inactive entries and non-gear sources.
-      for (const condition of item.conditionalModifiers ?? []) {
-        const active = liveConditions.get(condition);
-        if (active?.isActive) addSubMods(condition.modifiers, active.mult);
-      }
+      subtractLiveConditions(item.conditionalModifiers);
       continue;
     }
     // The save adapter reconstructs Normal damage and player style, but not HP or target conditions.
@@ -3384,29 +3385,27 @@ function computePassiveCombatModifiers(
       eqSub["melvorD:flatAttackInterval"] = (eqSub["melvorD:flatAttackInterval"] ?? 0) + (bonus.flatAttackIntervalMs ?? 0);
       eqSub["melvorD:lifesteal"] = (eqSub["melvorD:lifesteal"] ?? 0) + (bonus.lifestealPct ?? 0);
       eqSub["melvorD:flatResistance"] = (eqSub["melvorD:flatResistance"] ?? 0) + (bonus.damageReductionPct ?? 0);
-    }
-    // Elder Crown's bleed lifesteal is conditional, so `item.modifiers` above does not carry it.
-    if ("id" in item && item.id === "melvorF:Elder_Crown") {
-      eqSub["melvorD:bleedLifesteal"] = (eqSub["melvorD:bleedLifesteal"] ?? 0) + 100;
+      eqSub["melvorD:bleedLifesteal"] = (eqSub["melvorD:bleedLifesteal"] ?? 0) + (BLEED_GEAR[item.id]?.lifestealPct ?? 0);
     }
   }
   const playerRaw = gameObj.combat?.player as unknown as {
     activePrayers?: Iterable<{ stats?: { modifiers?: RawModEntry[] } }>;
     activeSummoningSynergy?: { modifiers?: RawModEntry[] };
     spellSelection?: { aurora?: { stats?: { modifiers?: RawModEntry[] } } };
-    activeItemSynergies?: Iterable<{ playerModifiers?: RawModEntry[] }>;
   } | undefined;
   if (playerRaw?.activePrayers) {
     for (const pr of playerRaw.activePrayers) addSubMods(pr?.stats?.modifiers);
   }
   if (playerRaw?.activeSummoningSynergy?.modifiers) {
-    addSubMods(playerRaw.activeSummoningSynergy.modifiers);
+    // Keep the selected Wolf + Unicorn bonus, just as for Wolf's direct lifesteal above.
+    addSubMods(playerRaw.activeSummoningSynergy.modifiers, 1, "melvorD:bleedLifesteal");
   }
   if (playerRaw?.spellSelection?.aurora?.stats?.modifiers) {
     addSubMods(playerRaw.spellSelection.aurora.stats.modifiers);
   }
-  if (playerRaw?.activeItemSynergies) {
-    for (const syn of playerRaw.activeItemSynergies) addSubMods(syn?.playerModifiers);
+  for (const syn of gameObj.combat?.player?.activeItemSynergies ?? []) {
+    addSubMods(syn.playerModifiers);
+    subtractLiveConditions(syn.conditionalModifiers);
   }
   const activeCombatPotion = (gameObj.potions as unknown as {
     activePotions?: Map<{ id?: string }, { item?: { stats?: { modifiers?: RawModEntry[] } } }>;

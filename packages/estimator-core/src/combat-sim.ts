@@ -1,4 +1,5 @@
 import type { SimModifiers } from "./mastery-sim.ts";
+import { bleedTick, blockedTurns, ignoresBleed, meanRoll, outgoingBleedDps } from "./bleed.ts";
 import {
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
@@ -13,7 +14,6 @@ import {
   STYLE_MATCHUP_NECKLACES,
   BLEED_ATTACKS,
   BLEED_GEAR,
-  BLEED_SECONDS,
   SAVAGE_SPIKE_BLEEDING_BONUS,
   computeHitChance,
   effectivePreservationRatio,
@@ -317,7 +317,8 @@ function hasAnyCombatStat(it: CombatEquipmentItemSnapshot): boolean {
     it.damageToMonstersInAreaPct !== 0 ||
     it.specialDamageMultiplier > 1 ||
     it.providedRunes.length > 0 ||
-    it.doubleRuneProvision
+    it.doubleRuneProvision ||
+    BLEED_GEAR[it.id] !== undefined
   );
 }
 
@@ -391,6 +392,11 @@ function isStrictlyDominated(a: CombatEquipmentItemSnapshot, b: CombatEquipmentI
 
 const PRUNED_SLOT_CACHE = new WeakMap<CompletionSnapshot, Map<string, CombatEquipmentItemSnapshot[]>>();
 
+// Static gear scores cannot price a bleed against the particular target.
+function hasBleedEffect(item: CombatEquipmentItemSnapshot): boolean {
+  return Boolean(BLEED_GEAR[item.id] || item.specialAttacks?.some((spec) => BLEED_ATTACKS[spec.id ?? ""]));
+}
+
 function pruneMilestoneSlot(
   slot: string,
   list: CombatEquipmentItemSnapshot[],
@@ -415,7 +421,7 @@ function pruneMilestoneSlot(
   const kept: CombatEquipmentItemSnapshot[] = [];
   for (const g of groups.values()) {
     for (const a of g) {
-      if (ownedSet.has(a.id) || !g.some((b) => b !== a && isStrictlyDominated(a, b, isWeapon))) {
+      if (ownedSet.has(a.id) || hasBleedEffect(a) || !g.some((b) => b !== a && isStrictlyDominated(a, b, isWeapon))) {
         kept.push(a);
       }
     }
@@ -1455,12 +1461,9 @@ export function evaluateDetailedMonsterFight(params: {
   const curseMult = 1 + Math.max(0, loadout.curseDamageTakenPct ?? 0) / 100;
   const rawAvg = (loadout.minHit + loadout.maxHit * stormsnapMaxHitScale) / 2;
   const monsterDr = Math.max(0, Math.min(95, monster.damageReductionPct));
-  const dmgScale =
-    triMult *
-    dmgDealtMult *
-    curseMult *
-    (1 + (slayerAreaBonus + slayerTaskBonus + bossBonus) / 100) *
-    (1 - monsterDr / 100);
+  const monsterResistance = 1 - monsterDr / 100;
+  const outgoingScale = triMult * dmgDealtMult * curseMult * (1 + (slayerAreaBonus + slayerTaskBonus + bossBonus) / 100);
+  const dmgScale = outgoingScale * monsterResistance;
   const afterMods = rawAvg * dmgScale;
   const baseMaxAfterMods = loadout.maxHit * stormsnapMaxHitScale * dmgScale;
 
@@ -1476,12 +1479,15 @@ export function evaluateDetailedMonsterFight(params: {
   let prayerEligibleDamageShare = 1;
 
   // Ancient Magicks spells with `specialAttack` replace normal weapon attacks; otherwise collect specials across all equipped slots.
-  // Bleeds the equipped attacks inflict: chance per attack and damage each deals before the monster's resistance.
-  const playerBleeds: Array<{ procChance: number; damage: number; rend: boolean }> = [];
+  const weaponBleed = { chance: 0, weightedTick: 0 };
+  const ringBleed = { chance: 0, weightedTick: 0 };
+  const canBleed = !ignoresBleed(monster);
+  const gear = Object.values(loadout.slots);
+  let rendChance = 0;
   const activePlayerSpecs =
     loadout.style === "magic" && loadout.spell?.specialAttack
       ? [loadout.spell.specialAttack]
-      : Object.values(loadout.slots).flatMap((s) => s.specialAttacks ?? []);
+      : gear.flatMap((s) => s.specialAttacks ?? []);
 
   if (activePlayerSpecs.length > 0) {
     let totalSpecProb = 0;
@@ -1490,8 +1496,10 @@ export function evaluateDetailedMonsterFight(params: {
     let expectedSpecSec = 0;
     let expectedSpecHits = 0;
     let expectedSpecFirstHits = 0;
+    // Equipment specials share the same roll. Over 100%, scale all weights, not just the last.
+    const chanceScale = Math.max(100, activePlayerSpecs.reduce((sum, spec) => sum + spec.chance, 0));
     for (const spec of activePlayerSpecs) {
-      const prob = Math.min(spec.chance / 100, Math.max(0, 1 - totalSpecProb));
+      const prob = spec.chance / chanceScale;
       if (prob <= 0) continue;
       totalSpecProb += prob;
       const effHitP = spec.cantMiss ? 1 : hitChance;
@@ -1500,7 +1508,13 @@ export function evaluateDetailedMonsterFight(params: {
       expectedSpecFirstHits += prob * (1 - (1 - effHitP) ** spec.attackCount);
       let specDmgSum = 0;
       const dArr = spec.damageEntries;
-      if (dArr.length === 0) {
+      const bleed = BLEED_ATTACKS[spec.id ?? ""];
+      // The three bleed weapons use Normal(100), not a guaranteed max hit. The
+      // catalog represents both endpoints as 100% of their respective bounds.
+      const normalBleedHit = bleed && (!dArr.length || dArr[0]?.roll);
+      if (normalBleedHit) {
+        specDmgSum = meanRoll(loadout.minHit, loadout.maxHit, (hit) => Math.floor(hit * dmgScale));
+      } else if (dArr.length === 0) {
         specDmgSum = spec.attackCount * afterMods;
       } else {
         for (let i = 0; i < spec.attackCount; i += 1) {
@@ -1520,20 +1534,23 @@ export function evaluateDetailedMonsterFight(params: {
           }
         }
       }
-      const perHitSec = spec.attackIntervalMs > 0 ? (spec.attackIntervalMs * areaIntMult) / 1000 : playerAtkSec;
-      const specCycleSec = Math.max(playerAtkSec, perHitSec * Math.max(1, spec.attackCount));
+      // Only the first strike uses the weapon interval. Further strikes have fixed spacing.
+      const specCycleSec = playerAtkSec + Math.max(0, spec.attackCount - 1) * spec.attackIntervalMs / 1000;
       expectedSpecSec += prob * specCycleSec;
       expectedSpecDmg += prob * effHitP * specDmgSum;
-      const bleed = BLEED_ATTACKS[spec.id ?? ""];
-      if (bleed) {
-        playerBleeds.push({
-          procChance: prob * effHitP,
-          damage:
-            ((bleed.pctOfHit ?? 0) / 100) * specDmgSum +
-            (bleed.fixed ?? 0) * numberMultiplier +
-            ((bleed.pctMaxHp ?? 0) / 100) * monster.maxHitpoints,
-          rend: spec.id === "melvorF:Rend",
-        });
+      if (spec.id === "melvorF:Rend") rendChance += prob * effHitP;
+      if (bleed && canBleed) {
+        const chance = prob * effHitP;
+        const fixed = (bleed.fixed ?? 0) * numberMultiplier +
+          Math.floor(((bleed.pctMaxHp ?? 0) / 100) * monster.maxHitpoints);
+        // DamageDealt is the raw roll. Apply the target's resistance to the bleed
+        // group once, independently of the separately rounded direct strike.
+        const tick = (roll: number) =>
+          bleedTick((fixed + Math.floor(((bleed.pctOfHit ?? 0) / 100) * roll)) * dmgScale);
+        weaponBleed.chance += chance;
+        weaponBleed.weightedTick += chance * (normalBleedHit && bleed.pctOfHit
+          ? meanRoll(loadout.minHit, loadout.maxHit, tick)
+          : tick(loadout.maxHit));
       }
       if (Math.max(1, spec.attackCount) <= 1) expectedSingleAttackSpecDmg += prob * effHitP * specDmgSum;
       if (spec.lifestealPct > 0) {
@@ -1541,7 +1558,7 @@ export function evaluateDetailedMonsterFight(params: {
         extraSpecialLifestealPerAttack += prob * effHitP * specDmgSum * (spec.lifestealPct / 100);
       }
     }
-    const normalFrac = Math.max(0, 1 - totalSpecProb);
+    const normalFrac = chanceScale > 100 ? 0 : Math.max(0, 1 - totalSpecProb);
     hitsPerCycle = normalFrac * hitChance + expectedSpecHits;
     firstHitsPerCycle = normalFrac * hitChance + expectedSpecFirstHits;
     effectiveCycleSec = Math.max(0.25, normalFrac * playerAtkSec + expectedSpecSec);
@@ -1563,17 +1580,20 @@ export function evaluateDetailedMonsterFight(params: {
   const passiveItem = loadout.slots["melvorD:Passive"];
   const amuletMatch = amulet && STYLE_MATCHUP_NECKLACES[amulet.id];
   const passiveMatch = passiveItem && STYLE_MATCHUP_NECKLACES[passiveItem.id];
-  const resistanceAgainst = (enemyStyle: CombatStyle) => {
-    const dr = loadout.damageReductionPct +
+  const resistanceAgainst = (enemyStyle: CombatStyle, bonus: number) => {
+    const dr = loadout.damageReductionPct + bonus +
       (amuletMatch?.style === loadout.style && amuletMatch.target === enemyStyle ? 1 : 0) +
       (passiveMatch?.style === loadout.style && passiveMatch.target === enemyStyle ? 1 : 0);
     return dr * resolveTriangleDr(snapshot, loadout.style, enemyStyle);
   };
-  const matchupDr = monster.attackType === "random"
-    ? Math.min(resistanceAgainst("melee"), resistanceAgainst("ranged"), resistanceAgainst("magic"))
-    : resistanceAgainst(monster.attackType);
+  const matchupDr = (bonus: number) => {
+    const dr = monster.attackType === "random"
+      ? Math.min(resistanceAgainst("melee", bonus), resistanceAgainst("ranged", bonus), resistanceAgainst("magic", bonus))
+      : resistanceAgainst(monster.attackType, bonus);
+    return Math.max(0, Math.min(drCap, dr));
+  };
   // Only Player applies the triangle to outgoing damage. Enemy hits use fractional player resistance.
-  const totalDr = Math.max(0, Math.min(drCap, matchupDr));
+  const totalDr = matchupDr(0);
   const incomingFactor = 1 - totalDr / 100;
   // Dragonbreath reduction applies ONLY to Dragonbreath specials (up to 100% immunity with DFS + modifiers).
   const dbFactor = Math.max(0, 1 - loadout.dragonBreathReductionPct / 100);
@@ -1613,13 +1633,42 @@ export function evaluateDetailedMonsterFight(params: {
   let expectedEnemyDmgPerTurn: number;
   let enemyHitsPerTurn = monsterHitChance;
   let enemyFirstHitsPerTurn = monsterHitChance;
-  const equippedBleedGear = Object.values(loadout.slots).map((item) => BLEED_GEAR[item.id] ?? {});
-  const bleedIgnore = Math.min(1, equippedBleedGear.reduce((s, g) => s + (g.ignoreChancePct ?? 0), 0) / 100);
-  const enemyBleeds: Array<{ procChance: number; damage: number }> = [];
+  let bleedIgnore = 0;
+  let shellRingChance = 0;
+  let gearBleedLifesteal = 0;
+  for (const item of gear) {
+    const effect = BLEED_GEAR[item.id];
+    if (!effect) continue;
+    bleedIgnore += (effect.ignoreChancePct ?? 0) / 100;
+    shellRingChance += (effect.reflectChancePct ?? 0) / 100;
+    gearBleedLifesteal += effect.lifestealPct ?? 0;
+  }
+  const reflectChance = canBleed ? shellRingChance : 0;
+  const shellSet = shellRingChance > 0 && gear.some((it) => it.id === "melvorF:Spiked_Shell_Gloves");
+  const bleedingFactor = shellSet ? 1 - matchupDr(5) / 100 : incomingFactor;
+  const bleedingHitChance = shellSet ? computeHitChance(monsterAccuracy, playerEvForMonster * 1.3) * protectMitigation : monsterHitChance;
+  let bleedingTurnDamage = 0;
+  let enemyExtraSeconds = 0;
+  let bleedChance = 0;
+  let weightedBleedTick = 0;
+  let peakBleedTick = 0;
+  let poisonChance = 0;
+  let spikeChance = 0;
+  let poisonedSpikeTick = 0;
   let savageSpikeChance = 0;
+  let savagePeak = 0;
+  const firstHitBleed = (chance: number, low: number, high: number, scale: number) => {
+    if (!reflectChance || !chance) return;
+    // HitByFirstAttack rolls once, not once per strike or on the sum of a combo.
+    ringBleed.chance += chance * reflectChance;
+    ringBleed.weightedTick += chance * reflectChance * meanRoll(low, high, (hit) =>
+      bleedTick(3 * hit * scale * monsterResistance)
+    );
+  };
+  const monsterMinHit = Math.min(monster.maxHit, Math.max(1, monster.minHit ?? 1));
 
   if (mSpecs && mSpecs.length > 0) {
-    const normalAvgHit = (Math.max(1, monster.minHit ?? 1) + monster.maxHit) / 2;
+    const normalAvgHit = (monsterMinHit + monster.maxHit) / 2;
     let totalChance = 0;
     let skipSum = 0;
     let healHpSum = 0;
@@ -1628,7 +1677,7 @@ export function evaluateDetailedMonsterFight(params: {
     let weightedSpecFirstHits = 0;
     // A stun can precede any strike, regardless of the order of the special attack list.
     const stunMult = mSpecs.some((sp) => sp.chance > 0 && sp.stunChance > 0) ? 1.3 : 1;
-    enemyMaxHitAfterDr = Math.floor(monster.maxHit * stunMult * incomingFactor);
+    enemyMaxHitAfterDr = 0;
     for (const sp of mSpecs) {
       const prob = Math.min(sp.chance / 100, Math.max(0, 1 - totalChance));
       if (prob <= 0) continue;
@@ -1640,6 +1689,12 @@ export function evaluateDetailedMonsterFight(params: {
       }
       if (sp.healPct > 0) healHpSum += prob * monster.maxHitpoints * (sp.healPct / 100);
       const effHitP = sp.cantMiss ? protectMitigation : monsterHitChance;
+      const bleedingHitP = sp.cantMiss ? protectMitigation : bleedingHitChance;
+      enemyExtraSeconds += prob * Math.max(0, sp.attackCount - 1) * sp.attackIntervalMs / 1000;
+      // Poisonous Hide and Toxic Needles are distinct chances on a landed strike.
+      const hide = monster.id === "melvorF:LegaranWurm" ? 0.2 : 0;
+      const poisonPerHit = sp.id === "melvorF:ToxicNeedles" ? 1 - (1 - hide) * 0.8 : hide;
+      if (poisonPerHit > 0) poisonChance += prob * (1 - (1 - effHitP * poisonPerHit) ** sp.attackCount);
       weightedSpecHits += prob * effHitP * sp.attackCount;
       weightedSpecFirstHits += prob * (1 - (1 - effHitP) ** sp.attackCount);
       let turnPeak = 0;
@@ -1662,27 +1717,47 @@ export function evaluateDetailedMonsterFight(params: {
           hitAvg = hitMax;
         } else {
           hitMax = monster.maxHit * (d.maxPct / 100);
-          hitAvg = d.roll ? monster.maxHit * ((d.minPct + d.maxPct) / 200) : hitMax;
+          hitAvg = d.roll ? (monsterMinHit * d.minPct + monster.maxHit * d.maxPct) / 200 : hitMax;
         }
-        if (i < 2) turnPeak += Math.floor(hitMax * stunMult * specDb * incomingFactor);
+        turnPeak = Math.max(turnPeak, Math.floor(hitMax * stunMult * specDb * incomingFactor));
+        if (i === 0 && reflectChance) {
+          const low = !d ? monsterMinHit : d.roll ? Math.floor(monsterMinHit * d.minPct / 100) : Math.floor(hitMax);
+          firstHitBleed(prob * effHitP, low, Math.floor(hitMax), specDb);
+        }
         specAvgDmg += hitAvg * specDb;
       }
       enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, turnPeak);
       const expectedActualDmg = prob * effHitP * specAvgDmg * incomingFactor;
       weightedSpecDmg += prob * effHitP * specAvgDmg;
+      bleedingTurnDamage += prob * bleedingHitP * specAvgDmg;
       const bleed = BLEED_ATTACKS[sp.id ?? ""];
-      if (bleed) {
-        enemyBleeds.push({
-          procChance: prob * effHitP * (1 - bleedIgnore),
-          damage: ((bleed.pctOfHit ?? 0) / 100) * specAvgDmg + (bleed.fixed ?? 0) * numberMultiplier,
-        });
+      if (bleed && effHitP > 0 && bleedIgnore < 1) {
+        if (sp.id === "melvorF:PenetratingSpikeShot") {
+          spikeChance += prob * effHitP;
+          poisonedSpikeTick = bleedTick(bleed.fixed! * numberMultiplier * bleedingFactor);
+        } else {
+          const fixed = (bleed.fixed ?? 0) * numberMultiplier;
+          const tick = (hit: number) => bleedTick((fixed + hit * (bleed.pctOfHit ?? 0) / 100) * bleedingFactor);
+          const meanTick = bleed.pctOfHit ? meanRoll(monsterMinHit, monster.maxHit, tick) : tick(0);
+          bleedChance += prob * effHitP;
+          weightedBleedTick += prob * effHitP * meanTick;
+          peakBleedTick = Math.max(peakBleedTick, tick(monster.maxHit));
+        }
       }
-      if (sp.id === "melvorF:SavageSpike") savageSpikeChance = prob * effHitP;
+      if (sp.id === "melvorF:SavageSpike") {
+        savageSpikeChance = prob * bleedingHitP;
+        savagePeak = Math.floor((specAvgDmg + SAVAGE_SPIKE_BLEEDING_BONUS * numberMultiplier) * stunMult * bleedingFactor);
+      }
       if (sp.lifestealPct > 0) {
         healHpSum += expectedActualDmg * (sp.lifestealPct / 100);
       }
     }
     const normalFrac = Math.max(0, 1 - totalChance);
+    if (normalFrac > 0) {
+      enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, Math.floor(monster.maxHit * stunMult * incomingFactor));
+      firstHitBleed(normalFrac * monsterHitChance, monsterMinHit, monster.maxHit, 1);
+      bleedingTurnDamage += normalFrac * bleedingHitChance * normalAvgHit;
+    }
     enemyHitsPerTurn = normalFrac * monsterHitChance + weightedSpecHits;
     enemyFirstHitsPerTurn = normalFrac * monsterHitChance + weightedSpecFirstHits;
     expectedEnemyDmgPerTurn = normalFrac * monsterHitChance * normalAvgHit + weightedSpecDmg;
@@ -1693,6 +1768,7 @@ export function evaluateDetailedMonsterFight(params: {
     const specDb = monster.specialSummary?.hasDragonbreath ? dbFactor : 1;
     enemyMaxHitAfterDr = Math.floor((monster.specialSummary?.peakRawHit ?? monster.maxHit) * specDb * incomingFactor);
     expectedEnemyDmgPerTurn = monster.maxHit * 0.5 * enemySpecMult * monsterHitChance * specDb;
+    firstHitBleed(monsterHitChance, monsterMinHit, monster.maxHit, enemySpecMult * specDb);
   }
 
   enemyTurnHealHp +=
@@ -1700,88 +1776,57 @@ export function evaluateDetailedMonsterFight(params: {
       ? monster.maxHitpoints *
         (Math.max(0, area.enemyHealEveryNTurns.pct - neg) / 100 / Math.max(1, area.enemyHealEveryNTurns.turns))
       : 0;
-  const enemyAtkSec = Math.max(0.25, monster.attackIntervalMs / 1000);
+  const enemyAtkSec = Math.max(0.25, monster.attackIntervalMs / 1000) + enemyExtraSeconds;
   const enemyHealPerSec = enemyTurnHealHp / enemyAtkSec;
-  const directEnemyDps = (expectedEnemyDmgPerTurn * incomingFactor) / enemyAtkSec;
-  // Bleeds cannot be refreshed: one starts, lasts 10s, then waits for the next proc.
-  let enemyBleedDps = 0;
-  let playerBleedingShare = 0;
-  for (const bleed of enemyBleeds) {
-    if (bleed.procChance <= 0) continue;
-    const cycle = BLEED_SECONDS + enemyAtkSec / bleed.procChance;
-    enemyBleedDps += (bleed.damage * incomingFactor) / cycle;
-    playerBleedingShare = Math.min(1, playerBleedingShare + BLEED_SECONDS / cycle);
+  if (spikeChance > 0) {
+    const poisonIgnore = gear.some((it) => it.id === "melvorF:Poison_Virulence_Gloves") ? 0.1 : 0;
+    const poisonedTurns = poisonChance * (1 - poisonIgnore) * blockedTurns(enemyAtkSec, poisonIgnore, 2.5);
+    const poisonedShare = poisonedTurns / (1 + poisonedTurns);
+    // The Poisoned roll contributes zero without prior poison, but the applied
+    // effect still ticks for the DOT minimum. A later poison cannot change it.
+    bleedChance += spikeChance;
+    weightedBleedTick += spikeChance * (1 + (poisonedSpikeTick - 1) * poisonedShare);
+    peakBleedTick = Math.max(peakBleedTick, poisonedShare > 0 ? poisonedSpikeTick : 1);
   }
-  const savageDps =
-    (savageSpikeChance * playerBleedingShare * SAVAGE_SPIKE_BLEEDING_BONUS * numberMultiplier * (1 - totalDr / 100)) /
-    enemyAtkSec;
-  // Spiked Shell Ring and Gloves together: +5% damage reduction and +30% evasion while you bleed.
-  const shellSet = ["melvorF:Spiked_Shell_Ring", "melvorF:Spiked_Shell_Gloves"].every((id) =>
-    Object.values(loadout.slots).some((item) => item.id === id)
-  );
-  const shellFactor =
-    shellSet && playerBleedingShare > 0 && baseMonsterHitChance > 0
-      ? 1 -
-        playerBleedingShare *
-          (1 -
-            (computeHitChance(monsterAccuracy, playerEvForMonster * 1.3) / baseMonsterHitChance) *
-              ((100 - totalDr - 5) / Math.max(1, 100 - totalDr)))
-      : 1;
-  const enemyRawDps = (directEnemyDps + savageDps) * shellFactor + enemyBleedDps;
+  // Ignore can prevent application. Later successful ignores end the effect but
+  // still deal that tick, so the expected tick count starts with a guaranteed one.
+  bleedChance *= 1 - bleedIgnore;
+  weightedBleedTick *= 1 - bleedIgnore;
+  // On a turn with an active bleed no new source can start. Only direct attacks
+  // make an evasion roll; the already-applied bleed never rolls to hit again.
+  const occupied = bleedChance > 0 ? bleedChance * blockedTurns(enemyAtkSec, bleedIgnore) : 0;
+  const playerBleedingShare = occupied / (1 + occupied);
+  const expectedTicks = bleedIgnore > 0 ? (1 - (1 - bleedIgnore) ** 20) / bleedIgnore : 20;
+  const enemyBleedDps = weightedBleedTick * expectedTicks / ((1 + occupied) * enemyAtkSec);
+  const savageDamage = savageSpikeChance * SAVAGE_SPIKE_BLEEDING_BONUS * numberMultiplier;
+  const directEnemyDps = (
+    expectedEnemyDmgPerTurn * incomingFactor * (1 - playerBleedingShare) +
+    (bleedingTurnDamage + savageDamage) * bleedingFactor * playerBleedingShare
+  ) / enemyAtkSec;
+  enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, peakBleedTick, occupied > 0 ? savagePeak : 0);
+  const enemyRawDps = directEnemyDps + enemyBleedDps;
   const passiveMods = snapshot.combat.passiveModifiers ?? emptyPassive();
   const reflectDps =
     enemyRawDps * ((mods.combatReflectPct + (passiveMods.reflectDamagePct ?? 0)) / 100) +
     (passiveMods.flatReflectDamage ?? 0) / enemyAtkSec;
   const summonNetDps = (loadout.summonDps ?? 0) * (1 - monsterDr / 100);
 
+  // Rend1 modifies the next two turns, separately from the target's exclusive Rend0.
+  if (rendChance > 0 && hitChance > 0) {
+    const share = 1 - (1 - rendChance) ** 2;
+    const accuracy = computeHitChance(effPlayerAcc * 1.2, targetEvasion);
+    const buffedHit = loadout.diamondLuckActive ? 1 - (1 - accuracy) ** 2 : accuracy;
+    const hitRatio = 1 + share * (buffedHit / hitChance - 1);
+    const damageRatio = (loadout.minHit + loadout.maxHit * 1.2) / (loadout.minHit + loadout.maxHit);
+    effectiveAvgDamagePerHit *= 1 - share + share * damageRatio * buffedHit / hitChance;
+    effectiveCycleSec = Math.max(0.25, effectiveCycleSec - playerAtkSec * 0.2 * share);
+    hitsPerCycle *= hitRatio;
+    firstHitsPerCycle *= hitRatio;
+  }
   const playerCyclesPerSec = Math.max(0.5, 1 - specSkipRatio) / effectiveCycleSec;
-  const attackDps = effectiveAvgDamagePerHit * playerCyclesPerSec;
-  // A bleed is cut short when the monster dies first.
-  const killSecBeforeBleed = monster.maxHitpoints / Math.max(1, attackDps + reflectDps + summonNetDps);
-  const delivered = Math.min(1, killSecBeforeBleed / BLEED_SECONDS) * (1 - monsterDr / 100);
-  const bleedDamageMult = 1 + equippedBleedGear.reduce((s, g) => s + (g.damagePct ?? 0), 0) / 100;
-  let bleedDps = 0;
-  let monsterBleedingShare = 0;
-  let rendShare = 0;
-  const addBleed = (damage: number, secondsBetweenProcs: number): number => {
-    const cycle = BLEED_SECONDS + secondsBetweenProcs;
-    bleedDps += (damage * delivered * bleedDamageMult) / cycle;
-    monsterBleedingShare = Math.min(1, monsterBleedingShare + BLEED_SECONDS / cycle);
-    return BLEED_SECONDS / cycle;
-  };
-  for (const bleed of playerBleeds) {
-    if (bleed.procChance <= 0) continue;
-    const share = addBleed(bleed.damage, effectiveCycleSec / bleed.procChance);
-    if (bleed.rend) rendShare = share;
-  }
-  // The ring bleeds an attacker for 300% of the hit it lands.
-  const reflectBleedPct = equippedBleedGear.reduce((s, g) => s + (g.reflectChancePct ?? 0), 0);
-  if (reflectBleedPct > 0 && monsterHitChance > 0) {
-    const takenPerHit = (directEnemyDps * enemyAtkSec) / monsterHitChance;
-    addBleed(3 * takenPerHit, enemyAtkSec / (monsterHitChance * (reflectBleedPct / 100)));
-  }
-  // Buffs while the monster bleeds. Sanguine Blade: +20% max hit, attack speed and accuracy. Blood Ring:
-  // +15 to the style's strength bonus (Magic: +15% damage). Max-hit gains move the average by about half.
-  const rendBuff =
-    (1 + 0.1 * rendShare) *
-    (hitChance > 0 ? Math.min(1, hitChance * (1 + 0.2 * rendShare)) / hitChance : 1) /
-    (1 - 0.2 * rendShare);
-  const strengthBonus = equippedBleedGear.reduce((s, g) => s + (g.strengthWhileBleeding ?? 0), 0);
-  let strengthGain = 0;
-  if (strengthBonus > 0 && monsterBleedingShare > 0) {
-    if (loadout.style === "magic") strengthGain = strengthBonus / 100;
-    else {
-      const levelId = loadout.style === "melee" ? "melvorD:Strength" : "melvorD:Ranged";
-      const level = snapshot.skills[levelId]?.level ?? 1;
-      const own = Object.values(loadout.slots).reduce(
-        (s, item) => s + (loadout.style === "melee" ? item.meleeStrengthBonus : item.rangedStrengthBonus),
-        0
-      );
-      strengthGain =
-        calcStdMaxHit(level, own + strengthBonus, numberMultiplier) / calcStdMaxHit(level, own, numberMultiplier) - 1;
-    }
-  }
-  const directDps = attackDps * rendBuff * (1 + (strengthGain / 2) * monsterBleedingShare);
+  const directDps = effectiveAvgDamagePerHit * playerCyclesPerSec;
+  const killSecBeforeBleed = monster.maxHitpoints / Math.max(1, directDps + reflectDps + summonNetDps);
+  const bleedDps = outgoingBleedDps(weaponBleed, 1 / playerCyclesPerSec, ringBleed, enemyAtkSec, killSecBeforeBleed);
   const grossDps = directDps + bleedDps + reflectDps + summonNetDps;
   const netDps = Math.max(grossDps * 0.2, grossDps - enemyHealPerSec);
   const respawnSec = Math.max(0.25, (snapshot.combat.monsterRespawnMs + (mods.monsterRespawnMs ?? 0)) / 1000);
@@ -1805,8 +1850,7 @@ export function evaluateDetailedMonsterFight(params: {
   const slayerXpBase = (monster.inSlayerArea ? normHp * 0.5 : 0) + (onSlayerTask ? normHp : 0);
 
   const playerCycles = activeCombatSec * playerCyclesPerSec;
-  const bleedLifestealPct =
-    (passiveMods.bleedLifestealPct ?? 0) + equippedBleedGear.reduce((s, g) => s + (g.lifestealPct ?? 0), 0);
+  const bleedLifestealPct = (passiveMods.bleedLifestealPct ?? 0) + gearBleedLifesteal;
   const lifestealHealPerSec =
     directDps * (loadout.lifestealPct / 100) +
     bleedDps * (bleedLifestealPct / 100) +
@@ -2030,6 +2074,12 @@ function paretoPruneSlot(
       out.push(pick);
     }
   }
+  for (const item of items) {
+    if (!seen.has(item.id) && hasBleedEffect(item)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
   return out;
 }
 
@@ -2136,9 +2186,19 @@ export function evaluateBestMonsterFight(params: {
   }
 
   // Pareto-pruned 1-pass coordinate descent over key gear slots to optimize real TTK + idle safety.
-  if (snapshot.combatCatalog && (!res.isIdleSafe || monster.isBoss || monster.combatLevel >= 100)) {
+  if (snapshot.combatCatalog) {
     const idx = getCombatIndex(snapshot, preferredStyle);
     const slotMap = progressionMode === "milestone" ? idx.eligibleMilestoneBySlot : idx.eligibleOwnedBySlot;
+    const bleedOnly = res.isIdleSafe && !monster.isBoss && monster.combatLevel < 100;
+    // Keep the quick path for easy fights unless a weapon or reflected bleed can change TTK.
+    if (
+      bleedOnly &&
+      !slotMap.get("melvorD:Weapon")?.some((it) => it.attackType === preferredStyle && hasBleedEffect(it)) &&
+      !slotMap.get("melvorD:Ring")?.some(hasBleedEffect)
+    ) {
+      fightCache.set(fightKey, res);
+      return res;
+    }
     const lvl = (id: string): number => effectiveOverrides?.[id] ?? snapshot.skills[id]?.level ?? 1;
     const flatHidden = mods.flatHiddenSkillLevel ?? {};
     const effLevels: Record<string, number> = {
@@ -2169,7 +2229,12 @@ export function evaluateBestMonsterFight(params: {
             "melvorD:Ring",
             "melvorD:Cape",
           ]
-        : ["melvorD:Weapon", "melvorD:Shield", "melvorD:Amulet", "melvorD:Ring"];
+        : bleedOnly
+          ? ["melvorD:Weapon", "melvorD:Ring"]
+          : ["melvorD:Weapon", "melvorD:Shield", "melvorD:Amulet", "melvorD:Ring"];
+    if (!bleedOnly && monster.specialAttacks?.some((spec) => BLEED_ATTACKS[spec.id ?? ""])) {
+      optSlots.push("melvorD:Gloves");
+    }
     let slotCache = PRUNED_SLOT_CACHE.get(snapshot);
     if (!slotCache) {
       slotCache = new Map();
@@ -2191,7 +2256,8 @@ export function evaluateBestMonsterFight(params: {
         slotCache.set(pKey, pruned);
       }
       for (const candItem of pruned) {
-        if (curSlots[slotId]?.id === candItem.id) continue;
+        if (curSlots[slotId]?.id === candItem.id || curSlots["melvorD:Passive"]?.id === candItem.id) continue;
+        if (bleedOnly && !hasBleedEffect(candItem)) continue;
         if (slotId === "melvorD:Weapon" && candItem.is2H && reqSlot === "melvorD:Shield" && !res.loadout.hasSlayerBypass) continue;
         const nextSlots = { ...curSlots, [slotId]: candItem };
         if (slotId === "melvorD:Weapon" && candItem.is2H) delete nextSlots["melvorD:Shield"];

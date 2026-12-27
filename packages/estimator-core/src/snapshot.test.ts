@@ -651,6 +651,46 @@ describe("snapshot", () => {
     expect(captureCompletionSnapshot(game as unknown as Game).combat.passiveModifiers?.damageReductionPct).toBe(4);
   });
 
+  it.each([true, false])("removes the live Shell set condition only while bleeding (%s)", (bleeding) => {
+    const shell = {
+      modifiers: [
+        { modifier: { id: "melvorD:flatResistance" }, damageType: { id: "melvorD:Normal" }, value: 5 },
+        { modifier: { id: "melvorD:evasion" }, value: 30 },
+      ],
+    };
+    const snap = captureCompletionSnapshot({
+      combat: {
+        activeConditionalModifiers: new Map([[shell, { isActive: bleeding, mult: 1 }]]),
+        player: { activeItemSynergies: new Set([{ conditionalModifiers: [shell] }]) },
+      },
+      modifiers: { flatResistance: bleeding ? 12 : 7, evasion: bleeding ? 39 : 9 },
+    } as unknown as Game);
+    expect(snap.combat.passiveModifiers).toMatchObject({ damageReductionPct: 7, evasionPct: 9 });
+  });
+
+  it("retains active Wolf + Unicorn lifesteal without carrying over worn bleed gear into base-game loadouts", () => {
+    const bleed = (value: number) => ({ modifier: { id: "melvorD:bleedLifesteal" }, value });
+    const normal = { modifiers: [bleed(100)] };
+    const crown = { namespace: "melvorF", id: "melvorF:Elder_Crown", conditionalModifiers: [normal] };
+    const ring = { namespace: "melvorTotH", id: "melvorTotH:Blood_Ring", modifiers: [bleed(25)] };
+    const shield = { namespace: "melvorAoD", id: "melvorAoD:Darksteel_Shield" };
+    const allObjects = [crown, ring, shield];
+    const snap = captureCompletionSnapshot({
+      items: { allObjects, equipment: { allObjects } },
+      combat: {
+        activeConditionalModifiers: new Map([[normal, { isActive: true, mult: 1 }]]),
+        player: {
+          equipment: { equippedArray: [{ item: crown }, { item: ring, providesStats: false }, { item: shield }] },
+          activeSummoningSynergy: { summons: [{ id: "melvorF:Wolf" }, { id: "melvorF:Unicorn" }], modifiers: [bleed(50)] },
+        },
+      },
+      modifiers: { bleedLifesteal: 175 },
+    } as unknown as Game);
+    expect(snap.combat.passiveModifiers?.bleedLifestealPct).toBe(50);
+    expect(snap.combatCatalog?.ownedEquipmentIds).toEqual([crown.id]);
+    expect(Object.keys(snap.combatCatalog!.equipment)).toEqual([crown.id]);
+  });
+
   it("subtracts reconstructed gear bonuses once without inventing fight conditions for saves", () => {
     const snap = captureCompletionSnapshot({
       combat: {

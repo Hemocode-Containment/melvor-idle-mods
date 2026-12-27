@@ -470,6 +470,34 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(snap.combat.passiveModifiers?.slayerCoinLifestealPct).toBe(50);
   });
 
+  it("keeps only unlocked Wolf + Unicorn bleed lifesteal when changing gear, including the Passive slot", () => {
+    const capture = (wolfMarks: number) => buildSnapshotFromSave(createSyntheticParsedSave({
+      activeNamespaces: ["melvorD", "melvorF", "melvorTotH", "melvorAoD"],
+      dungeonCompletions: { "melvorF:Into_the_Mist": 1 },
+      equipment: [
+        { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Wolf" },
+        { slot: "melvorD:Summon2", item: "melvorF:Summoning_Familiar_Unicorn" },
+        { slot: "melvorD:Passive", item: "melvorF:Elder_Crown" },
+        { slot: "melvorD:Ring", item: "melvorTotH:Blood_Ring" },
+        { slot: "melvorD:Shield", item: "melvorAoD:Darksteel_Shield" },
+      ],
+      skills: {
+        "melvorD:Summoning": {
+          xp: 3_000_000,
+          unlocked: true,
+          skillSpecific: { marksUnlocked: { "melvorF:Wolf": wolfMarks, "melvorF:Unicorn": 6 } },
+        },
+      },
+    }), catalog);
+
+    expect(capture(30).combat.passiveModifiers?.bleedLifestealPct).toBe(0);
+    const unlocked = capture(31);
+    expect(unlocked.combat.passiveModifiers?.bleedLifestealPct).toBe(50);
+    expect(unlocked.combatCatalog?.ownedEquipmentIds).toContain("melvorF:Elder_Crown");
+    expect(unlocked.combatCatalog?.equipment["melvorTotH:Blood_Ring"]).toBeUndefined();
+    expect(unlocked.combatCatalog?.equipment["melvorAoD:Darksteel_Shield"]).toBeUndefined();
+  });
+
   it("keeps Wolf lifesteal but pays Slayer Coins only once the Cyclops synergy unlocks", () => {
     const capture = (wolfMarks: number) => {
       const save = createSyntheticParsedSave({
