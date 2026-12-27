@@ -1697,7 +1697,7 @@ export function evaluateDetailedMonsterFight(params: {
       if (poisonPerHit > 0) poisonChance += prob * (1 - (1 - effHitP * poisonPerHit) ** sp.attackCount);
       weightedSpecHits += prob * effHitP * sp.attackCount;
       weightedSpecFirstHits += prob * (1 - (1 - effHitP) ** sp.attackCount);
-      let turnPeak = 0;
+      let maxRawStrike = 0;
       let specAvgDmg = 0;
       for (let i = 0; i < sp.attackCount; i += 1) {
         const d = sp.damageEntries[Math.min(i, Math.max(0, sp.damageEntries.length - 1))];
@@ -1719,13 +1719,14 @@ export function evaluateDetailedMonsterFight(params: {
           hitMax = monster.maxHit * (d.maxPct / 100);
           hitAvg = d.roll ? (monsterMinHit * d.minPct + monster.maxHit * d.maxPct) / 200 : hitMax;
         }
-        turnPeak = Math.max(turnPeak, Math.floor(hitMax * stunMult * specDb * incomingFactor));
+        maxRawStrike = Math.max(maxRawStrike, hitMax);
         if (i === 0 && reflectChance) {
           const low = !d ? monsterMinHit : d.roll ? Math.floor(monsterMinHit * d.minPct / 100) : Math.floor(hitMax);
           firstHitBleed(prob * effHitP, low, Math.floor(hitMax), specDb);
         }
         specAvgDmg += hitAvg * specDb;
       }
+      const turnPeak = Math.floor(maxRawStrike * stunMult * specDb * incomingFactor);
       enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, turnPeak);
       const expectedActualDmg = prob * effHitP * specAvgDmg * incomingFactor;
       weightedSpecDmg += prob * effHitP * specAvgDmg;
@@ -1746,7 +1747,8 @@ export function evaluateDetailedMonsterFight(params: {
       }
       if (sp.id === "melvorF:SavageSpike") {
         savageSpikeChance = prob * bleedingHitP;
-        savagePeak = Math.floor((specAvgDmg + SAVAGE_SPIKE_BLEEDING_BONUS * numberMultiplier) * stunMult * bleedingFactor);
+        const bleedingStrike = maxRawStrike + SAVAGE_SPIKE_BLEEDING_BONUS * numberMultiplier;
+        savagePeak = Math.max(savagePeak, Math.floor(bleedingStrike * stunMult * specDb * bleedingFactor));
       }
       if (sp.lifestealPct > 0) {
         healHpSum += expectedActualDmg * (sp.lifestealPct / 100);

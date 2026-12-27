@@ -813,6 +813,34 @@ describe("combat-sim", () => {
       expect(fight().enemyMaxHitAfterDr).toBe(45);
     });
 
+    it("checks Auto Eat against the maximum rolled Savage Spike plus the bleed bonus", () => {
+      const { snapshot, monster, attack, loadout, equip, fight } = setup();
+      snapshot.combat.maxHitpoints = 1000;
+      snapshot.combat.autoEatThresholdPct = 35;
+      loadout.flatMaxHitpoints = 0;
+      loadout.maxHitpointsPct = 0;
+      loadout.dragonBreathReductionPct = 20;
+      equip("melvorD:Gloves", "melvorF:Spiked_Shell_Gloves");
+      equip("melvorD:Ring", "melvorF:Spiked_Shell_Ring");
+      monster.minHit = 45;
+      monster.maxHit = 215;
+      monster.specialAttacks = [
+        {
+          ...attack("melvorF:SavageSpike", 50),
+          isDragonbreath: true,
+          damageEntries: [{ kind: "Normal", minPct: 100, maxPct: 100, fixedValue: 0, roll: true, character: "Attacker" }],
+        },
+        { ...attack("melvorF:Cleave", 50), stunChance: 100, stunTurns: 1 },
+      ];
+      // floor((215 + 180) × 1.3 × 0.8 × 0.95) = 390. Using the mean roll of 130 gives only 306.
+      expect(fight()).toMatchObject({ enemyMaxHitAfterDr: 390, autoEatThresholdHp: 350, isIdleSafe: false });
+      snapshot.combat.autoEatThresholdPct = 39;
+      expect(fight()).toMatchObject({ autoEatThresholdHp: 390, isIdleSafe: true });
+      snapshot.combat.autoEatThresholdPct = 35;
+      monster.specialAttacks[1]!.id = "plain";
+      expect(fight()).toMatchObject({ enemyMaxHitAfterDr: 279, isIdleSafe: true });
+    });
+
     it("includes the conditional Savage Spike bonus but not two separately timed strikes in one hit", () => {
       const { monster, attack, fight } = setup();
       const fixed = (id: string, chance: number, fixedValue: number) => ({
