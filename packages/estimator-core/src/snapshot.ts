@@ -262,6 +262,24 @@ function baseIntervalForLive(act: Record<string, unknown>, fallbackSkillBase = 0
   return Math.max(0, own > 0 ? own : fallbackSkillBase);
 }
 
+/** GP bonuses from current gear, pets and other live modifiers for one Agility obstacle. */
+function readAgilityGpBonuses(
+  skill: AnySkill,
+  action: unknown,
+  gameObj: Game | undefined
+): Pick<MasteryActionSnapshot, "agilityGpGainPct" | "agilityFlatGp"> {
+  const gp = gameObj?.gp as unknown as { modQuery?: unknown } | undefined;
+  const mods = gameObj?.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
+  const agility = skill as unknown as { getCurrencyModifierQuery?: (currency: unknown, action: unknown) => unknown };
+  if (!gp?.modQuery || typeof mods?.getValue !== "function" || !agility.getCurrencyModifierQuery) return {};
+  const query = agility.getCurrencyModifierQuery(gp, action);
+  const read = (id: string, q: unknown): number => num(safeCall(() => mods.getValue!(id, q), 0), 0);
+  return {
+    agilityGpGainPct: read("melvorD:currencyGain", query) - read("melvorD:currencyGain", gp.modQuery),
+    agilityFlatGp: read("melvorD:flatCurrencyGain", query),
+  };
+}
+
 /** GP bonuses from current gear, pets and other live modifiers for one Thieving NPC. */
 function readThievingGpBonuses(
   skill: AnySkill,
@@ -438,6 +456,7 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
       potionIds: potionIds && potionIds.length > 0 ? potionIds : undefined,
       ...(typeof maxCurrencyGp === "number" ? { maxCurrencyGp } : {}),
       ...(skill.id === "melvorD:Thieving" ? readThievingGpBonuses(skill, raw, gameObj) : {}),
+      ...(skill.id === "melvorD:Agility" ? readAgilityGpBonuses(skill, raw, gameObj) : {}),
       ...(typeof expectedLootGp === "number" ? { expectedLootGp } : {}),
       ...(typeof act.giveGems === "boolean" ? { giveGems: act.giveGems } : {}),
       ...(typeof healsFor === "number" ? { healsFor } : {}),

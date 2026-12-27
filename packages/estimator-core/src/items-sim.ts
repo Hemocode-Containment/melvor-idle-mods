@@ -4,6 +4,7 @@ import {
   evaluateDetailedDungeonClear,
 } from "./combat-sim.ts";
 import type { CombatGrindCredit } from "./combat-sim.ts";
+import { agilityCourseRate } from "./agility.ts";
 import { effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import {
@@ -15,7 +16,7 @@ import {
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
   sumRngHours,
-  thievingGpFallbackGp,
+  thievingGpPerSuccess,
 } from "./rates.ts";
 import type {
   BaseItemSnapshot,
@@ -272,14 +273,7 @@ export function estimateDynamicGpEconomy(params: {
         npcPerception: act.perception ?? DEFAULT_THIEVING_PERCEPTION,
         stunAvoidancePct: stunAvoidPct,
       });
-      // Exact uniform mean GP drop (1..maxCurrencyGp => ~0.5 * max) + NPC sellable loot.
-      // A minimum-roll bonus raises the low end of 1..max; flat GP then adds, before GP%.
-      const flatGp = act.thievingFlatGp ?? 0;
-      const rolledGp =
-        act.maxCurrencyGp !== undefined
-          ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
-          : act.expectedLootGp !== undefined ? 0 : thievingGpFallbackGp(act.levelReq);
-      const currencyGp = rolledGp + flatGp;
+      const currencyGp = thievingGpPerSuccess(act);
       // The synergies equip the Leprechaun, whose flat GP is already counted if it is worn now.
       const leprechaunGp = snapshot.leprechaunEquipped ? 0 : 50;
       const lootGp = act.expectedLootGp ?? 0;
@@ -459,43 +453,9 @@ export function estimateDynamicGpEconomy(params: {
   }
 
   // 4. Agility passive/active course GP.
-  const agil = snapshot.skills["melvorD:Agility"];
-  if (agil && skLvl("melvorD:Agility") >= (owned ? 1 : 70)) {
-    const agilLvl = skLvl("melvorD:Agility");
-    const intScale = Math.max(
-      0.25,
-      1 + (agil.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Agility"] ?? 0)) / 100
-    );
-    let agilRate = 0;
-    const obsList = snapshot.agilityCatalog?.obstacles ?? [];
-    if (obsList.length > 0) {
-      let totalGp = 0;
-      let totalSec = 0;
-      if (owned) {
-        const builtSet = new Set(snapshot.agilityBuiltObstacleIds ?? []);
-        for (const o of obsList) {
-          if (!builtSet.has(o.id)) continue;
-          totalGp += o.gpReward;
-          totalSec += (o.baseIntervalMs / 1000) * intScale;
-        }
-      } else {
-        const byCat = new Map<number, { gp: number; sec: number; score: number }>();
-        for (const o of obsList) {
-          if (o.level > agilLvl) continue;
-          const sec = Math.max(0.25, (o.baseIntervalMs / 1000) * intScale);
-          const sc = o.gpReward / sec;
-          const prev = byCat.get(o.category);
-          if (!prev || sc > prev.score) byCat.set(o.category, { gp: o.gpReward, sec, score: sc });
-        }
-        for (const v of byCat.values()) {
-          totalGp += v.gp;
-          totalSec += v.sec;
-        }
-      }
-      if (totalSec > 0 && totalGp > 0) {
-        agilRate = (totalGp / totalSec) * 3600 * currencyMult(mods.agilityGpGainPct);
-      }
-    }
+  const agilLvl = skLvl("melvorD:Agility");
+  if (agilLvl >= (owned ? 1 : 70)) {
+    let agilRate = agilityCourseRate(snapshot, mods, owned ? { kind: "built" } : { kind: "gp", level: agilLvl });
     if (agilRate <= 0 && !owned) {
       agilRate = 1_500_000 * currencyMult(mods.agilityGpGainPct);
     }

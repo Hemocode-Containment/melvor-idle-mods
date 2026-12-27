@@ -326,6 +326,54 @@ describe("items-sim", () => {
     expect(boostedHours).toBeLessThan(baseHours);
   });
 
+  describe("Agility course GP", () => {
+    function course(secondCategory: number) {
+      const skill = makeSkill("melvorD:Agility", "Agility", 99, 13_500_000);
+      skill.intervalModPct = -10;
+      skill.flatIntervalModMs = -100;
+      const obstacles = [
+        { id: "melvorF:CargoNet", name: "Cargo Net", category: 0, baseIntervalMs: 3000 },
+        { id: "melvorF:RopeSwing", name: "Rope Swing", category: secondCategory, baseIntervalMs: 4000 },
+      ].map((o) => ({
+        ...o, level: 1, baseXp: 10, gpReward: 4625, liveGpCost: 0, liveItemCosts: [], modifiers: [],
+      }));
+      skill.masteryActions = obstacles.map((o) => ({
+        id: o.id, name: o.name, levelReq: 1, masteryLevel: 99, masteryXp: 14_000_000,
+        baseIntervalMs: o.baseIntervalMs, baseXp: o.baseXp, productQty: 1, inputs: [],
+        currentIntervalMs: o.id === "melvorF:CargoNet" ? 1450 : 400,
+      }));
+      return makeSnapshot({}, {
+        skills: { [skill.id]: skill },
+        agilityCatalog: { obstacles, pillars: [] },
+        agilityBuiltObstacleIds: secondCategory === 1 ? obstacles.map((o) => o.id) : [obstacles[0]!.id],
+      });
+    }
+
+    it("applies only new interval changes to each built obstacle's captured time", () => {
+      const snapshot = course(1);
+      const mods = emptySimModifiers();
+      const owned = estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "owned" });
+      expect(owned.bestMethodName).toBe("Agility Course");
+      // 9250 GP per 1450 + 400 ms; the live skill modifiers are already included.
+      expect(owned.activeGpPerHour).toBeCloseTo(18_000_000);
+
+      mods.globalIntervalPct = -5;
+      mods.skillIntervalBonusPct["melvorD:Agility"] = -15;
+      mods.skillFlatIntervalMs["melvorD:Agility"] = -125;
+      const adjusted = estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "owned" });
+      // 1035 ms rounds down to 1000 ms; 195 ms hits the 250 ms minimum.
+      expect(adjusted.activeGpPerHour).toBeCloseTo(26_640_000);
+    });
+
+    it("chooses the faster effective obstacle per category for milestone GP", () => {
+      const snapshot = course(0);
+      const projected = estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "milestone" });
+      expect(projected.bestMethodName).toBe("Agility Course");
+      // Rope Swing has the longer base interval but earns 4625 GP every 400 ms.
+      expect(projected.activeGpPerHour).toBeCloseTo(41_625_000);
+    });
+  });
+
   it("simulates live Dragon Javelin, Fishing, Agility, and Township Town Hall GP rates", () => {
     const snap = makeSnapshot(
       {

@@ -8,6 +8,7 @@ import {
   simulateCombatCompletion,
 } from "./combat-sim.ts";
 import type { CombatCompletionSimulation, CombatGrindCredit } from "./combat-sim.ts";
+import { agilityCourseRate } from "./agility.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
 import { simulateFarmingLeveling, simulateTownshipProgression } from "./farming-township-sim.ts";
@@ -21,7 +22,7 @@ import {
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
-  thievingGpFallbackGp,
+  thievingGpPerSuccess,
   modifyXp,
   sumRngHours,
   xpForLevel,
@@ -169,26 +170,7 @@ function estimateSingleNonCombatSkillHours(
         : 1;
     let xpPerHour = 0;
     if (skill.id === "melvorD:Agility" && snapshot.agilityCatalog && snapshot.agilityCatalog.obstacles.length > 0) {
-      // Agility runs a sequential multi-obstacle course (1 best unlocked obstacle per slot 0..9).
-      const bestBySlot = new Map<number, { xp: number; sec: number }>();
-      const intScale = Math.max(
-        0.25,
-        1 + (skill.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Agility"] ?? 0)) / 100
-      );
-      for (const o of snapshot.agilityCatalog.obstacles) {
-        if (o.level > midLevel) continue;
-        const sec = Math.max(0.25, (o.baseIntervalMs * intScale + skill.flatIntervalModMs + (mods.skillFlatIntervalMs["melvorD:Agility"] ?? 0)) / 1000);
-        const xp = Math.max(1, modifyXp(o.baseXp, xpPct, snapshot.globalModifiers.halveSkillXp));
-        const prev = bestBySlot.get(o.category);
-        if (!prev || xp / sec > prev.xp / prev.sec) bestBySlot.set(o.category, { xp, sec });
-      }
-      let courseXp = 0;
-      let courseSec = 0;
-      for (const v of bestBySlot.values()) {
-        courseXp += v.xp;
-        courseSec += v.sec;
-      }
-      if (courseSec > 0) xpPerHour = (courseXp * 3600) / courseSec;
+      xpPerHour = agilityCourseRate(snapshot, mods, { kind: "xp", level: midLevel, xpPct });
     } else if (treeLimit >= 2) {
       // Multi-tree cutting (live game source): every action yields one cut from EACH active tree
       // at the slowest tree's interval, so the best active set anchors the shared cycle and the
@@ -380,11 +362,10 @@ interface DoublingEconomyIndex {
   consumedItemIds: Set<string>;
   consumersByItem: Map<string, Set<string>>;
   thievingByNpcName: Map<string, ThievingNpcLootProfile>;
-  thievingCurrencyGpByActionId: Map<string, number>;
+  thievingCurrencyByActionId: Map<string, { gpPerSuccess: number; gpGainPct: number }>;
   surplusActionMeta: Map<string, { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }>;
   miningNoGemsActionIds: Set<string>;
   avgGemSellGp: number;
-  agilityBaseGpPerHour: number;
   combatBaseGpPerHour: number;
 }
 
@@ -430,14 +411,12 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     }
   }
 
-  const thievingCurrencyGpByActionId = new Map<string, number>();
+  const thievingCurrencyByActionId = new Map<string, { gpPerSuccess: number; gpGainPct: number }>();
   for (const act of snapshot.skills["melvorD:Thieving"]?.masteryActions ?? []) {
-    // What a GP% bonus multiplies: the roll (raised by any minimum-roll bonus) plus flat GP.
-    const rolledGp =
-      act.maxCurrencyGp !== undefined
-        ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
-        : thievingGpFallbackGp(act.levelReq);
-    thievingCurrencyGpByActionId.set(act.id, rolledGp + (act.thievingFlatGp ?? 0));
+    thievingCurrencyByActionId.set(act.id, {
+      gpPerSuccess: thievingGpPerSuccess(act),
+      gpGainPct: act.thievingGpGainPct ?? 0,
+    });
   }
 
   const surplusActionMeta = new Map<
@@ -476,37 +455,6 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
       ? gemWeights.reduce((s, w) => s + (w.weight / Math.max(1, w.totalWeight)) * (snapshot.items[w.itemId]?.sellsForGp ?? 350), 0)
       : 353.75;
 
-  let agilityBaseGpPerHour = 1_500_000;
-  const obsList = snapshot.agilityCatalog?.obstacles ?? [];
-  if (obsList.length > 0) {
-    const builtSet = new Set(snapshot.agilityBuiltObstacleIds ?? []);
-    let gpSum = 0;
-    let secSum = 0;
-    if (builtSet.size > 0) {
-      for (const o of obsList) {
-        if (!builtSet.has(o.id)) continue;
-        gpSum += o.gpReward;
-        secSum += o.baseIntervalMs / 1000;
-      }
-    } else {
-      const byCat = new Map<number, { gp: number; sec: number; count: number }>();
-      for (const o of obsList) {
-        const cur = byCat.get(o.category) ?? { gp: 0, sec: 0, count: 0 };
-        cur.gp += o.gpReward;
-        cur.sec += o.baseIntervalMs / 1000;
-        cur.count += 1;
-        byCat.set(o.category, cur);
-      }
-      for (const c of byCat.values()) {
-        gpSum += c.gp / Math.max(1, c.count);
-        secSum += c.sec / Math.max(1, c.count);
-      }
-    }
-    if (secSum > 0 && gpSum > 0) {
-      agilityBaseGpPerHour = (gpSum / secSum) * 3600;
-    }
-  }
-
   let combatBaseGpPerHour = 0;
   let monsterSampleCount = 0;
   for (const m of Object.values(snapshot.monsters)) {
@@ -527,11 +475,10 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     consumedItemIds,
     consumersByItem,
     thievingByNpcName,
-    thievingCurrencyGpByActionId,
+    thievingCurrencyByActionId,
     surplusActionMeta,
     miningNoGemsActionIds,
     avgGemSellGp,
-    agilityBaseGpPerHour,
     combatBaseGpPerHour,
   };
   DOUBLING_ECONOMY_CACHE.set(snapshot, index);
@@ -584,9 +531,12 @@ function computePassiveDoublingCredits(params: {
     let rawSupplySaved = 0;
     for (const step of thievRes.plan.steps) {
       if (step.actionsCount <= 0) continue;
-      if (mods.thievingGpGainPct > 0) {
-        const baseNpcGp = idx.thievingCurrencyGpByActionId.get(step.actionId) ?? 500;
-        passiveGpEarned += step.actionsCount * baseNpcGp * (mods.thievingGpGainPct / 100);
+      // Every success while training pays pickpocketed GP, which item doubling never touches.
+      const currency = idx.thievingCurrencyByActionId.get(step.actionId);
+      if (currency) {
+        const gainPct =
+          snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.thievingGpGainPct + currency.gpGainPct;
+        passiveGpEarned += step.actionsCount * currency.gpPerSuccess * Math.max(0.25, 1 + gainPct / 100);
       }
       const npcProfile = idx.thievingByNpcName.get(step.actionName);
       if (!npcProfile) continue;
@@ -629,8 +579,10 @@ function computePassiveDoublingCredits(params: {
   }
 
   // 2b. Agility GP, combat GP, Mining gems, and Firemaking diamonds from Astrology slots.
-  if (mods.agilityGpGainPct > 0) {
-    passiveGpEarned += (skillHoursMap["melvorD:Agility"] ?? 0) * idx.agilityBaseGpPerHour * (mods.agilityGpGainPct / 100);
+  // Laps of the built course pay GP while Agility trains; nothing is assumed for an unbuilt course.
+  const agilityHours = skillHoursMap["melvorD:Agility"] ?? 0;
+  if (agilityHours > 0) {
+    passiveGpEarned += agilityHours * agilityCourseRate(snapshot, mods, { kind: "built" });
   }
   if (mods.combatGpGainPct > 0) {
     passiveGpEarned += (combatSkillHours + monstersHours) * idx.combatBaseGpPerHour * (mods.combatGpGainPct / 100);

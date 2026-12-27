@@ -1766,11 +1766,69 @@ describe("planner", () => {
     }
   });
 
-  it("credits bonus pickpocketed GP on flat and minimum-roll GP without item doubling", () => {
+  it("credits only built Agility laps, timing each obstacle without reapplying live bonuses", () => {
+    const skillId = "melvorD:Agility";
+    const estimate = (built: boolean, agilityGpGainPct = 0) => {
+      const snap = makeBaseSnapshot({ gp: 0 });
+      const net = {
+        id: "melvorF:CargoNet",
+        name: "Cargo Net",
+        category: 0,
+        level: 1,
+        gpReward: 1,
+        baseIntervalMs: 700,
+        baseXp: 10,
+        liveGpCost: 0,
+        liveItemCosts: [],
+        modifiers: [],
+      };
+      const climb = { ...net, id: "melvorF:TreeClimb", name: "Tree Climb", category: 1, baseIntervalMs: 3000 };
+      snap.agilityCatalog = { obstacles: [net, climb], pillars: [] };
+      snap.agilityBuiltObstacleIds = built ? [net.id, climb.id] : [];
+      snap.skills[skillId] = {
+        ...snap.skills["melvorD:Firemaking"]!,
+        id: skillId,
+        name: "Agility",
+        level: 98,
+        xp: xpForLevel(98),
+        intervalModPct: -10,
+        flatIntervalModMs: -200,
+        masteryActions: [
+          {
+            id: climb.id,
+            name: climb.name,
+            levelReq: climb.level,
+            masteryLevel: 99,
+            masteryXp: xpForLevel(99),
+            baseIntervalMs: climb.baseIntervalMs,
+            currentIntervalMs: 1250,
+            baseXp: climb.baseXp,
+            productQty: 1,
+            inputs: [],
+          },
+        ],
+      };
+      const mods = { ...emptySimModifiers(), agilityGpGainPct };
+      mods.skillIntervalBonusPct[skillId] = -10;
+      mods.skillFlatIntervalMs[skillId] = -200;
+      return evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods).reuseContext;
+    };
+    const unbuilt = estimate(false);
+    const deficit = unbuilt.gpEconomy.netGpToFarm;
+    // Net: 700 × 0.8 − 400 clamps to 250 ms. Captured climb: 1250 × 0.9 − 200 ticks down to 900 ms.
+    const laps = (xpForLevel(99) - xpForLevel(98)) / 20;
+    expect(unbuilt.baselineSkillBySkill[skillId]).toBeCloseTo(laps * (250 + 900) / 3_600_000, 6);
+    const credit = laps * 2;
+    expect(deficit - estimate(true).gpEconomy.netGpToFarm).toBeCloseTo(credit);
+    expect(deficit - estimate(true, 100).gpEconomy.netGpToFarm).toBeCloseTo(credit * 2);
+    expect(estimate(false, 100).gpEconomy.netGpToFarm).toBeCloseTo(deficit);
+  });
+
+  it("credits base and bonus pickpocketed GP without item doubling", () => {
     const deficit = (
       thievingGpGainPct: number,
       doublingPct: number,
-      bonuses: { thievingFlatGp?: number; thievingMinGpPct?: number } = {}
+      bonuses: { maxCurrencyGp?: number; thievingFlatGp?: number; thievingMinGpPct?: number } = {}
     ) => {
       const snap = makeBaseSnapshot({ gp: 0 });
       snap.skills["melvorD:Thieving"] = {
@@ -1803,9 +1861,15 @@ describe("planner", () => {
     };
     expect(deficit(100, 0)).toBeLessThan(deficit(0, 0));
     expect(deficit(100, 100)).toBeCloseTo(deficit(100, 0));
-    // Mean 50 unaided; 60 rolled + 100 flat with both bonuses.
-    const bonuses = { thievingFlatGp: 100, thievingMinGpPct: 20 };
-    expect(deficit(0, 0, bonuses) - deficit(100, 0, bonuses)).toBeCloseTo((deficit(0, 0) - deficit(100, 0)) * 3.2);
+    // Base GP is credited with no bonus at all, and +100% adds exactly that much again.
+    expect(deficit(0, 0, { maxCurrencyGp: 0 }) - deficit(0, 0)).toBeGreaterThan(0);
+    expect(deficit(0, 0, { maxCurrencyGp: 0 }) - deficit(0, 0)).toBeCloseTo(deficit(0, 0) - deficit(100, 0));
+    // Mean 5 unaided; 6 rolled + 10 flat with both bonuses. Kept small so the deficit never clamps to zero.
+    const small = { maxCurrencyGp: 10 };
+    const boosted = { ...small, thievingFlatGp: 10, thievingMinGpPct: 20 };
+    expect(deficit(0, 0, boosted) - deficit(100, 0, boosted)).toBeCloseTo(
+      (deficit(0, 0, small) - deficit(100, 0, small)) * 3.2
+    );
   });
 
   it("avoids phantom passive-GP double subtraction under reuse and notes Stardust surplus on Secret Stardust Potion", () => {
