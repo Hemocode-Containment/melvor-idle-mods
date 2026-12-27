@@ -744,6 +744,38 @@ describe("combat-sim", () => {
     expect(magic.runesPerCast.map((r) => r.itemId)).toEqual(["melvorD:Blood_Rune"]);
   });
 
+  it("combines Knight's Defender and necklace resistance before clamping", () => {
+    const snapshot = makeCombatSnapshot();
+    const catalog = snapshot.combatCatalog!;
+    const shield = makeGear("melvorF:Knights_Defender", "melvorD:Shield");
+    const necklace = makeGear("melvorF:Gold_Sapphire_Necklace", "melvorD:Amulet");
+    catalog.equipment[shield.id] = shield;
+    catalog.equipment[necklace.id] = necklace;
+    catalog.ownedEquipmentIds = ["melvorD:Rune_Dagger", shield.id, necklace.id];
+    const monster = snapshot.monsters["melvorF:Aeris"]!;
+    const mods = emptySimModifiers();
+    const loadout = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    expect(loadout.slots["melvorD:Shield"]?.id).toBe(shield.id);
+    expect(loadout.slots["melvorD:Amulet"]?.id).toBe(necklace.id);
+    expect(evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods }).coinEvents.playerDrPct).toBe(0);
+  });
+
+  it("does not count a melee-vs-ranged necklace against a random enemy's lethal Magic hit", () => {
+    const snapshot = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = {
+      ...base, damageReductionPct: 41, flatMaxHitpoints: 0, maxHitpointsPct: 0,
+      slots: { ...base.slots, "melvorD:Amulet": makeGear("melvorF:Gold_Sapphire_Necklace", "melvorD:Amulet", {}) },
+    };
+    snapshot.combat.autoEatThresholdPct = 40;
+    const monster = { ...snapshot.monsters["melvorF:Aeris"]!, attackType: "random" as const };
+    const fight = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods, maxHpOverride: 1150 });
+    // 600 × 1.1 × (1 − floor(41 × 0.75) / 100) = 462, just above the 460 threshold.
+    expect(fight.enemyMaxHitAfterDr).toBe(462);
+    expect(fight.isIdleSafe).toBe(false);
+  });
+
   it("evaluates enemy specials, Dragonbreath defense, and exact Melvor damage-to-XP ratios", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();

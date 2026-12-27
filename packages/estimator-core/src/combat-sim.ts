@@ -1015,7 +1015,6 @@ function assembleLoadoutStats(params: {
   const flatMeleeStr = mods.flatMeleeStrengthBonus ?? 0;
   const flatRangedStr = mods.flatRangedStrengthBonus ?? 0;
   const flatMagicDmg = mods.flatMagicDamageBonus ?? 0;
-  const drCap = snapshot.combat.damageReductionCapPct ?? NORMAL_RESISTANCE_CAP_PCT;
   const alreadyHasBypass =
     passive.hasSlayerBypass ||
     mods.hasSlayerBypass ||
@@ -1262,19 +1261,15 @@ function assembleLoadoutStats(params: {
       evMult(baseEvPct + passive.magicEvasionPct + sumEq((s) => s.magicEvasionPct ?? 0) + sumPray((p) => p.magicEvasionPct))
   );
 
-  const drPct = Math.max(
-    0,
-    Math.min(
-      drCap,
-      passive.damageReductionPct +
-        (mods.damageReductionPct ?? 0) +
-        synDrPct +
-        drPotionPct +
-        summonDrPct +
-        sumEq((s) => s.damageReductionPct) +
-        sumPray((p) => p.damageReductionPct)
-    )
-  );
+  // Keep penalties signed until the fight adds matchup bonuses and applies the triangle and cap.
+  const drPct =
+    passive.damageReductionPct +
+    (mods.damageReductionPct ?? 0) +
+    synDrPct +
+    drPotionPct +
+    summonDrPct +
+    sumEq((s) => s.damageReductionPct) +
+    sumPray((p) => p.damageReductionPct);
   const protectPrayer = prayers.find((p) => p.protectFromStyle !== undefined);
   const maxHitpointsPct =
     (passive.maxHitpointsPct ?? 0) + sumEq((s) => s.maxHitpointsPct ?? 0) + sumPray((p) => p.maxHitpointsPct ?? 0);
@@ -1525,34 +1520,32 @@ export function evaluateDetailedMonsterFight(params: {
     effectiveAvgDamagePerHit = Math.max(1, hitChance * afterMods * loadout.specialDamageMultiplier);
   }
 
-  // Incoming combat triangle & DR (worst-case across styles when monster attacks randomly).
-  const incomingTri =
-    monster.attackType === "random"
-      ? Math.max(
-          resolveTriangleDamage(snapshot, "melee", loadout.style),
-          resolveTriangleDamage(snapshot, "ranged", loadout.style),
-          resolveTriangleDamage(snapshot, "magic", loadout.style)
-        )
-      : resolveTriangleDamage(snapshot, monster.attackType, loadout.style);
-  const drTri =
-    monster.attackType === "random"
-      ? Math.min(
-          resolveTriangleDr(snapshot, loadout.style, "melee"),
-          resolveTriangleDr(snapshot, loadout.style, "ranged"),
-          resolveTriangleDr(snapshot, loadout.style, "magic")
-        )
-      : resolveTriangleDr(snapshot, loadout.style, monster.attackType);
+  // Compare complete matchups. A necklace active against one style cannot protect against another.
   const drCap = snapshot.combat.damageReductionCapPct ?? NORMAL_RESISTANCE_CAP_PCT;
-  // A "random" monster uses each style a third of the time.
-  const necklaceDr = [loadout.slots["melvorD:Amulet"], loadout.slots["melvorD:Passive"]].reduce((sum, item) => {
-    const matchup = item ? STYLE_MATCHUP_NECKLACES[item.id] : undefined;
-    if (!matchup || matchup.style !== loadout.style) return sum;
-    return sum + (monster.attackType === "random" ? 1 / 3 : matchup.target === monster.attackType ? 1 : 0);
-  }, 0);
-  const totalDr = Math.max(
-    0,
-    Math.min(drCap, Math.floor((loadout.damageReductionPct + necklaceDr) * drTri))
-  );
+  const amulet = loadout.slots["melvorD:Amulet"];
+  const passiveItem = loadout.slots["melvorD:Passive"];
+  const amuletMatch = amulet && STYLE_MATCHUP_NECKLACES[amulet.id];
+  const passiveMatch = passiveItem && STYLE_MATCHUP_NECKLACES[passiveItem.id];
+  let incomingFactor = -1;
+  let totalDr = 0;
+  const considerStyle = (enemyStyle: CombatStyle) => {
+    const dr = loadout.damageReductionPct +
+      (amuletMatch?.style === loadout.style && amuletMatch.target === enemyStyle ? 1 : 0) +
+      (passiveMatch?.style === loadout.style && passiveMatch.target === enemyStyle ? 1 : 0);
+    const effectiveDr = Math.max(0, Math.min(drCap, Math.floor(dr * resolveTriangleDr(snapshot, loadout.style, enemyStyle))));
+    const factor = resolveTriangleDamage(snapshot, enemyStyle, loadout.style) * (1 - effectiveDr / 100);
+    if (factor > incomingFactor) {
+      incomingFactor = factor;
+      totalDr = effectiveDr;
+    }
+  };
+  if (monster.attackType === "random") {
+    considerStyle("melee");
+    considerStyle("ranged");
+    considerStyle("magic");
+  } else {
+    considerStyle(monster.attackType);
+  }
   // Dragonbreath reduction applies ONLY to Dragonbreath specials (up to 100% immunity with DFS + modifiers).
   const dbFactor = Math.max(0, 1 - loadout.dragonBreathReductionPct / 100);
 
@@ -1647,7 +1640,7 @@ export function evaluateDetailedMonsterFight(params: {
       // Worst-case +30% damage multiplier while stunned for idle safety.
       const stunMult = anyStun ? 1.3 : 1;
       peakRawHitAfterDb = Math.max(peakRawHitAfterDb, Math.ceil(turnPeak * stunMult));
-      const expectedActualDmg = prob * effHitP * specAvgDmg * incomingTri * (1 - totalDr / 100);
+      const expectedActualDmg = prob * effHitP * specAvgDmg * incomingFactor;
       weightedSpecDmg += prob * effHitP * specAvgDmg;
       if (sp.lifestealPct > 0) {
         healHpSum += expectedActualDmg * (sp.lifestealPct / 100);
@@ -1672,7 +1665,7 @@ export function evaluateDetailedMonsterFight(params: {
       : 0;
   const enemyAtkSec = Math.max(0.25, monster.attackIntervalMs / 1000);
   const enemyHealPerSec = enemyTurnHealHp / enemyAtkSec;
-  const enemyRawDps = (expectedEnemyDmgPerTurn * incomingTri * (1 - totalDr / 100)) / enemyAtkSec;
+  const enemyRawDps = (expectedEnemyDmgPerTurn * incomingFactor) / enemyAtkSec;
   const passiveMods = snapshot.combat.passiveModifiers ?? emptyPassive();
   const reflectDps =
     enemyRawDps * ((mods.combatReflectPct + (passiveMods.reflectDamagePct ?? 0)) / 100) +
@@ -1687,7 +1680,7 @@ export function evaluateDetailedMonsterFight(params: {
   const activeCombatSec = monster.maxHitpoints / netDps;
   const secondsPerKill = activeCombatSec + respawnSec;
 
-  const enemyMaxHitAfterDr = Math.ceil(peakRawHitAfterDb * incomingTri * (1 - totalDr / 100));
+  const enemyMaxHitAfterDr = Math.ceil(peakRawHitAfterDb * incomingFactor);
   const autoEatThresholdHp = (maxHp * Math.min(100, autoEatPct)) / 100;
   const isIdleSafe = autoEatPct > 0 && enemyMaxHitAfterDr <= autoEatThresholdHp;
 
