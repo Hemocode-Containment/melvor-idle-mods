@@ -386,6 +386,8 @@ export interface PassiveCombatModifiers {
   flatSlayerTaskCurrencyMagic: number;
   /** General Slayer Coin gain, separate from GP and task-only bonuses. */
   slayerCoinGainPct?: number;
+  /** Lifesteal on bleed damage from modifiers other than gear (e.g. Wolf + Unicorn). */
+  bleedLifestealPct?: number;
   /** Slayer Coins paid as a percentage of lifesteal healing. */
   slayerCoinLifestealPct?: number;
   /** Slayer Coins paid as a percentage of Magic damage on a task. */

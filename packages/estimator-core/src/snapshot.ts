@@ -3383,6 +3383,10 @@ function computePassiveCombatModifiers(
       eqSub["melvorD:lifesteal"] = (eqSub["melvorD:lifesteal"] ?? 0) + (bonus.lifestealPct ?? 0);
       eqSub["melvorD:flatResistance"] = (eqSub["melvorD:flatResistance"] ?? 0) + (bonus.damageReductionPct ?? 0);
     }
+    // Elder Crown's bleed lifesteal is conditional, so `item.modifiers` above does not carry it.
+    if ("id" in item && item.id === "melvorF:Elder_Crown") {
+      eqSub["melvorD:bleedLifesteal"] = (eqSub["melvorD:bleedLifesteal"] ?? 0) + 100;
+    }
   }
   const playerRaw = gameObj.combat?.player as unknown as {
     activePrayers?: Iterable<{ stats?: { modifiers?: RawModEntry[] } }>;
@@ -3470,6 +3474,7 @@ function computePassiveCombatModifiers(
     minHitFromMaxPct: sub("melvorD:minHitBasedOnMaxHit", "minHitBasedOnMaxHit"),
     flatMinHit: sub("melvorD:flatMinHit", "flatMinHit"),
     lifestealPct: sub("melvorD:lifesteal", "lifesteal"),
+    bleedLifestealPct: sub("melvorD:bleedLifesteal", "bleedLifesteal"),
     runePreservationPct: sub("melvorD:runePreservationChance", "runePreservationChance"),
     ammoPreservationPct: sub("melvorD:ammoPreservationChance", "ammoPreservationChance"),
     prayerPointPreservationPct: sub("melvorD:prayerPointPreservationChance", "prayerPointPreservationChance"),

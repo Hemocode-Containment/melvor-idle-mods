@@ -11,6 +11,7 @@ Use this index to locate static Melvor Idle v1.3.1 game mechanics and data befor
 | Summoning familiars, shards, non-shard scaling, XP formula, synergies | [summoning.md](./summoning.md) | Unlock levels (`Ent`–`Devil`), 200 GP shard colors, `Bear` herb costs, usage XP formula, skilling synergies |
 | Town Hall requirements, cost, tax value, GP modifier scope, Gem Gloves charges | [township-economy.md](./township-economy.md) | Township `80` / `40,000` population, max `8`, `+10%` tax each (`1.5` GP per citizen per hour), global GP modifiers excluded |
 | Which bonuses scale which GP sources | [gp-modifiers.md](./gp-modifiers.md) | Global GP vs. item sales, Thieving GP% and flat GP, item doubling vs. pickpocketed GP |
+| Bleed attacks, gear and monster bleeds | [bleed.md](./bleed.md) | Bleed damage per attack, gear and synergy modifiers, model assumptions |
 | Conditional base-game combat gear | [conditional-gear.md](./conditional-gear.md) | HP, attack-style and damage-type conditions and how the estimator treats them |
 | GP from monster kills and dungeon clears | [combat-gp.md](./combat-gp.md) | Which fights pay GP, dungeon final-monster drops, combat GP and per-hit payouts, Slayer Coin payouts |
 | Township Tasks, item reserves, `Bank_Slot_Token` tasks, Casual Tasks | [township-tasks.md](./township-tasks.md) | Full-stack turn-in rule, `Bank_Slot_Token` tasks (`Elite`/`AoD`), item-demand reserve table, verified Casual Tasks |

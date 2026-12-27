@@ -568,6 +568,56 @@ describe("combat-sim", () => {
     expect(gp({ slayerDropGainPct: 50 }, "kills", 1)).toBe(250);
     expect(gp({}, "kills", 0, "melvorF:Dragon|melvorF:GolbinThief")).toBeCloseTo(200 * (1 + 1 / 6));
   });
+  it("models player and monster bleeds", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const monster = {
+      ...snap.monsters["melvorF:Aeris"]!,
+      maxHitpoints: 1_000_000,
+      attackType: "melee" as const,
+      specialAttacks: undefined,
+    };
+    const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const weapon = base.slots["melvorD:Weapon"]!;
+    const spec = {
+      id: "melvorD:SunsetStab",
+      chance: 100,
+      attackCount: 1,
+      attackIntervalMs: 0,
+      cantMiss: true,
+      lifestealPct: 0,
+      isDragonbreath: false,
+      stunChance: 0,
+      stunTurns: 0,
+      healPct: 0,
+      damageEntries: [{ kind: "MaxHit", minPct: 100, maxPct: 100, fixedValue: 0, roll: false, character: "Attacker" }],
+    };
+    const fight = (specId: string, extra?: string, enemy?: string) => {
+      const slots = {
+        ...base.slots,
+        "melvorD:Weapon": { ...weapon, specialAttacks: [{ ...spec, id: specId }] },
+        ...(extra ? { "melvorD:Shield": { ...weapon, id: extra, specialAttacks: undefined } } : {}),
+      };
+      return evaluateDetailedMonsterFight({
+        snapshot: snap,
+        monster: enemy ? { ...monster, specialAttacks: [{ ...spec, id: enemy, chance: 50 }] } : monster,
+        loadout: { ...base, slots, lifestealPct: 0 },
+        mods,
+      });
+    };
+
+    const plain = fight("melvorD:NoBleed");
+    const bleeding = fight(spec.id);
+    expect(bleeding.secondsPerKill).toBeLessThan(plain.secondsPerKill);
+    expect(fight(spec.id, "melvorF:Darksteel_Shield").secondsPerKill).toBeLessThan(bleeding.secondsPerKill);
+    // Elder Crown heals from bleed damage, so less food is eaten.
+    expect(fight(spec.id, "melvorF:Elder_Crown").foodHpPerHour).toBeLessThan(bleeding.foodHpPerHour);
+    // A monster whose attack bleeds costs more food than the same attack without the bleed.
+    expect(fight("melvorD:NoBleed", undefined, "melvorD:Ram").foodHpPerHour).toBeGreaterThan(
+      fight("melvorD:NoBleed", undefined, "melvorD:NoBleed").foodHpPerHour
+    );
+  });
+
   it("applies conditional gear only when its condition holds", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();

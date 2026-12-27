@@ -36,6 +36,7 @@ const DIRECT_MODIFIER_PROPERTIES = [
   "autoEatEfficiency",
   "autoEatHPLimit",
   "autoEatThreshold",
+  "bleedLifesteal",
   "bypassGlobalPreservationChance",
   "bypassSlayerItems",
   "cannotFishJunk",
