@@ -1775,8 +1775,9 @@ export function monsterCoinGp(params: {
   const { snapshot, extraPct, kills, fights, onTask = {} } = params;
   const b = snapshot.combatGp ?? {};
   const pct = snapshot.globalModifiers.currencyGainPct + (b.combatGainPct ?? 0) + extraPct;
+  // CombatManager floors the modified award before adding the flat bonus, not the fight total.
   const paid = (amount: number): number =>
-    amount > 0 ? Math.max(0, amount * (1 + pct / 100) + (b.flatPerReward ?? 0)) : 0;
+    amount > 0 ? Math.max(0, Math.floor(amount * (1 + pct / 100)) + (b.flatPerReward ?? 0)) : 0;
   // Golbin Thief + Dragon pays +200% drop GP while the monster burns. The condition is absent from live
   // modifiers, so use burn uptime: the Dragon applies a 2.5s Burn on 10% of its attacks, one every 3s.
   const burnChance =

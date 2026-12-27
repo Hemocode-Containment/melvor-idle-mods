@@ -429,7 +429,7 @@ describe("combat-sim", () => {
      expect(result).toBeCloseTo(
        best.coinEvents.hits * 8 +
        best.coinEvents.firstHits * 2 * monster.combatLevel +
-       best.coinEvents.enemyFirstHits * (best.coinEvents.playerDrPct > 0 ? best.coinEvents.playerDrPct + 5 : 0)
+       best.coinEvents.enemyFirstHits * (best.coinEvents.playerDrPct > 0 ? Math.floor(best.coinEvents.playerDrPct) + 5 : 0)
      );
    });
 
@@ -470,7 +470,8 @@ describe("combat-sim", () => {
      expect(fight.coinEvents.lifestealHealing).toBeCloseTo(healing);
      snap.combatGp = { lifestealPct: 100, flatPerReward: 7 };
      const gp = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: {}, fights: [{ monster, count: 1, fight }] });
-     expect(gp).toBeCloseTo(healing + 7 * active / cycle * 0.5);
+     const lifestealHits = active / cycle * 0.5;
+     expect(gp).toBeCloseTo(lifestealHits * (Math.floor(healing / lifestealHits) + 7));
    });
 
   it("pays no healing bonuses without incoming damage", () => {
@@ -494,7 +495,8 @@ describe("combat-sim", () => {
       fights: [{ monster, count: 1, fight }] });
     expect(gp()).toBe(0);
     fight.loadout.slots["melvorD:Weapon"] = { ...fight.loadout.slots["melvorD:Weapon"]!, id: "melvorF:Confetti_Crossbow" };
-    expect(gp()).toBeCloseTo(fight.coinEvents.damage * 25);
+    const { hits, damage } = fight.coinEvents;
+    expect(gp()).toBeCloseTo(hits * Math.floor(damage * 25 / hits));
   });
 
    it("prices mixed task and non-task kills using the corresponding fight", () => {
@@ -506,13 +508,29 @@ describe("combat-sim", () => {
      const ordinary = evaluateBestMonsterFight({ snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: false });
      const task = evaluateBestMonsterFight({ snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true });
      expect(task.coinEvents.hits).toBeLessThan(ordinary.coinEvents.hits);
-     const price = (events: typeof ordinary.coinEvents) => events.hits * 17 + events.damage * 0.5;
+     const price = ({ hits, damage }: typeof ordinary.coinEvents) => hits * (17 + Math.floor(damage * 0.5 / hits));
      const gp = monsterCoinGp({
        snapshot: snap, extraPct: 0, kills: { [monster.id]: 3 }, onTask: { [monster.id]: 1 },
        fights: [{ monster, count: 2, fight: ordinary }, { monster, count: 1, fight: task, onTask: true }],
      });
      expect(gp).toBeCloseTo(2 * price(ordinary.coinEvents) + price(task.coinEvents));
    });
+
+  it("rounds repeated sub-coin damage awards after percentage bonuses and before flat bonuses", () => {
+    const snapshot = makeCombatSnapshot();
+    const monster = snapshot.monsters["melvorF:Aeris"]!;
+    const base = evaluateBestMonsterFight({ snapshot, monster, mods: emptySimModifiers(), progressionMode: "milestone" });
+    const fight = { ...base, coinEvents: { ...base.coinEvents, hits: 4, firstHits: 4, damage: 30 } };
+    const gp = (extraPct: number, flatPerReward: number) => {
+      snapshot.combatGp = { damagePct: 10, flatPerReward };
+      return monsterCoinGp({ snapshot, extraPct, kills: {}, fights: [{ monster, count: 1, fight }] });
+    };
+    // Each hit earns 0.75 GP before modifiers. Only the percentage bonus can lift it to a whole coin.
+    expect(gp(0, 0)).toBe(0);
+    expect(gp(50, 0)).toBe(4);
+    expect(gp(0, 2)).toBe(8);
+    expect(gp(50, -2)).toBe(0);
+  });
 
   it("pays coin effects per event, compounding the flat per-payout bonus, with drops only on coin kills", () => {
     const id = "melvorF:Aeris";
@@ -545,7 +563,8 @@ describe("combat-sim", () => {
     // Each hit is its own payout, so each also earns the flat bonus.
     const perHit = gp({ perHit: 3, flatPerReward: 100 }, "dungeonKills");
     expect(perHit).toBeCloseTo(2 * coinEvents.hits * 103);
-    expect(gp({ damagePct: 50 }, "dungeonKills")).toBeCloseTo(2 * coinEvents.damage * 0.5);
+    const damageAward = Math.floor(coinEvents.damage * 0.5 / coinEvents.hits);
+    expect(gp({ damagePct: 50 }, "dungeonKills")).toBeCloseTo(2 * coinEvents.hits * damageAward);
     expect(gp({ slayerDropGainPct: 50 }, "kills", 1)).toBe(250);
     expect(gp({}, "kills", 0, "melvorF:Dragon|melvorF:GolbinThief")).toBeCloseTo(200 * (1 + 1 / 6));
   });
@@ -725,7 +744,11 @@ describe("combat-sim", () => {
     expect(gp()).toBe(0);
     snap.combatGp = { rangedDamagePct: 100 };
     expect(clear.xpPerClear.ranged).toBeGreaterThan(0);
-    expect(gp()).toBeCloseTo(1.5 * clear.xpPerClear.ranged / 4);
+    const gpPerClear = clear.fights.reduce((sum, { fight }) => {
+      const { hits } = fight.coinEvents;
+      return sum + hits * Math.floor(fight.xpPerKill.ranged / 4 / hits);
+    }, 0);
+    expect(gp()).toBeCloseTo(1.5 * gpPerClear);
     expect(credit.killsByMonster).toEqual({ [boss]: 1.5 });
   });
 
@@ -809,7 +832,13 @@ describe("combat-sim", () => {
     expect(price()).toBeCloseTo(drops);
     snap.combatGp = { meleeDamagePct: 100 };
     const kills = xpRemaining(xpForLevel(98), 99) / 1800;
-    expect(price() - drops).toBeCloseTo(kills * knight.maxHitpoints / (snap.numberMultiplier ?? 10));
+    expect(sim.trainingFights.reduce((sum, entry) => sum + entry.count, 0)).toBeCloseTo(kills);
+    const damagePerKill = knight.maxHitpoints / (snap.numberMultiplier ?? 10);
+    const expected = sim.trainingFights.reduce((sum, { count, fight }) => {
+      const { hits } = fight.coinEvents;
+      return sum + count * hits * Math.floor(damagePerKill / hits);
+    }, 0);
+    expect(price() - drops).toBeCloseTo(expected);
   });
 
   it.each([95, 98])("credits only additional kills on the faster Attack target at Hitpoints level %i", (hpLevel) => {

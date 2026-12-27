@@ -29,7 +29,7 @@ These drop GP but appear in no combat area:
 
 If the roll plus "GP from Monster drops" is zero or less, the monster pays nothing, including no flat GP. Otherwise, each roll pays `floor((drop + "GP from Monster drops") × (1 + GP% / 100)) + flat GP`, with a minimum of zero.
 
-`GP%` adds Global GP (`currencyGain`) and `+X% GP from Combat` (`currencyGainFromCombat`). Flat GP (`flatCurrencyGain`, `Golden_Wreath` `+100`) applies to **each payout**, including each per-hit one.
+`GP%` adds Global GP (`currencyGain`) and `+X% GP from Combat` (`currencyGainFromCombat`). Flat GP (`flatCurrencyGain`, `Golden_Wreath` `+100`) applies to **each payout**, including each per-hit one, after rounding the modified amount down. For variable hits the estimate rounds the mean award per event, not the entire fight's earnings.
 
 Monster drops also add `+X GP from Monster drops` (`flatCurrencyGainFromMonsterDrops`) to the amount, and `currencyGainFromMonsterDrops` plus, on a Slayer task, `currencyGainFromSlayerTaskMonsterDrops` to `GP%`.
 
