@@ -35,16 +35,35 @@ export function thievingGpFallbackGp(levelReq: number): number {
   return 220 + levelReq * 26;
 }
 
-/**
- * Mean pickpocketed GP per success before GP%: a uniform 1..max roll (its low end raised by any
- * minimum-roll bonus) plus flat GP. An NPC with loot data but no currency drop rolls nothing.
- */
-export function thievingGpPerSuccess(act: SkillSnapshot["masteryActions"][number]): number {
-  const rolledGp =
-    act.maxCurrencyGp !== undefined
-      ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
-      : act.expectedLootGp !== undefined ? 0 : thievingGpFallbackGp(act.levelReq);
-  return rolledGp + (act.thievingFlatGp ?? 0);
+/** Thieving adds its own flat GP before Skill.modifyCurrencyReward applies GP% and general flat GP. */
+export function thievingGpPerSuccess(
+  act: SkillSnapshot["masteryActions"][number],
+  extraPct: number,
+  familiarGp = 0
+): number {
+  const mult = 1 + (extraPct + (act.thievingGpGainPct ?? 0)) / 100;
+  const before = (act.thievingFlatGp ?? 0) + familiarGp;
+  const after = act.thievingFlatRewardGp ?? 0;
+  const max = act.maxCurrencyGp;
+  if (max === undefined) {
+    if (act.expectedLootGp !== undefined) return 0;
+    return Math.max(0, Math.floor((thievingGpFallbackGp(act.levelReq) + before) * mult) + after);
+  }
+  if (max === 0) return 0;
+  const min = Math.max(1, Math.floor((max * (act.thievingMinGpPct ?? 0)) / 100));
+  return meanGpReward(min, max, before, mult, after);
+}
+
+/** Both skills and combat floor each integer roll before adding the general flat reward. */
+function meanGpReward(min: number, max: number, before: number, mult: number, after: number): number {
+  if (Number.isInteger(mult) && mult >= 0 && (min + before) * mult + after >= 0) {
+    return ((min + max) / 2 + before) * mult + after;
+  }
+  let total = 0;
+  for (let roll = min; roll <= max; roll++) {
+    total += Math.max(0, Math.floor((roll + before) * mult) + after);
+  }
+  return total / (max - min + 1);
 }
 
 /** GP from `kills` of each monster; `extraPct` is GP% beyond the save's live global and combat bonuses. */

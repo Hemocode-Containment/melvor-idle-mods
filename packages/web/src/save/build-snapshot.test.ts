@@ -4,6 +4,7 @@ import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
 import type { CapeCatalogV2 } from "./catalog-capture.ts";
+import { decodeSave } from "./decode.ts";
 import { buildSnapshotFromSave } from "./game-adapter.ts";
 import { collectActiveModifiers } from "./modifiers.ts";
 import { createSyntheticParsedSave } from "./test-fixtures.ts";
@@ -188,18 +189,40 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     const cape = "melvorF:Thieving_Skillcape";
     const bare = npc({ shopPurchased: { [cape]: 1 } });
     // Man's own mastery level 1 already grants +1%.
-    expect(bare).toMatchObject({ thievingGpGainPct: 1, thievingFlatGp: 0, thievingMinGpPct: 0 });
+    expect(bare).toMatchObject({ thievingGpGainPct: 1, thievingFlatGp: 0, thievingFlatRewardGp: 0, thievingMinGpPct: 0 });
 
     const geared = npc({
       shopPurchased: { [cape]: 1 },
       pets: ["melvorF:Snek"],
       equipment: [
+        { slot: "melvorD:Helmet", item: "melvorAoD:Golden_Wreath" },
         { slot: "melvorD:Cape", item: cape },
         { slot: "melvorD:Gloves", item: "melvorF:Gloves_of_Silence" },
         { slot: "melvorD:Consumable", item: "melvorF:Thiefs_Moneysack" },
       ],
     });
-    expect(geared).toMatchObject({ thievingGpGainPct: 151, thievingFlatGp: 150, thievingMinGpPct: 20 });
+    expect(geared).toMatchObject({
+      thievingGpGainPct: 151,
+      thievingFlatGp: 150,
+      thievingFlatRewardGp: 100,
+      thievingMinGpPct: 20,
+    });
+  });
+
+  it("separates Golden Wreath GP from Thieving gear on a decoded save", () => {
+    const save = decodeSave(readFileSync(resolve(process.cwd(), "fixtures/saves/fresh.txt"), "utf8"));
+    const equipment = save.combat.player.equipmentSets[save.combat.player.equipmentSet]!.equipment;
+    equipment.splice(0, equipment.length, ...createSyntheticParsedSave({
+      equipment: [
+        { slot: "melvorD:Helmet", item: "melvorAoD:Golden_Wreath" },
+        { slot: "melvorD:Cape", item: "melvorF:Thieving_Skillcape" },
+        { slot: "melvorD:Gloves", item: "melvorF:Gloves_of_Silence" },
+        { slot: "melvorD:Consumable", item: "melvorF:Thiefs_Moneysack" },
+      ],
+    }).combat.player.equipmentSets[0]!.equipment);
+    const action = buildSnapshotFromSave(save, catalog).skills["melvorD:Thieving"]!.masteryActions
+      .find((a) => a.id === "melvorF:MAN")!;
+    expect(action).toMatchObject({ thievingFlatGp: 150, thievingFlatRewardGp: 100 });
   });
 
   it("treats the Leprechaun as worn only in the active equipment set", () => {

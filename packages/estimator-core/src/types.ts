@@ -94,9 +94,12 @@ export interface MasteryActionSnapshot {
   /** Live Thieving max currency GP & expected loot GP per pickpocket. */
   maxCurrencyGp?: number;
   expectedLootGp?: number;
-  /** Live Thieving-only GP% (on top of global GP%), flat GP and minimum-roll % for this NPC. */
+  /** Thieving-only GP% for this NPC, on top of global GP%. */
   thievingGpGainPct?: number;
+  /** Flat Thieving GP added to the roll before percentage bonuses. */
   thievingFlatGp?: number;
+  /** Flat currency reward added after percentage bonuses and rounding. */
+  thievingFlatRewardGp?: number;
   thievingMinGpPct?: number;
   /** Agility obstacle GP bonuses from live modifiers, excluding the global GP% share. */
   agilityGpGainPct?: number;

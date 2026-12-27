@@ -368,7 +368,7 @@ interface DoublingEconomyIndex {
   consumedItemIds: Set<string>;
   consumersByItem: Map<string, Set<string>>;
   thievingByNpcName: Map<string, ThievingNpcLootProfile>;
-  thievingCurrencyByActionId: Map<string, { gpPerSuccess: number; gpGainPct: number }>;
+  thievingCurrencyByActionId: Map<string, MasteryActionSnapshot>;
   surplusActionMeta: Map<string, { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }>;
   miningNoGemsActionIds: Set<string>;
   avgGemSellGp: number;
@@ -416,12 +416,9 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     }
   }
 
-  const thievingCurrencyByActionId = new Map<string, { gpPerSuccess: number; gpGainPct: number }>();
+  const thievingCurrencyByActionId = new Map<string, MasteryActionSnapshot>();
   for (const act of snapshot.skills["melvorD:Thieving"]?.masteryActions ?? []) {
-    thievingCurrencyByActionId.set(act.id, {
-      gpPerSuccess: thievingGpPerSuccess(act),
-      gpGainPct: act.thievingGpGainPct ?? 0,
-    });
+    thievingCurrencyByActionId.set(act.id, act);
   }
 
   const surplusActionMeta = new Map<
@@ -511,6 +508,7 @@ function computePassiveDoublingCredits(params: {
   const thievRes = sim.results.get("melvorD:Thieving");
   if (thievRes && thievRes.plan.steps.length > 0) {
     const thievDbl = skillDoublingMult(snapshot, mods, "melvorD:Thieving");
+    const gainPct = snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.thievingGpGainPct;
     const activeGatheringSkills = new Set<string>();
     for (const [sid, res] of sim.results) {
       if (res.residualGatherHours > 0.05) activeGatheringSkills.add(sid);
@@ -520,12 +518,8 @@ function computePassiveDoublingCredits(params: {
     for (const step of thievRes.plan.steps) {
       if (step.actionsCount <= 0) continue;
       // Every success while training pays pickpocketed GP, which item doubling never touches.
-      const currency = idx.thievingCurrencyByActionId.get(step.actionId);
-      if (currency) {
-        const gainPct =
-          snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.thievingGpGainPct + currency.gpGainPct;
-        passiveGpEarned += step.actionsCount * currency.gpPerSuccess * Math.max(0.25, 1 + gainPct / 100);
-      }
+      const npc = idx.thievingCurrencyByActionId.get(step.actionId);
+      if (npc) passiveGpEarned += step.actionsCount * thievingGpPerSuccess(npc, gainPct);
       const npcProfile = idx.thievingByNpcName.get(step.actionName);
       if (!npcProfile) continue;
       passiveGpEarned += step.actionsCount * npcProfile.lootGpPerAction * thievDbl;

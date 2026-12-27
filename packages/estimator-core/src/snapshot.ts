@@ -316,7 +316,7 @@ function readThievingGpBonuses(
   skill: AnySkill,
   action: unknown,
   gameObj: Game | undefined
-): Pick<MasteryActionSnapshot, "thievingGpGainPct" | "thievingFlatGp" | "thievingMinGpPct"> {
+): Pick<MasteryActionSnapshot, "thievingGpGainPct" | "thievingFlatGp" | "thievingFlatRewardGp" | "thievingMinGpPct"> {
   const gp = gameObj?.gp as unknown as { modQuery?: unknown } | undefined;
   const mods = gameObj?.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
   const thieving = skill as unknown as { getCurrencyModifierQuery?: (currency: unknown, action: unknown) => unknown };
@@ -326,8 +326,9 @@ function readThievingGpBonuses(
   return {
     // The global share is already in `globalModifiers.currencyGainPct`.
     thievingGpGainPct: read("melvorD:currencyGain", query) - read("melvorD:currencyGain", gp.modQuery),
-    thievingFlatGp: read("melvorD:flatThievingCurrencyGain", query) + read("melvorD:flatCurrencyGain", query),
-    thievingMinGpPct: read("melvorD:minThievingCurrencyGain", query),
+    thievingFlatGp: read("melvorD:flatThievingCurrencyGain", gp.modQuery),
+    thievingFlatRewardGp: read("melvorD:flatCurrencyGain", query),
+    thievingMinGpPct: read("melvorD:minThievingCurrencyGain", gp.modQuery),
   };
 }
 

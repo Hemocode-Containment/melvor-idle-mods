@@ -1845,7 +1845,7 @@ describe("planner", () => {
     const deficit = (
       thievingGpGainPct: number,
       doublingPct: number,
-      bonuses: { maxCurrencyGp?: number; thievingFlatGp?: number; thievingMinGpPct?: number } = {}
+      bonuses: { maxCurrencyGp?: number; thievingFlatGp?: number; thievingFlatRewardGp?: number; thievingMinGpPct?: number } = {}
     ) => {
       const snap = makeBaseSnapshot({ gp: 0 });
       snap.skills["melvorD:Thieving"] = {
@@ -1881,12 +1881,12 @@ describe("planner", () => {
     // Base GP is credited with no bonus at all, and +100% adds exactly that much again.
     expect(deficit(0, 0, { maxCurrencyGp: 0 }) - deficit(0, 0)).toBeGreaterThan(0);
     expect(deficit(0, 0, { maxCurrencyGp: 0 }) - deficit(0, 0)).toBeCloseTo(deficit(0, 0) - deficit(100, 0));
-    // Mean 5 unaided; 6 rolled + 10 flat with both bonuses. Kept small so the deficit never clamps to zero.
+    // Mean 5.5 unaided; +100% adds 6 rolled + 10 Thieving GP but not the general +3.
     const small = { maxCurrencyGp: 10 };
-    const boosted = { ...small, thievingFlatGp: 10, thievingMinGpPct: 20 };
-    expect(deficit(0, 0, boosted) - deficit(100, 0, boosted)).toBeCloseTo(
-      (deficit(0, 0, small) - deficit(100, 0, small)) * 3.2
-    );
+    const boosted = { ...small, thievingFlatGp: 10, thievingFlatRewardGp: 3, thievingMinGpPct: 20 };
+    const perGp = (deficit(0, 0, small) - deficit(100, 0, small)) / 5.5;
+    expect(deficit(0, 0, boosted) - deficit(100, 0, boosted)).toBeCloseTo(perGp * 16);
+    expect(deficit(0, 0, { ...boosted, thievingFlatRewardGp: 0 }) - deficit(0, 0, boosted)).toBeCloseTo(perGp * 3);
   });
 
   it("avoids phantom passive-GP double subtraction under reuse and notes Stardust surplus on Secret Stardust Potion", () => {

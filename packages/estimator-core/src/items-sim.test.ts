@@ -722,11 +722,12 @@ describe("items-sim", () => {
     };
     const plain = rate("melvorD:Thieving", thieving, 0, 0);
     expect(rate("melvorD:Thieving", thieving, 0, 100)).toBeCloseTo(plain);
-    expect(rate("melvorD:Thieving", thieving, 50, 0)).toBeCloseTo(plain * 1.5);
+    // Rolls 1..1000 average 500.5 GP. At +50%, the 500 odd rolls each lose half a GP.
+    expect(rate("melvorD:Thieving", thieving, 50, 0)).toBeCloseTo(plain * (750.5 / 500.5));
   });
 
   it("applies an NPC's flat, minimum-roll and percentage Thieving GP bonuses", () => {
-    const rate = (bonuses: { thievingFlatGp?: number; thievingMinGpPct?: number; thievingGpGainPct?: number }) => {
+    const rate = (bonuses: { thievingFlatGp?: number; thievingFlatRewardGp?: number; thievingMinGpPct?: number; thievingGpGainPct?: number }) => {
       const snap = makeSnapshot({});
       snap.skills = {
         "melvorD:Thieving": {
@@ -736,8 +737,9 @@ describe("items-sim", () => {
       };
       return estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() }).activeGpPerHour;
     };
-    // Mean 500 unaided; (600 rolled + 100 flat) * 1.5 with all three.
-    expect(rate({ thievingMinGpPct: 20, thievingFlatGp: 100, thievingGpGainPct: 50 })).toBeCloseTo(rate({}) * 2.1);
+    // Mean 600 for rolls 200..1000. Only the Thieving-specific +100 doubles.
+    const boosted = { thievingMinGpPct: 20, thievingFlatGp: 100, thievingGpGainPct: 100, thievingFlatRewardGp: 50 };
+    expect(rate(boosted)).toBeCloseTo(rate({}) * (1450 / 500.5));
   });
 
   it("values Leprechaun+Devil by its expected GP and item outcomes", () => {
@@ -750,14 +752,14 @@ describe("items-sim", () => {
     };
     const run = () =>
       estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers(), progressionMode: "milestone" });
+    snap.globalModifiers.currencyGainPct = 100;
     const plain = run();
     snap.unlockedSummoningSynergies = ["melvorF:Devil|melvorF:Leprechaun"];
     const devil = run();
     expect(devil.bestMethodName).toContain("Leprechaun+Devil");
-    // (500 + 50) * 1.35 + 1000 * 1.9, less 180 GP of tablet shards, against 500 + 1000 unaided
-    // and 0.00008 h of tablet crafting per success.
-    const hours = 1500 / plain.activeGpPerHour;
-    expect(devil.activeGpPerHour).toBeCloseTo((550 * 1.35 + 1900 - 180) / (hours + 0.00008), 0);
+    // Devil doubles the 1,101 GP payout, not just the unmodified roll.
+    const hours = (1001 + 1000) / plain.activeGpPerHour;
+    expect(devil.activeGpPerHour).toBeCloseTo((1101 * 1.35 + 1900 - 180) / (hours + 0.00008), 0);
   });
 
   it("invents no owned GP method when the save has no mastery actions", () => {

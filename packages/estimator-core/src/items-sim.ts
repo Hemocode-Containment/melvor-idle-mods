@@ -276,21 +276,21 @@ export function estimateDynamicGpEconomy(params: {
         npcPerception: act.perception ?? DEFAULT_THIEVING_PERCEPTION,
         stunAvoidancePct: stunAvoidPct,
       });
-      const currencyGp = thievingGpPerSuccess(act);
-      // The synergies equip the Leprechaun, whose flat GP is already counted if it is worn now.
-      const leprechaunGp = snapshot.leprechaunEquipped ? 0 : 50;
+      const gainPct = snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.thievingGpGainPct;
+      const currencyGp = thievingGpPerSuccess(act, gainPct);
       const lootGp = act.expectedLootGp ?? 0;
       // Item doubling multiplies looted items only, never pickpocketed or auto-sale GP.
-      const thievGpMult = currencyMult(mods.thievingGpGainPct + (act.thievingGpGainPct ?? 0));
-      const baseRate = (3600 / cyc.expectedSecondsPerSuccess) * (currencyGp * thievGpMult + lootGp * thievDbl);
+      const baseRate = (3600 / cyc.expectedSecondsPerSuccess) * (currencyGp + lootGp * thievDbl);
       if (baseRate > bestNpcRate) {
         bestNpcRate = baseRate;
         bestNpcName = `Thieving (${act.name})`;
         bestNpcSetup = [];
       }
-      // Leprechaun (+50 flat Thieving GP) + Monkey synergy: common drops auto-sell for 15x.
-      if (hasLepMonkey && lepMonkeyCost && lootGp > 0) {
-        const gpPerSuccess = (currencyGp + leprechaunGp) * thievGpMult + lootGp * 15 - lepMonkeyCost.shardGp;
+      if (!lepMonkeyCost && !lepDevilCost) continue;
+      // Both synergies equip the Leprechaun. Its +50 GP is already captured if worn.
+      const familiarGp = snapshot.leprechaunEquipped ? currencyGp : thievingGpPerSuccess(act, gainPct, 50);
+      if (lepMonkeyCost && lootGp > 0) {
+        const gpPerSuccess = familiarGp + lootGp * 15 - lepMonkeyCost.shardGp;
         const hrsPerSuccess = cyc.expectedSecondsPerSuccess / 3600 + lepMonkeyCost.craftHours;
         const synRate = gpPerSuccess / Math.max(1e-6, hrsPerSuccess);
         if (synRate > bestNpcRate) {
@@ -299,11 +299,9 @@ export function estimateDynamicGpEconomy(params: {
           bestNpcSetup = ["Craft and equip Leprechaun and Monkey tablets"];
         }
       }
-      // Leprechaun + Devil: 50% +100% GP, 35% 4x items, 15% nothing. Expected GP is
-      // 0.85 * multiplier + 0.5 and expected items are 0.5 + 0.35 * 4 = 1.9.
-      if (hasLepDevil && lepDevilCost) {
-        const gpPerSuccess =
-          (currencyGp + leprechaunGp) * (0.85 * thievGpMult + 0.5) + lootGp * 1.9 * thievDbl - lepDevilCost.shardGp;
+      // Devil doubles the completed payout 50% of the time, quadruples items 35%, and pays nothing 15%.
+      if (lepDevilCost) {
+        const gpPerSuccess = familiarGp * 1.35 + lootGp * 1.9 * thievDbl - lepDevilCost.shardGp;
         const hrsPerSuccess = cyc.expectedSecondsPerSuccess / 3600 + lepDevilCost.craftHours;
         const synRate = gpPerSuccess / Math.max(1e-6, hrsPerSuccess);
         if (synRate > bestNpcRate) {
