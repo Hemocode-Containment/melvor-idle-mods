@@ -722,6 +722,11 @@ describe("snapshot", () => {
       lootTable: { totalWeight: 1, drops: [] },
     };
     const baseItem = { id: "melvorD:Shield_Base", name: "Shield Base", namespace: "melvorD" };
+    const gp = { amount: 5_000_000, modQuery: gpQuery };
+    const net = { id: "melvorF:Cargo_Net", namespace: "melvorF", name: "Cargo Net", level: 1, baseInterval: 3000 };
+    const climb = { ...net, id: "melvorF:Tree_Climb", name: "Tree Climb" };
+    const netQuery = {};
+    const climbQuery = {};
     const taskGoalMonster = {
       id: "melvorF:KillTask",
       namespace: "melvorF",
@@ -743,7 +748,7 @@ describe("snapshot", () => {
         },
       },
       registeredNamespaces: { hasNamespace: () => false },
-      gp: { amount: 5_000_000, modQuery: gpQuery },
+      gp,
       slayerCoins: { amount: 200_000, modQuery: scQuery },
       normalDamage: { modQuery: normalDmgQuery, resistancCap: 85 },
       equipmentSlots: { getObjectByID: (id: string) => (id === "melvorD:Passive" ? passiveSlotRef : undefined) },
@@ -751,6 +756,11 @@ describe("snapshot", () => {
         getValue: (id: string, q: unknown) => {
           if (id === "melvorD:flatResistance" && q === normalDmgQuery) return 12;
           if (id === "melvorD:currencyGain" && q === gpQuery) return 15;
+          if (id === "melvorD:currencyGain" && q === netQuery) return 35;
+          if (id === "melvorD:currencyGain" && q === climbQuery) return 12;
+          if (id === "melvorD:flatCurrencyGain" && q === gpQuery) return 2;
+          if (id === "melvorD:flatCurrencyGain" && q === netQuery) return 9;
+          if (id === "melvorD:flatCurrencyGain" && q === climbQuery) return 5;
           if (id === "melvorD:currencyGainFromSlayerTasks" && q === scQuery) return 25;
           if (id === "melvorD:noMiningNodeDamageChance" && q === oreQuery) return 18;
           if (id === "melvorD:noMiningNodeDamageChance" && q === essenceQuery) return 9;
@@ -775,6 +785,17 @@ describe("snapshot", () => {
             getPercentageIntervalModifier: () => -40, // action-0 leakage that modQuery must ignore
             actions: { allObjects: [{ id: "melvorD:Normal_Tree", namespace: "melvorD", name: "Normal Tree", level: 1, baseInterval: 3000, baseExperience: 10 }] },
             actionMastery: new Map(),
+          },
+          {
+            id: "melvorD:Agility",
+            namespace: "melvorD",
+            name: "Agility",
+            hasMastery: true,
+            actions: { allObjects: [net, climb] },
+            getCurrencyModifierQuery(currency: unknown, action: unknown) {
+              if (currency !== gp) return undefined;
+              return action === net ? netQuery : action === climb ? climbQuery : undefined;
+            },
           },
         ],
       },
@@ -911,6 +932,11 @@ describe("snapshot", () => {
     expect(snap.activeSummoningSynergyKey).toBe("melvorF:Leprechaun|melvorF:Monkey");
     expect(snap.skills["melvorD:Woodcutting"]?.intervalModPct).toBe(-12);
     expect(snap.globalModifiers.currencyGainPct).toBe(15);
+    // Only GP% is applied globally later. Each obstacle keeps its full scoped flat bonus.
+    expect(snap.skills["melvorD:Agility"]?.masteryActions).toMatchObject([
+      { id: net.id, agilityGpGainPct: 20, agilityFlatGp: 9 },
+      { id: climb.id, agilityGpGainPct: -3, agilityFlatGp: 5 },
+    ]);
     expect(snap.globalModifiers.noMiningNodeDamageOrePct).toBe(18);
     expect(snap.globalModifiers.noMiningNodeDamageEssencePct).toBe(9);
     expect(snap.globalModifiers.thievingStunAvoidancePct).toBe(10);
