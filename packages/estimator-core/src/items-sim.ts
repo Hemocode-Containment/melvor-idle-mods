@@ -208,6 +208,7 @@ export function estimateDynamicGpEconomy(params: {
         const act = findFam(id);
         return act !== undefined && act.levelReq <= skLvl("melvorD:Summoning");
       }));
+  // Recurring upkeep: every action consumes charges, so it applies even to an equipped synergy.
   const tabletOverheadPerAction = (
     primaryFamId: string,
     secondaryFamId: string
@@ -581,6 +582,8 @@ export function estimateDynamicGpEconomy(params: {
     0,
     totalGpNeeded + extraTownHallCapital - Math.max(0, passiveGpEarned) - projectedPassiveTotal
   );
+  // Owned mode may report 0 (and so infinite farm hours) when no method is reachable. Only its
+  // method name, rate and setup are consumed; completion hours use milestone mode's positive floor.
   const activeGpPerHour = owned ? bestRate : Math.max(50_000, bestRate);
   return {
     bestMethodName,

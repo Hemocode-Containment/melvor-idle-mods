@@ -1766,8 +1766,12 @@ describe("planner", () => {
     }
   });
 
-  it("credits bonus pickpocketed GP without item doubling", () => {
-    const deficit = (thievingGpGainPct: number, doublingPct: number) => {
+  it("credits bonus pickpocketed GP on flat and minimum-roll GP without item doubling", () => {
+    const deficit = (
+      thievingGpGainPct: number,
+      doublingPct: number,
+      bonuses: { thievingFlatGp?: number; thievingMinGpPct?: number } = {}
+    ) => {
       const snap = makeBaseSnapshot({ gp: 0 });
       snap.skills["melvorD:Thieving"] = {
         ...snap.skills["melvorD:Firemaking"]!,
@@ -1790,6 +1794,7 @@ describe("planner", () => {
             expectedLootGp: 0,
             inputs: [],
             productQty: 1,
+            ...bonuses,
           },
         ],
       };
@@ -1798,6 +1803,9 @@ describe("planner", () => {
     };
     expect(deficit(100, 0)).toBeLessThan(deficit(0, 0));
     expect(deficit(100, 100)).toBeCloseTo(deficit(100, 0));
+    // Mean 50 unaided; 60 rolled + 100 flat with both bonuses.
+    const bonuses = { thievingFlatGp: 100, thievingMinGpPct: 20 };
+    expect(deficit(0, 0, bonuses) - deficit(100, 0, bonuses)).toBeCloseTo((deficit(0, 0) - deficit(100, 0)) * 3.2);
   });
 
   it("avoids phantom passive-GP double subtraction under reuse and notes Stardust surplus on Secret Stardust Potion", () => {

@@ -432,10 +432,12 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
 
   const thievingCurrencyGpByActionId = new Map<string, number>();
   for (const act of snapshot.skills["melvorD:Thieving"]?.masteryActions ?? []) {
-    thievingCurrencyGpByActionId.set(
-      act.id,
-      act.maxCurrencyGp !== undefined ? act.maxCurrencyGp * 0.5 : thievingGpFallbackGp(act.levelReq)
-    );
+    // What a GP% bonus multiplies: the roll (raised by any minimum-roll bonus) plus flat GP.
+    const rolledGp =
+      act.maxCurrencyGp !== undefined
+        ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
+        : thievingGpFallbackGp(act.levelReq);
+    thievingCurrencyGpByActionId.set(act.id, rolledGp + (act.thievingFlatGp ?? 0));
   }
 
   const surplusActionMeta = new Map<
