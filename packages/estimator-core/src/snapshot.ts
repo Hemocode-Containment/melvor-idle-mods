@@ -1881,6 +1881,7 @@ function buildStaticCombatCatalog(gameObj: Game): Omit<CombatCatalogSnapshot, "o
       }
     }
     const specSpecs = extractSpecialAttackSpecs(raw.specialAttacks, raw.overrideSpecialChances);
+    const flatResistancePct = extractModSum(md, "flatResistance");
 
     equipment[raw.id] = {
       id: raw.id,
@@ -1903,7 +1904,8 @@ function buildStaticCombatCatalog(gameObj: Game): Omit<CombatCatalogSnapshot, "o
       meleeDefenceBonus: num(eq.meleeDefenceBonus, 0),
       rangedDefenceBonus: num(eq.rangedDefenceBonus, 0),
       magicDefenceBonus: num(eq.magicDefenceBonus, 0),
-      damageReductionPct: num(eq.resistance, 0) + extractModSum(md, "flatResistance"),
+      damageReductionPct: num(eq.resistance, 0) + flatResistancePct,
+      ...(flatResistancePct !== 0 ? { flatResistancePct } : {}),
       ...(extractModSum(md, "evasion") !== 0 ? { evasionPct: extractModSum(md, "evasion") } : {}),
       ...(extractModSum(md, "meleeEvasion") !== 0 ? { meleeEvasionPct: extractModSum(md, "meleeEvasion") } : {}),
       ...(extractModSum(md, "rangedEvasion") !== 0 ? { rangedEvasionPct: extractModSum(md, "rangedEvasion") } : {}),

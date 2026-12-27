@@ -423,6 +423,25 @@ function pruneMilestoneSlot(
   return kept;
 }
 
+// Strip equipment stats before applying conditional modifiers, which can affect the same fields.
+function passiveSlotGear(item: CombatEquipmentItemSnapshot): CombatEquipmentItemSnapshot {
+  return {
+    ...item,
+    stabAttackBonus: 0,
+    slashAttackBonus: 0,
+    blockAttackBonus: 0,
+    meleeStrengthBonus: 0,
+    rangedAttackBonus: 0,
+    rangedStrengthBonus: 0,
+    magicAttackBonus: 0,
+    magicDamageBonus: 0,
+    meleeDefenceBonus: 0,
+    rangedDefenceBonus: 0,
+    magicDefenceBonus: 0,
+    damageReductionPct: item.flatResistancePct ?? 0,
+  };
+}
+
 function getCombatIndex(snapshot: CompletionSnapshot, style: CombatStyle): CachedStaticCombatIndex {
   const cached = COMBAT_INDEX_CACHE.get(snapshot);
   if (cached) return cached[style];
@@ -443,7 +462,7 @@ function getCombatIndex(snapshot: CompletionSnapshot, style: CombatStyle): Cache
         list = [];
         bySlot.set(slot, list);
       }
-      list.push({ item, owned });
+      list.push({ item: slot === "melvorD:Passive" ? passiveSlotGear(item) : item, owned });
     }
   };
   // Preserve owned-first tie breaking in both progression modes.

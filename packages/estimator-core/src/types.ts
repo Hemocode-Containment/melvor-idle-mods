@@ -427,6 +427,8 @@ export interface CombatEquipmentItemSnapshot {
   rangedDefenceBonus: number;
   magicDefenceBonus: number;
   damageReductionPct: number;
+  /** The flatResistance modifier included in damageReductionPct, excluding armour stats. */
+  flatResistancePct?: number;
   evasionPct?: number;
   meleeEvasionPct?: number;
   rangedEvasionPct?: number;

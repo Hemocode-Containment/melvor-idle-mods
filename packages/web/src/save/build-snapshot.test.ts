@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
+import { buildVirtualCombatLoadout } from "../../../estimator-core/src/combat-sim.ts";
+import { emptySimModifiers } from "../../../estimator-core/src/mastery-sim.ts";
 import { buildSummoningSynergies, type CapeCatalogV2 } from "./catalog-capture.ts";
 import { decodeSave } from "./decode.ts";
 import { buildSnapshotFromSave } from "./game-adapter.ts";
@@ -16,6 +18,39 @@ const catalogRaw = gunzipSync(
 const catalog = JSON.parse(catalogRaw) as CapeCatalogV2;
 
 describe("buildSnapshotFromSave (synthetic fixtures)", () => {
+  it("preserves modifier resistance in virtual Passive gear from the shipped catalog", () => {
+    const guardian = "melvorF:Guardian_Amulet";
+    const fury = "melvorD:Fury_of_the_Elemental_Zodiac";
+    const frozen = JSON.parse(catalogRaw) as CapeCatalogV2;
+    const original = frozen.data.combatCatalog.equipment[guardian]!;
+    const capture = (hasGuardian: boolean) => buildSnapshotFromSave(createSyntheticParsedSave({
+      dungeonCompletions: { "melvorF:Into_the_Mist": 1 },
+      bankItems: { [fury]: 1, ...(hasGuardian ? { [guardian]: 1 } : {}) },
+    }), frozen);
+    const mods = emptySimModifiers();
+    const control = buildVirtualCombatLoadout({ snapshot: capture(false), style: "melee", mods });
+    const snapshot = capture(true);
+    const loadout = buildVirtualCombatLoadout({ snapshot, style: "melee", mods });
+
+    expect(original.flatResistancePct).toBeUndefined();
+    expect(frozen.data.combatCatalog.equipment[guardian]).toBe(original);
+    expect(snapshot.combatCatalog!.equipment[guardian]?.flatResistancePct).toBe(5);
+    expect(loadout.slots["melvorD:Amulet"]?.id).toBe(fury);
+    expect(loadout.slots["melvorD:Passive"]?.id).toBe(guardian);
+    expect(loadout.damageReductionPct).toBe(control.damageReductionPct + 5);
+  });
+
+  it("excludes non-Normal resistance modifiers when hydrating a frozen catalog", () => {
+    const guardian = "melvorF:Guardian_Amulet";
+    const frozen = JSON.parse(catalogRaw) as CapeCatalogV2;
+    frozen.allItemModifiers[guardian]!.modifiers.push({
+      modifierId: "melvorD:flatResistance", value: 99, damageTypeId: "melvorItA:Abyssal",
+    });
+    const snapshot = buildSnapshotFromSave(createSyntheticParsedSave(), frozen);
+    expect(snapshot.combatCatalog!.equipment[guardian]?.flatResistancePct).toBe(5);
+    expect(frozen.data.combatCatalog.equipment[guardian]?.flatResistancePct).toBeUndefined();
+  });
+
   it("detects Passive slot unlock from Into the Mist completions and checks Passive-slot items", () => {
     const lockedSave = createSyntheticParsedSave({
       dungeonCompletions: {},
