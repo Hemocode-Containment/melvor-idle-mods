@@ -1,4 +1,4 @@
-import type { RngRangeHours, SkillSnapshot } from "./types.ts";
+import type { CompletionSnapshot, RngRangeHours, SkillSnapshot } from "./types.ts";
 
 export const TICK_INTERVAL_MS = 50;
 export const MIN_ACTION_INTERVAL_MS = 250;
@@ -45,6 +45,22 @@ export function thievingGpPerSuccess(act: SkillSnapshot["masteryActions"][number
       ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
       : act.expectedLootGp !== undefined ? 0 : thievingGpFallbackGp(act.levelReq);
   return rolledGp + (act.thievingFlatGp ?? 0);
+}
+
+/** GP from `kills` of each monster; `extraPct` is GP% beyond the save's live global and combat bonuses. */
+export function monsterCoinGp(
+  snapshot: CompletionSnapshot,
+  kills: Record<string, number>,
+  extraPct: number
+): number {
+  const { dropGainPct = 0, flatPerDrop = 0, flatPerReward = 0 } = snapshot.combatGp ?? {};
+  const mult = Math.max(0.25, 1 + (snapshot.globalModifiers.currencyGainPct + dropGainPct + extraPct) / 100);
+  let total = 0;
+  for (const [monsterId, count] of Object.entries(kills)) {
+    const drop = snapshot.monsters[monsterId]?.gpDrop;
+    if (drop) total += count * (((drop.min + drop.max) / 2 + flatPerDrop) * mult + flatPerReward);
+  }
+  return total;
 }
 
 /**

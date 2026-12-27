@@ -467,6 +467,7 @@ describe("combat-sim", () => {
         foodHpUsed: 0,
         prayerPointsUsed: 0,
         runesUsed: 0,
+        killsByMonster: {},
       },
     });
     expect(withHugeGrindCredit.combatSkillsHours).toBeLessThan(baseSim.combatSkillsHours * 0.35);
@@ -896,6 +897,7 @@ describe("combat-sim", () => {
         foodHpUsed: 0,
         prayerPointsUsed: 0,
         runesUsed: 0,
+        killsByMonster: {},
       },
     });
 
@@ -981,6 +983,7 @@ describe("combat-sim", () => {
         foodHpUsed: 0,
         prayerPointsUsed: 0,
         runesUsed: 0,
+        killsByMonster: {},
       },
     });
     // The simulation credits every remaining Prayer XP to the monster grinds, so nothing is left to train solo.

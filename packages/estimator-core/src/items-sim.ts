@@ -5,6 +5,7 @@ import {
 } from "./combat-sim.ts";
 import type { CombatGrindCredit } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
+import { addDungeonClearKills, addKills } from "./combat-sim.ts";
 import { effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import {
@@ -37,6 +38,8 @@ export interface GpEconomySummary {
   totalGpNeeded: number;
   netGpToFarm: number;
   activeGpFarmHours: number;
+  /** Run length the Town Hall decision assumed. */
+  estimatedActiveRunHours: number;
   townHallBreakEvenHours?: number;
 }
 
@@ -554,6 +557,7 @@ export function estimateDynamicGpEconomy(params: {
     totalGpNeeded,
     netGpToFarm,
     activeGpFarmHours: netGpToFarm === 0 ? 0 : netGpToFarm / activeGpPerHour,
+    estimatedActiveRunHours,
     ...(townHallBreakEvenHours !== undefined ? { townHallBreakEvenHours } : {}),
   };
 }
@@ -1116,6 +1120,7 @@ export function estimateItemsAndEconomy(params: {
       if (bestPick.extraSc) scNeeded += bestPick.extraSc;
       if (bestPick.dungeonCreditId) {
         dungeonClearsCredited[bestPick.dungeonCreditId] = (dungeonClearsCredited[bestPick.dungeonCreditId] ?? 0) + 1;
+        addDungeonClearKills(grindCredit.killsByMonster, snapshot, bestPick.dungeonCreditId, 1);
         const clear = getDungeon(bestPick.dungeonCreditId);
         grindCredit.earnedXp.attack += clear.xpPerClear.attack;
         grindCredit.earnedXp.strength += clear.xpPerClear.strength;
@@ -1152,6 +1157,7 @@ export function estimateItemsAndEconomy(params: {
       const clear = getDungeon(cu.dungeonId);
       const mult = cc.expectedOpens / lootDoubleFactor;
       dungeonClearsCredited[cu.dungeonId] = (dungeonClearsCredited[cu.dungeonId] ?? 0) + mult;
+      addDungeonClearKills(grindCredit.killsByMonster, snapshot, cu.dungeonId, mult);
       grindCredit.earnedXp.attack += clear.xpPerClear.attack * mult;
       grindCredit.earnedXp.strength += clear.xpPerClear.strength * mult;
       grindCredit.earnedXp.defence += clear.xpPerClear.defence * mult;
@@ -1169,6 +1175,7 @@ export function estimateItemsAndEconomy(params: {
         const killH = mf.secondsPerKill / 3600;
         const mult = cc.expectedOpens / lootDoubleFactor;
         const monSnap = snapshot.monsters[cu.monsterId];
+        addKills(grindCredit.killsByMonster, cu.monsterId, mult);
         if (monSnap?.slayerAreaId) {
           slayerAreaKillsCredited[monSnap.slayerAreaId] =
             (slayerAreaKillsCredited[monSnap.slayerAreaId] ?? 0) + mult;
@@ -1203,6 +1210,7 @@ export function estimateItemsAndEconomy(params: {
       slayerAreaKillsCredited[monSnap.slayerAreaId] =
         (slayerAreaKillsCredited[monSnap.slayerAreaId] ?? 0) + cc.expectedOpens;
     }
+    addKills(grindCredit.killsByMonster, monsterId, cc.expectedOpens);
     if (mf) {
       grindCredit.earnedXp.attack += mf.xpPerKill.attack * cc.expectedOpens;
       grindCredit.earnedXp.strength += mf.xpPerKill.strength * cc.expectedOpens;

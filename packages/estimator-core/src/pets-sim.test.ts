@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
+import { emptyCombatGrindCredit } from "./combat-sim.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import { evaluateStrongholdClear, simulateRemainingPets } from "./pets-sim.ts";
 import type { CompletionSnapshot, SkillSnapshot } from "./types.ts";
@@ -351,18 +352,8 @@ describe("pets-sim", () => {
         },
       },
     });
-    const credit1 = {
-      earnedXp: { attack: 0, strength: 0, defence: 0, hitpoints: 0, ranged: 0, magic: 0, prayer: 0, slayer: 0 },
-      foodHpUsed: 0,
-      prayerPointsUsed: 0,
-      runesUsed: 0,
-    };
-    const credit2 = {
-      earnedXp: { attack: 0, strength: 0, defence: 0, hitpoints: 0, ranged: 0, magic: 0, prayer: 0, slayer: 0 },
-      foodHpUsed: 0,
-      prayerPointsUsed: 0,
-      runesUsed: 0,
-    };
+    const credit1 = emptyCombatGrindCredit();
+    const credit2 = emptyCombatGrindCredit();
     const first = simulateRemainingPets({
       snapshot: base,
       mods: emptySimModifiers(),

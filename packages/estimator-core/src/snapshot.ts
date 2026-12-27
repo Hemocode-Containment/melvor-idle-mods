@@ -262,6 +262,19 @@ function baseIntervalForLive(act: Record<string, unknown>, fallbackSkillBase = 0
   return Math.max(0, own > 0 ? own : fallbackSkillBase);
 }
 
+/** Live bonuses to coins from monster kills, beyond the global GP% share. */
+function readCombatGpBonuses(gameObj: Game): NonNullable<CompletionSnapshot["combatGp"]> {
+  const gp = gameObj.gp as unknown as { modQuery?: unknown } | undefined;
+  const mods = gameObj.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
+  const read = (id: string): number =>
+    gp?.modQuery && typeof mods?.getValue === "function" ? num(safeCall(() => mods.getValue!(id, gp.modQuery), 0), 0) : 0;
+  return {
+    dropGainPct: read("melvorD:currencyGainFromMonsterDrops") + read("melvorD:currencyGainFromCombat"),
+    flatPerDrop: read("melvorD:flatCurrencyGainFromMonsterDrops"),
+    flatPerReward: read("melvorD:flatCurrencyGain"),
+  };
+}
+
 /** GP bonuses from current gear, pets and other live modifiers for one Agility obstacle. */
 function readAgilityGpBonuses(
   skill: AnySkill,
@@ -2346,6 +2359,25 @@ export function buildStaticBaseCatalog(gameObj: Game): StaticBaseCatalog {
     }
   }
 
+  // Coins come from the area, not only the monster: in a dungeon only the last monster pays.
+  const coinDropMonsterIds = new Set<string>();
+  const strongholdRegistry = "strongholds" in gameObj ? gameObj.strongholds : undefined;
+  for (const registry of [gameObj.combatAreas, gameObj.slayerAreas, strongholdRegistry]) {
+    // Narrowed from the live registry shape shared by all three area kinds.
+    const areaRegistry = registry as
+      | { allObjects?: Array<{ dropsCurrency?: boolean; monsters?: Array<{ id?: string }> }> }
+      | undefined;
+    for (const area of areaRegistry?.allObjects ?? []) {
+      if (area.dropsCurrency === false) continue;
+      for (const m of area.monsters ?? []) if (m.id) coinDropMonsterIds.add(m.id);
+    }
+  }
+
+  for (const dungeon of gameObj.dungeons?.allObjects ?? []) {
+    const last = dungeon.monsters?.at(-1)?.id;
+    if (last) coinDropMonsterIds.add(last);
+  }
+
   const monsters: StaticMonsterTemplate[] = [];
   for (const monster of gameObj.monsters?.allObjects ?? []) {
     if (!isBaseNamespace(monster.namespace) || monster.ignoreCompletion) continue;
@@ -2508,6 +2540,11 @@ export function buildStaticBaseCatalog(gameObj: Game): StaticBaseCatalog {
     );
     const totalLootW = Math.max(1, num(monster.lootTable?.totalWeight, 1));
     const lootChance = Math.max(0, Math.min(1, num(monster.lootChance, 100) / 100));
+    // The mod typings omit the min/max coin shape the live game uses.
+    const currencyDrops = ("currencyDrops" in monster ? monster.currencyDrops : undefined) as
+      | Array<{ currency?: { id?: string }; min?: number; max?: number }>
+      | undefined;
+    const coinDrop = currencyDrops?.find((c) => c.currency?.id === "melvorD:GP");
     const monsterPassives = (
       (monster as unknown as { passives?: Array<{ modifiers?: unknown }> }).passives ?? []
     ).flatMap((p) => parseModEffects(p?.modifiers));
@@ -2547,6 +2584,9 @@ export function buildStaticBaseCatalog(gameObj: Game): StaticBaseCatalog {
         dungeonId: monsterDungeon.get(monster.id),
         strongholdId: monsterStronghold.get(monster.id),
         ...(specialSummary ? { specialSummary } : {}),
+        ...(coinDrop && coinDropMonsterIds.has(monster.id)
+          ? { gpDrop: { min: num(coinDrop.min, 0), max: num(coinDrop.max, 0) } }
+          : {}),
         dropItems: (monster.lootTable?.drops ?? [])
           .filter((d) => d?.item?.id)
           .map((d) => ({
@@ -3973,6 +4013,7 @@ export function captureCompletionSnapshot(
         ?.equipment?.equippedArray?.some((slot) => slot?.item?.id === "melvorF:Summoning_Familiar_Leprechaun")
     ),
     activePotions,
+    combatGp: readCombatGpBonuses(gameObj),
     fishingSecretAreaUnlocked,
     townshipTasksCompleted: tsTasksCompleted,
     townshipBuildingCount: tsBuildingCount,

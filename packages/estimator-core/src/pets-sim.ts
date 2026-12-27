@@ -1,4 +1,7 @@
 import {
+  addDungeonClearKills,
+  addKills,
+  mergeKills,
   buildVirtualCombatLoadout,
   combatModsCacheKey,
   counterAttackStyle,
@@ -462,6 +465,7 @@ export function simulateCombatPets(params: {
   const combatKey = `${allowManualBossClears ? 1 : 0}|${combatModsCacheKey(mods)}|d:${serializeCreditRecord(dungeonClearsCredited)}|s:${serializeCreditRecord(slayerAreaKillsCredited)}`;
   const cachedCombat = combatCache.get(combatKey);
   if (cachedCombat) {
+    if (grindCredit) mergeKills(grindCredit.killsByMonster, cachedCombat.credit.killsByMonster);
     addCredit(
       grindCredit,
       cachedCombat.credit.earnedXp,
@@ -504,6 +508,7 @@ export function simulateCombatPets(params: {
         }
       }
       const expectedClears = prereqClears + q.expected;
+      for (const mid of sh?.monsterIds ?? []) addKills(localCombatCredit.killsByMonster, mid, expectedClears);
       addCredit(localCombatCredit, clear.xpPerClear, expectedClears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
       const strongholdPart = {
         expectedHours: expectedClears * hoursPerClear,
@@ -547,6 +552,7 @@ export function simulateCombatPets(params: {
                   : 0;
           const uncreditedClears = Math.max(0, remClears - firstClearInItems);
           addCredit(localCombatCredit, clear.xpPerClear, uncreditedClears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
+          addDungeonClearKills(localCombatCredit.killsByMonster, snapshot, pet.sourceId, uncreditedClears);
           const fixedDungeonPart = {
             expectedHours: uncreditedClears * hoursPerAttempt,
             p50Hours: uncreditedClears * hoursPerAttempt,
@@ -564,6 +570,7 @@ export function simulateCombatPets(params: {
           const pMiss = creditedClears > 0 ? Math.exp(-creditedClears / weight) : 1;
           const residualExp = q.expected * pMiss;
           addCredit(localCombatCredit, clear.xpPerClear, residualExp, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
+          addDungeonClearKills(localCombatCredit.killsByMonster, snapshot, pet.sourceId, residualExp);
           const dungeonPart = {
             expectedHours: residualExp * hoursPerAttempt,
             p50Hours: Math.max(0, q.p50 - creditedClears) * hoursPerAttempt,
@@ -594,6 +601,7 @@ export function simulateCombatPets(params: {
             allowManualClears: allowManualBossClears,
           });
           hoursPerAttempt = fight.secondsPerKill / 3600;
+          addKills(localCombatCredit.killsByMonster, m.id, remKills);
           addCredit(
             localCombatCredit,
             fight.xpPerKill,
@@ -629,6 +637,7 @@ export function simulateCombatPets(params: {
           : [];
         if (areaMonsters.length > 0) {
           let fastest: ReturnType<typeof evaluateBestMonsterFight> | undefined;
+          let fastestId = "";
           for (const am of areaMonsters) {
             const f = evaluateBestMonsterFight({
               snapshot,
@@ -639,10 +648,12 @@ export function simulateCombatPets(params: {
             });
             if (!fastest || f.secondsPerKill < fastest.secondsPerKill) {
               fastest = f;
+              fastestId = am.id;
             }
           }
           if (fastest) {
             const h = fastest.secondsPerKill / 3600;
+            addKills(localCombatCredit.killsByMonster, fastestId, residualExp);
             addCredit(
               localCombatCredit,
               fastest.xpPerKill,
@@ -672,6 +683,7 @@ export function simulateCombatPets(params: {
 
   const combatRng = sumRngHours(combatParts);
   combatCache.set(combatKey, { rng: combatRng, credit: localCombatCredit, rows });
+  if (grindCredit) mergeKills(grindCredit.killsByMonster, localCombatCredit.killsByMonster);
   addCredit(
     grindCredit,
     localCombatCredit.earnedXp,

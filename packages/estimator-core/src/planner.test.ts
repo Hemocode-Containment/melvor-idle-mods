@@ -1766,6 +1766,23 @@ describe("planner", () => {
     }
   });
 
+  it("counts coins from remaining kills with the live drop bonuses, and nothing where no coins drop", () => {
+    const deficit = (gpDrop?: { min: number; max: number }, dropGainPct = 0, flatPerDrop = 0) => {
+      const snap = makeBaseSnapshot({ gp: 0 });
+      // One unkilled monster; its training and log kills are the only difference between calls.
+      const monster = Object.values(snap.monsters)[0]!;
+      snap.monsters = { [monster.id]: { ...monster, killCount: 0, ...(gpDrop ? { gpDrop } : {}) } };
+      snap.combatGp = { dropGainPct, flatPerDrop, flatPerReward: 0 };
+      return evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, emptySimModifiers()).reuseContext.finalGpEconomy
+        .netGpToFarm;
+    };
+    const noCoins = deficit();
+    const base = noCoins - deficit({ min: 10, max: 30 });
+    expect(base).toBeGreaterThan(0);
+    expect(noCoins - deficit({ min: 10, max: 30 }, 100)).toBeCloseTo(base * 2);
+    expect(noCoins - deficit({ min: 10, max: 30 }, 0, 20)).toBeCloseTo(base * 2);
+  });
+
   it("credits only built Agility laps, timing each obstacle without reapplying live bonuses", () => {
     const skillId = "melvorD:Agility";
     const estimate = (built: boolean, agilityGpGainPct = 0) => {

@@ -2,6 +2,8 @@ import {
   combatSkillArrival,
   counterAttackStyle,
   emptyCombatGrindCredit,
+  addKills,
+  mergeKills,
   estimateSlayerCoinsPerHour,
   evaluateBestMonsterFight,
   evaluateDetailedDungeonClear,
@@ -23,6 +25,7 @@ import {
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
   thievingGpPerSuccess,
+  monsterCoinGp,
   modifyXp,
   sumRngHours,
   xpForLevel,
@@ -306,6 +309,7 @@ function estimateRemainingMonstersHours(
     const hours = fight.secondsPerKill / 3600;
     totalHours += hours;
     if (grindCredit) {
+      addKills(grindCredit.killsByMonster, m.id, 1);
       addGrindCredit(
         grindCredit,
         fight.xpPerKill,
@@ -328,6 +332,8 @@ interface EvalReuseContext {
   preliminaryPassiveGp: number;
   gpPerHour: number;
   gpEconomy: GpEconomySummary;
+  /** `gpEconomy` with every passive source counted; reuse must start again from `gpEconomy`. */
+  finalGpEconomy: GpEconomySummary;
   scEconomy: ScEconomySummary;
   monstersHours: number;
   combatPetsRng: RngRangeHours;
@@ -366,7 +372,6 @@ interface DoublingEconomyIndex {
   surplusActionMeta: Map<string, { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }>;
   miningNoGemsActionIds: Set<string>;
   avgGemSellGp: number;
-  combatBaseGpPerHour: number;
 }
 
 const DOUBLING_ECONOMY_CACHE = new WeakMap<CompletionSnapshot, DoublingEconomyIndex>();
@@ -455,22 +460,6 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
       ? gemWeights.reduce((s, w) => s + (w.weight / Math.max(1, w.totalWeight)) * (snapshot.items[w.itemId]?.sellsForGp ?? 350), 0)
       : 353.75;
 
-  let combatBaseGpPerHour = 0;
-  let monsterSampleCount = 0;
-  for (const m of Object.values(snapshot.monsters)) {
-    if (m.isBoss || m.dropItems.length === 0) continue;
-    let dropGp = 0;
-    for (const d of m.dropItems) {
-      dropGp += d.probability * d.quantity * (snapshot.items[d.itemId]?.sellsForGp ?? 0);
-    }
-    if (dropGp > 0) {
-      const killSec = Math.max(3, (m.attackIntervalMs / 1000) * 3);
-      combatBaseGpPerHour += (dropGp / killSec) * 3600;
-      monsterSampleCount += 1;
-    }
-  }
-  combatBaseGpPerHour = monsterSampleCount > 0 ? combatBaseGpPerHour / monsterSampleCount : 400_000;
-
   const index: DoublingEconomyIndex = {
     consumedItemIds,
     consumersByItem,
@@ -479,7 +468,6 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     surplusActionMeta,
     miningNoGemsActionIds,
     avgGemSellGp,
-    combatBaseGpPerHour,
   };
   DOUBLING_ECONOMY_CACHE.set(snapshot, index);
   return index;
@@ -502,13 +490,13 @@ function computePassiveDoublingCredits(params: {
   sim: SimulateAllResult;
   unitHours: Map<string, number>;
   skillHoursMap: Record<string, number>;
-  combatSkillHours: number;
-  monstersHours: number;
+  /** Kill tallies from drop, pet and monster-log grinds and from combat training. */
+  combatKills: Array<Record<string, number>>;
 }): {
   passiveGpEarned: number;
   thievSupplySavedHours: number;
 } {
-  const { snapshot, mods, sim, unitHours, skillHoursMap, combatSkillHours, monstersHours } = params;
+  const { snapshot, mods, sim, unitHours, skillHoursMap, combatKills } = params;
   const idx = getDoublingEconomyIndex(snapshot);
 
   let passiveGpEarned = 0;
@@ -578,14 +566,15 @@ function computePassiveDoublingCredits(params: {
     }
   }
 
-  // 2b. Agility GP, combat GP, Mining gems, and Firemaking diamonds from Astrology slots.
+  // 2b. Agility laps, monster coins, Mining gems, and Firemaking diamonds from Astrology slots.
   // Laps of the built course pay GP while Agility trains; nothing is assumed for an unbuilt course.
   const agilityHours = skillHoursMap["melvorD:Agility"] ?? 0;
   if (agilityHours > 0) {
     passiveGpEarned += agilityHours * agilityCourseRate(snapshot, mods, { kind: "built" });
   }
-  if (mods.combatGpGainPct > 0) {
-    passiveGpEarned += (combatSkillHours + monstersHours) * idx.combatBaseGpPerHour * (mods.combatGpGainPct / 100);
+  // Item drops are not counted: nothing decides which of them would be sold.
+  for (const kills of combatKills) {
+    passiveGpEarned += monsterCoinGp(snapshot, kills, mods.currencyGainPct + mods.combatGpGainPct);
   }
   if (mods.miningGemChanceBonusPct > 0) {
     const mineRes = sim.results.get("melvorD:Mining");
@@ -901,8 +890,7 @@ export function evaluateRemainingCompletion(
       sim,
       unitHours,
       skillHoursMap,
-      combatSkillHours: reuse?.baselineCombatSkillHours ?? 0,
-      monstersHours,
+      combatKills: [combatGrindCredit.killsByMonster, reuse?.combatSim.killsByMonster ?? {}],
     });
     preliminaryPassiveGp = preliminaryCredits.passiveGpEarned;
     const estCombatForSignet = reuse
@@ -924,6 +912,7 @@ export function evaluateRemainingCompletion(
     scEconomy = itemsRes.scEconomy;
     dungeonClearsCredited = itemsRes.dungeonClearsCredited;
     slayerAreaKillsCredited = itemsRes.slayerAreaKillsCredited;
+    mergeKills(combatGrindCredit.killsByMonster, itemsRes.grindCredit.killsByMonster);
     addGrindCredit(
       combatGrindCredit,
       itemsRes.grindCredit.earnedXp,
@@ -1022,13 +1011,22 @@ export function evaluateRemainingCompletion(
     sim,
     unitHours,
     skillHoursMap,
-    combatSkillHours,
-    monstersHours,
+    combatKills: [combatGrindCredit.killsByMonster, combatSim.killsByMonster],
   });
-  const passiveGpDelta = Math.max(0, credits.passiveGpEarned - preliminaryPassiveGp);
-  if (passiveGpDelta > 0 && gpPerHour > 0 && gpEconomy.activeGpFarmHours > 0) {
-    // Clamp GP reduction to actual active GP farming hours so GP-surplus accounts never subtract from RNG item drops.
-    const gpHourReduction = Math.min(gpEconomy.activeGpFarmHours, passiveGpDelta / gpPerHour);
+  // Grind and training kills are only known now; re-run the GP economy so the deficit and Town Hall
+  // advice include them.
+  let finalGpEconomy = gpEconomy;
+  if (credits.passiveGpEarned > preliminaryPassiveGp) {
+    finalGpEconomy = estimateDynamicGpEconomy({
+      snapshot,
+      mods,
+      totalGpNeeded: gpEconomy.totalGpNeeded,
+      passiveGpEarned: credits.passiveGpEarned,
+      estimatedActiveRunHours: gpEconomy.estimatedActiveRunHours,
+      progressionMode: "milestone",
+    });
+    // Only GP farming hours come off, so GP-surplus accounts never subtract from RNG item drops.
+    const gpHourReduction = Math.max(0, gpEconomy.activeGpFarmHours - finalGpEconomy.activeGpFarmHours);
     itemsRng = {
       expectedHours: Math.max(0, itemsRng.expectedHours - gpHourReduction),
       p50Hours: Math.max(0, itemsRng.p50Hours - gpHourReduction),
@@ -1106,6 +1104,7 @@ export function evaluateRemainingCompletion(
       preliminaryPassiveGp,
       gpPerHour,
       gpEconomy,
+      finalGpEconomy,
       scEconomy,
       monstersHours,
       combatPetsRng,
@@ -1249,7 +1248,7 @@ export function createCompletionPlanJob(
     unitHours: baseline.reuseContext.unitHours,
     longAlloc: baseline.reuseContext.allocation,
     gpPerHour: baseline.reuseContext.gpPerHour,
-    activeGpFarmHours: baseline.reuseContext.gpEconomy.activeGpFarmHours,
+    activeGpFarmHours: baseline.reuseContext.finalGpEconomy.activeGpFarmHours,
     slayerCoinsPerHour: baseline.reuseContext.scEconomy.slayerCoinsPerHour,
     roadmapOrder: config.roadmapOrder ?? "roi",
     fidelityMode,
@@ -1357,7 +1356,7 @@ export function createCompletionPlanJob(
     upkeepHours: baseline.reuseContext.combatSim.upkeepHours * uptimeScale,
   };
 
-  const gpEco = baseline.reuseContext.gpEconomy;
+  const gpEco = baseline.reuseContext.finalGpEconomy;
   const scEco = baseline.reuseContext.scEconomy;
   const ownedGp = estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "owned" });
   const economySummary: EconomyEstimateSummary = {

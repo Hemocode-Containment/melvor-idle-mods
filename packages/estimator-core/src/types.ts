@@ -253,6 +253,8 @@ export interface MonsterSnapshot {
   minHit?: number;
   passives?: ModEffectSpec[];
   specialAttacks?: SpecialAttackSpec[];
+  /** Coin range per kill; absent when the monster is only fought where no coins drop. */
+  gpDrop?: { min: number; max: number };
   dropItems: Array<{ itemId: string; probability: number; quantity: number }>;
 }
 
@@ -699,6 +701,8 @@ export interface CompletionSnapshot {
   unlockedSummoningSynergies?: string[];
   /** Sorted `familiarA|familiarB` key of the synergy equipped right now (already baked into live modifiers). */
   activeSummoningSynergyKey?: string;
+  /** Live bonuses to monster coin drops, excluding the global GP% share. */
+  combatGp?: { dropGainPct: number; flatPerDrop: number; flatPerReward: number };
   /** The Leprechaun familiar is in the active equipment set. */
   leprechaunEquipped?: boolean;
   activePotions?: Record<string, { itemId: string; charges: number }>;
