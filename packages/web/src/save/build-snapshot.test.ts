@@ -416,6 +416,30 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(snap.combat.passiveModifiers?.slayerCoinLifestealPct).toBe(50);
   });
 
+  it("keeps Wolf lifesteal but pays Slayer Coins only once the Cyclops synergy unlocks", () => {
+    const capture = (wolfMarks: number) => {
+      const save = createSyntheticParsedSave({
+        equipment: [
+          { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Cyclops" },
+          { slot: "melvorD:Summon2", item: "melvorF:Summoning_Familiar_Wolf" },
+          { slot: "melvorD:Helmet", item: "melvorF:Elder_Crown" },
+        ],
+        skills: {
+          "melvorD:Summoning": {
+            xp: 1_000_000,
+            unlocked: true,
+            skillSpecific: { marksUnlocked: { "melvorF:Wolf": wolfMarks, "melvorF:Cyclops": 6 } },
+          },
+        },
+      });
+      return buildSnapshotFromSave(save, catalog).combat.passiveModifiers;
+    };
+
+    // The selected helmet, unlike the familiar, is reapplied by the combat loadout.
+    expect(capture(30)).toMatchObject({ lifestealPct: 2, slayerCoinLifestealPct: 0 });
+    expect(capture(31)).toMatchObject({ lifestealPct: 2, slayerCoinLifestealPct: 200 });
+  });
+
   it("treats the Leprechaun as worn only in the active equipment set", () => {
     const leprechaun = { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Leprechaun" };
     const active = createSyntheticParsedSave({ equipment: [leprechaun] });

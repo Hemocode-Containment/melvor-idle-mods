@@ -3364,6 +3364,10 @@ function computePassiveCombatModifiers(
   const styleNow = gameObj.combat?.player?.attackType;
   for (const item of activeSetItems) {
     addSubMods(item.modifiers);
+    // Wolf is not re-equipped by the loadout, so its lifesteal stays with the current familiar payout.
+    if (item.id === "melvorF:Summoning_Familiar_Wolf") {
+      eqSub["melvorD:lifesteal"] = (eqSub["melvorD:lifesteal"] ?? 0) - (readRawModMap(item.modifiers)["melvorD:lifesteal"] ?? 0);
+    }
     if (liveConditions) {
       // The manager keys by condition identity, including inactive entries and non-gear sources.
       for (const condition of item.conditionalModifiers ?? []) {
