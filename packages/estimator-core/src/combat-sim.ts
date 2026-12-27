@@ -15,6 +15,9 @@ import {
   BLEED_ATTACKS,
   BLEED_GEAR,
   SAVAGE_SPIKE_BLEEDING_BONUS,
+  DOTS,
+  DOT_ATTACKS,
+  DOT_GEAR,
   computeHitChance,
   effectivePreservationRatio,
   meanMonsterDropGp,
@@ -1484,6 +1487,8 @@ export function evaluateDetailedMonsterFight(params: {
   const canBleed = !ignoresBleed(monster);
   const gear = Object.values(loadout.slots);
   let rendChance = 0;
+  // Chance per attack that the equipped attacks apply Burn or Poison.
+  const attackDot = { burn: 0, poison: 0 };
   const activePlayerSpecs =
     loadout.style === "magic" && loadout.spell?.specialAttack
       ? [loadout.spell.specialAttack]
@@ -1538,6 +1543,8 @@ export function evaluateDetailedMonsterFight(params: {
       const specCycleSec = playerAtkSec + Math.max(0, spec.attackCount - 1) * spec.attackIntervalMs / 1000;
       expectedSpecSec += prob * specCycleSec;
       expectedSpecDmg += prob * effHitP * specDmgSum;
+      attackDot.burn += prob * effHitP * ((DOT_ATTACKS[spec.id ?? ""]?.burn ?? 0) / 100);
+      attackDot.poison += prob * effHitP * ((DOT_ATTACKS[spec.id ?? ""]?.poison ?? 0) / 100);
       if (spec.id === "melvorF:Rend") rendChance += prob * effHitP;
       if (bleed && canBleed) {
         const chance = prob * effHitP;
@@ -1652,6 +1659,7 @@ export function evaluateDetailedMonsterFight(params: {
   let bleedChance = 0;
   let weightedBleedTick = 0;
   let peakBleedTick = 0;
+  const hide = monster.id === "melvorF:LegaranWurm" ? 0.2 : 0;
   let poisonChance = 0;
   let spikeChance = 0;
   let poisonedSpikeTick = 0;
@@ -1666,6 +1674,15 @@ export function evaluateDetailedMonsterFight(params: {
     );
   };
   const monsterMinHit = Math.min(monster.maxHit, Math.max(1, monster.minHit ?? 1));
+  // Worn gear plus the active Combat potion.
+  const dotGear = [
+    ...gear.map((item) => item.id),
+    snapshot.activePotions?.["melvorD:Combat"]?.itemId ?? "",
+  ].map((id) => DOT_GEAR[id] ?? {});
+  const burnResist = 1 - Math.min(1, dotGear.reduce((s, g) => s + (g.burnIgnore ?? 0), 0) / 100);
+  const poisonResist = 1 - Math.min(1, dotGear.reduce((s, g) => s + (g.poisonIgnore ?? 0), 0) / 100);
+  // Chance per enemy attack that the player is burned or poisoned.
+  const enemyDot = { burn: 0, poison: 0 };
 
   if (mSpecs && mSpecs.length > 0) {
     const normalAvgHit = (monsterMinHit + monster.maxHit) / 2;
@@ -1692,8 +1709,8 @@ export function evaluateDetailedMonsterFight(params: {
       const bleedingHitP = sp.cantMiss ? protectMitigation : bleedingHitChance;
       enemyExtraSeconds += prob * Math.max(0, sp.attackCount - 1) * sp.attackIntervalMs / 1000;
       // Poisonous Hide and Toxic Needles are distinct chances on a landed strike.
-      const hide = monster.id === "melvorF:LegaranWurm" ? 0.2 : 0;
-      const poisonPerHit = sp.id === "melvorF:ToxicNeedles" ? 1 - (1 - hide) * 0.8 : hide;
+      const attackPoison = (DOT_ATTACKS[sp.id ?? ""]?.poison ?? 0) / 100;
+      const poisonPerHit = 1 - (1 - hide) * (1 - attackPoison);
       if (poisonPerHit > 0) poisonChance += prob * (1 - (1 - effHitP * poisonPerHit) ** sp.attackCount);
       weightedSpecHits += prob * effHitP * sp.attackCount;
       weightedSpecFirstHits += prob * (1 - (1 - effHitP) ** sp.attackCount);
@@ -1730,6 +1747,7 @@ export function evaluateDetailedMonsterFight(params: {
       enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, turnPeak);
       const expectedActualDmg = prob * effHitP * specAvgDmg * incomingFactor;
       weightedSpecDmg += prob * effHitP * specAvgDmg;
+      enemyDot.burn += prob * effHitP * ((DOT_ATTACKS[sp.id ?? ""]?.burn ?? 0) / 100) * burnResist;
       bleedingTurnDamage += prob * bleedingHitP * specAvgDmg;
       const bleed = BLEED_ATTACKS[sp.id ?? ""];
       if (bleed && effHitP > 0 && bleedIgnore < 1) {
@@ -1759,6 +1777,7 @@ export function evaluateDetailedMonsterFight(params: {
       enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, Math.floor(monster.maxHit * stunMult * incomingFactor));
       firstHitBleed(normalFrac * monsterHitChance, monsterMinHit, monster.maxHit, 1);
       bleedingTurnDamage += normalFrac * bleedingHitChance * normalAvgHit;
+      poisonChance += normalFrac * monsterHitChance * hide;
     }
     enemyHitsPerTurn = normalFrac * monsterHitChance + weightedSpecHits;
     enemyFirstHitsPerTurn = normalFrac * monsterHitChance + weightedSpecFirstHits;
@@ -1771,6 +1790,7 @@ export function evaluateDetailedMonsterFight(params: {
     enemyMaxHitAfterDr = Math.floor((monster.specialSummary?.peakRawHit ?? monster.maxHit) * specDb * incomingFactor);
     expectedEnemyDmgPerTurn = monster.maxHit * 0.5 * enemySpecMult * monsterHitChance * specDb;
     firstHitBleed(monsterHitChance, monsterMinHit, monster.maxHit, enemySpecMult * specDb);
+    poisonChance = monsterHitChance * hide;
   }
 
   enemyTurnHealHp +=
@@ -1780,9 +1800,19 @@ export function evaluateDetailedMonsterFight(params: {
       : 0;
   const enemyAtkSec = Math.max(0.25, monster.attackIntervalMs / 1000) + enemyExtraSeconds;
   const enemyHealPerSec = enemyTurnHealHp / enemyAtkSec;
+  enemyDot.poison = poisonChance * poisonResist;
+  // Auto-eat keeps the player around three quarters of maximum HP, which is what Burn takes a share of.
+  let enemyDotDps = 0;
+  for (const kind of ["burn", "poison"] as const) {
+    if (enemyDot[kind] <= 0) continue;
+    const dot = DOTS[kind];
+    const cycle = dot.seconds + enemyAtkSec / enemyDot[kind];
+    const basis = kind === "burn" ? maxHp * 0.75 : maxHp;
+    enemyDotDps += (Math.min(dot.cap, (basis * dot.maxHpPct) / 100) * (1 - totalDr / 100)) / cycle;
+  }
   if (spikeChance > 0) {
-    const poisonIgnore = gear.some((it) => it.id === "melvorF:Poison_Virulence_Gloves") ? 0.1 : 0;
-    const poisonedTurns = poisonChance * (1 - poisonIgnore) * blockedTurns(enemyAtkSec, poisonIgnore, 2.5);
+    const poisonIgnore = 1 - poisonResist;
+    const poisonedTurns = enemyDot.poison * blockedTurns(enemyAtkSec, poisonIgnore, 2.5);
     const poisonedShare = poisonedTurns / (1 + poisonedTurns);
     // The Poisoned roll contributes zero without prior poison, but the applied
     // effect still ticks for the DOT minimum. A later poison cannot change it.
@@ -1806,7 +1836,7 @@ export function evaluateDetailedMonsterFight(params: {
     (bleedingTurnDamage + savageDamage) * bleedingFactor * playerBleedingShare
   ) / enemyAtkSec;
   enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, peakBleedTick, occupied > 0 ? savagePeak : 0);
-  const enemyRawDps = directEnemyDps + enemyBleedDps;
+  const enemyRawDps = directEnemyDps + enemyBleedDps + enemyDotDps;
   const passiveMods = snapshot.combat.passiveModifiers ?? emptyPassive();
   const reflectDps =
     enemyRawDps * ((mods.combatReflectPct + (passiveMods.reflectDamagePct ?? 0)) / 100) +
@@ -1829,7 +1859,32 @@ export function evaluateDetailedMonsterFight(params: {
   const directDps = effectiveAvgDamagePerHit * playerCyclesPerSec;
   const killSecBeforeBleed = monster.maxHitpoints / Math.max(1, directDps + reflectDps + summonNetDps);
   const bleedDps = outgoingBleedDps(weaponBleed, 1 / playerCyclesPerSec, ringBleed, enemyAtkSec, killSecBeforeBleed);
-  const grossDps = directDps + bleedDps + reflectDps + summonNetDps;
+  // Burn and Poison on the monster, from attacks, gear, the familiar, and hits taken.
+  const gearDot = (pick: (g: (typeof dotGear)[number]) => number | undefined): number =>
+    dotGear.reduce((s, g) => s + (pick(g) ?? 0), 0) / 100;
+  const dotPerSecond = {
+    burn: attackDot.burn / effectiveCycleSec + gearDot((g) => g.burnPerSummonAttack) / 3,
+    poison:
+      (attackDot.poison + (loadout.style === "magic" ? 0 : gearDot((g) => g.poisonPerAttack) * hitChance)) /
+        effectiveCycleSec +
+      (gearDot((g) => g.poisonWhenHit) * monsterHitChance) / enemyAtkSec,
+  };
+  const monsterDotDps = { burn: 0, poison: 0 };
+  for (const kind of ["burn", "poison"] as const) {
+    if (dotPerSecond[kind] <= 0) continue;
+    const dot = DOTS[kind];
+    // Burn takes a share of current HP, about half of the maximum over a whole kill.
+    const basis = kind === "burn" ? monster.maxHitpoints * 0.5 : monster.maxHitpoints;
+    const total = Math.min(dot.cap, (basis * dot.maxHpPct) / 100) * (1 - monsterDr / 100);
+    monsterDotDps[kind] = (total * Math.min(1, killSecBeforeBleed / dot.seconds)) / (dot.seconds + 1 / dotPerSecond[kind]);
+  }
+  const grossDps =
+    directDps +
+    bleedDps +
+    monsterDotDps.burn +
+    monsterDotDps.poison +
+    reflectDps +
+    summonNetDps;
   const netDps = Math.max(grossDps * 0.2, grossDps - enemyHealPerSec);
   const respawnSec = Math.max(0.25, (snapshot.combat.monsterRespawnMs + (mods.monsterRespawnMs ?? 0)) / 1000);
   const activeCombatSec = monster.maxHitpoints / netDps;
@@ -1856,6 +1911,7 @@ export function evaluateDetailedMonsterFight(params: {
   const lifestealHealPerSec =
     directDps * (loadout.lifestealPct / 100) +
     bleedDps * (bleedLifestealPct / 100) +
+    monsterDotDps.poison * gearDot((g) => g.poisonLifesteal) +
     extraSpecialLifestealPerAttack * playerCyclesPerSec;
   // heal() returns only the HP restored. In a sustained fight, healing cannot exceed damage taken.
   const lifestealPerKill = Math.min(enemyRawDps, lifestealHealPerSec) * activeCombatSec;

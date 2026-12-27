@@ -121,7 +121,72 @@ export const BLEED_ATTACKS: Record<string, { pctOfHit?: number; fixed?: number; 
   "melvorF:Rend": { pctOfHit: 250 },
   "melvorF:Ram": { pctOfHit: 100 },
   "melvorF:Cleave": { fixed: 70 },
+  // Only the 90 HP damage group requires prior poison; the minimum tick still applies.
   "melvorF:PenetratingSpikeShot": { fixed: 90 },
+};
+
+/**
+ * Burn takes 15% of current HP over 2.5s; Poison 10% of maximum HP over 10s. Both are capped (in displayed
+ * HP), reduced by damage reduction, and only one of each runs at a time (wiki combat effects).
+ */
+export const DOTS = {
+  burn: { seconds: 2.5, maxHpPct: 15, cap: 10_000 },
+  poison: { seconds: 10, maxHpPct: 10, cap: 4_000 },
+};
+
+/** Percent chance that a base-game attack applies Burn or Poison when it hits. */
+export const DOT_ATTACKS: Record<string, { burn?: number; poison?: number }> = {
+  "melvorF:Ignite": { burn: 10 },
+  "melvorF:Incinerate": { burn: 100 },
+  "melvorF:PoisonedHit": { poison: 20 },
+  "melvorD:Venom": { poison: 25 },
+  "melvorD:LesserDragonbreath": { burn: 25 },
+  "melvorD:Fireball": { burn: 100 },
+  "melvorF:ScorchingRay": { burn: 100 },
+  "melvorD:BurningFireball": { burn: 100 },
+  "melvorF:ElementalImpactBurn": { burn: 100 },
+  "melvorF:BurningTrail": { burn: 100 },
+  "melvorF:TailWhip": { burn: 100 },
+  "melvorF:Inferno": { burn: 100 },
+  "melvorF:PoisonBreath": { poison: 100 },
+  "melvorF:ToxicBite": { poison: 100 },
+  "melvorF:NoxiousPowder": { poison: 100 },
+  "melvorF:ToxicNeedles": { poison: 20 },
+  "melvorF:CursedFlames": { burn: 100 },
+  "melvorF:CursedTether": { poison: 100 },
+  "melvorF:OverwhelmingPower": { burn: 20 },
+};
+
+/** Base-game gear and Combat potions that apply, resist or heal from Burn and Poison (percentages). */
+export const DOT_GEAR: Record<
+  string,
+  {
+    poisonPerAttack?: number;
+    poisonWhenHit?: number;
+    burnPerSummonAttack?: number;
+    poisonLifesteal?: number;
+    burnIgnore?: number;
+    poisonIgnore?: number;
+  }
+> = {
+  "melvorF:Poison_Virulence_Ring": { poisonPerAttack: 20 },
+  "melvorF:Scaled_Shield": { poisonWhenHit: 10 },
+  "melvorF:Summoning_Familiar_Dragon": { burnPerSummonAttack: 10 },
+  "melvorF:Amulet_Of_Poison_Leech": { poisonLifesteal: 100 },
+  "melvorF:Burning_Madness_Gloves": { burnIgnore: 10 },
+  "melvorF:Poison_Virulence_Gloves": { poisonIgnore: 10 },
+  "melvorF:Lethal_Toxins_Potion_I": { poisonPerAttack: 3 },
+  "melvorF:Lethal_Toxins_Potion_II": { poisonPerAttack: 6 },
+  "melvorF:Lethal_Toxins_Potion_III": { poisonPerAttack: 10 },
+  "melvorF:Lethal_Toxins_Potion_IV": { poisonPerAttack: 15 },
+  "melvorF:Magic_Assistance_Potion_I": { burnIgnore: 10 },
+  "melvorF:Magic_Assistance_Potion_II": { burnIgnore: 10 },
+  "melvorF:Magic_Assistance_Potion_III": { burnIgnore: 10 },
+  "melvorF:Magic_Assistance_Potion_IV": { burnIgnore: 10 },
+  "melvorF:Ranged_Assistance_Potion_I": { poisonIgnore: 10 },
+  "melvorF:Ranged_Assistance_Potion_II": { poisonIgnore: 10 },
+  "melvorF:Ranged_Assistance_Potion_III": { poisonIgnore: 10 },
+  "melvorF:Ranged_Assistance_Potion_IV": { poisonIgnore: 10 },
 };
 
 /** `melvorF:SavageSpike` deals this much extra (unmultiplied HP) to a bleeding target. */

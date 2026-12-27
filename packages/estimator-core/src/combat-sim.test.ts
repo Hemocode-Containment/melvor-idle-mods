@@ -858,6 +858,43 @@ describe("combat-sim", () => {
     });
   });
 
+  it("models burn and poison on both sides", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const monster = { ...snap.monsters["melvorF:Aeris"]!, maxHitpoints: 100_000, specialAttacks: undefined };
+    const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const weapon = base.slots["melvorD:Weapon"]!;
+    const fight = (ring?: string, enemyAttack?: string) => {
+      const slots = { ...base.slots, ...(ring ? { "melvorD:Ring": { ...weapon, id: ring, specialAttacks: undefined } } : {}) };
+      const spec = {
+        id: enemyAttack ?? "melvorD:Plain",
+        chance: 50,
+        attackCount: 1,
+        attackIntervalMs: 0,
+        cantMiss: true,
+        lifestealPct: 0,
+        isDragonbreath: false,
+        stunChance: 0,
+        stunTurns: 0,
+        healPct: 0,
+        damageEntries: [],
+      };
+      return evaluateDetailedMonsterFight({
+        snapshot: snap,
+        monster: { ...monster, specialAttacks: [spec] },
+        loadout: { ...base, slots, lifestealPct: 0 },
+        mods,
+      });
+    };
+
+    expect(fight("melvorF:Poison_Virulence_Ring").secondsPerKill).toBeLessThan(fight().secondsPerKill);
+    expect(fight(undefined, "melvorD:Venom").foodHpPerHour).toBeGreaterThan(fight().foodHpPerHour);
+    expect(fight(undefined, "melvorD:Fireball").foodHpPerHour).toBeGreaterThan(fight().foodHpPerHour);
+    expect(fight("melvorF:Poison_Virulence_Gloves", "melvorD:Venom").foodHpPerHour).toBeLessThan(
+      fight(undefined, "melvorD:Venom").foodHpPerHour
+    );
+  });
+
   it("applies conditional gear only when its condition holds", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();
