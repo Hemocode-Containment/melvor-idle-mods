@@ -462,6 +462,7 @@ function getCombatIndex(snapshot: CompletionSnapshot, style: CombatStyle): Cache
         const item = effectiveGear(entry.item, forStyle);
         if (entry.owned) owned.push(item);
         else if (!hasAnyCombatStat(item)) continue;
+        // Milestone progression keeps every owned item; only unowned upgrades need combat stats.
         milestone.push(item);
       }
       return { owned, milestone: pruneMilestoneSlot(slot, milestone, ownedSet) };

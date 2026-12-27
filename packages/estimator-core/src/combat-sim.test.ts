@@ -628,6 +628,34 @@ describe("combat-sim", () => {
     expect(sword.maxHitPct).toBe(20);
   });
 
+  it.each(["no", "weaker"])("retains owned milestone gear with %s unowned alternatives", (alternatives) => {
+    const snapshot = makeCombatSnapshot();
+    const catalog = snapshot.combatCatalog!;
+    const dagger = catalog.equipment["melvorD:Rune_Dagger"]!;
+    const platebody = catalog.equipment["melvorF:Aeris_God_Platebody"]!;
+    const defender = makeGear("melvorF:Knights_Defender", "melvorD:Shield", { damageReductionPct: 8 });
+    catalog.equipment = { [dagger.id]: dagger, [platebody.id]: platebody, [defender.id]: defender };
+    catalog.ownedEquipmentIds = [dagger.id, platebody.id, defender.id];
+    if (alternatives === "weaker") {
+      catalog.equipment["test:Sword"] = makeGear("test:Sword", "melvorD:Weapon", {
+        attackType: "melee",
+        meleeStrengthBonus: 1,
+      });
+      catalog.equipment["test:Platebody"] = makeGear("test:Platebody", "melvorD:Platebody", { damageReductionPct: 1 });
+      catalog.equipment["test:Shield"] = makeGear("test:Shield", "melvorD:Shield", { damageReductionPct: 1 });
+    }
+
+    const { slots } = buildVirtualCombatLoadout({
+      snapshot,
+      style: "melee",
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+    });
+    expect(slots["melvorD:Weapon"]?.id).toBe(dagger.id);
+    expect(slots["melvorD:Platebody"]?.id).toBe(platebody.id);
+    expect(slots["melvorD:Shield"]).toMatchObject({ id: defender.id, flatAttackIntervalMs: -100 });
+  });
+
   it("ranks Knight's Defender using melee-only effects without leaking them into other styles", () => {
     const snap = makeCombatSnapshot();
     const defender = makeGear("melvorF:Knights_Defender", "melvorD:Shield", { damageReductionPct: 5 });
