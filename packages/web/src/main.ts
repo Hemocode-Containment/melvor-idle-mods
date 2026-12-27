@@ -129,7 +129,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   let activeWorker: WorkerLike | null = null;
   let uploadedSaveText: string | null = null;
   let uploadedFileName: string | null = null;
-  let activeTab: TabKey = "skills";
+  let activeTab: TabKey = "roadmap";
   let hasCollapsedForResults = false;
   let disposeActiveDashboard: (() => void) | null = null;
 

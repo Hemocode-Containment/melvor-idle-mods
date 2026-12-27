@@ -584,7 +584,7 @@ function computePassiveDoublingCredits(params: {
       if (step.actionsCount <= 0) continue;
       if (mods.thievingGpGainPct > 0) {
         const baseNpcGp = idx.thievingCurrencyGpByActionId.get(step.actionId) ?? 500;
-        passiveGpEarned += step.actionsCount * baseNpcGp * thievDbl * (mods.thievingGpGainPct / 100);
+        passiveGpEarned += step.actionsCount * baseNpcGp * (mods.thievingGpGainPct / 100);
       }
       const npcProfile = idx.thievingByNpcName.get(step.actionName);
       if (!npcProfile) continue;
@@ -1405,7 +1405,18 @@ export function createCompletionPlanJob(
 
   const gpEco = baseline.reuseContext.gpEconomy;
   const scEco = baseline.reuseContext.scEconomy;
+  const ownedGp = estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "owned" });
   const economySummary: EconomyEstimateSummary = {
+    ...(ownedGp.activeGpPerHour > 0
+      ? {
+          currentGpMethod: {
+            name: ownedGp.bestMethodName,
+            gpPerHour: ownedGp.activeGpPerHour,
+            setup: ownedGp.bestMethodSetup,
+          },
+        }
+      : {}),
+    ...(gpEco.townHallAdvice ? { townHallAdvice: gpEco.townHallAdvice } : {}),
     currentGp: snapshot.gp,
     totalGpNeeded: gpEco.totalGpNeeded,
     gpDeficit: gpEco.netGpToFarm,

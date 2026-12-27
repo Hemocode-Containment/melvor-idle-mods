@@ -42,6 +42,7 @@ Read this file when planning Summoning tablet crafting, shard budgeting, mark un
   - `Pig + Devil` (Firemaking / Cooking): Mastery XP boost.
   - `Mole + Crow` (Mining): `2x` Rune Essence.
   - `Mole + Devil` (Firemaking): `+10%` chance for a Diamond per action.
-  - `Leprechaun + Devil` (Thieving): `50%` for `+100% GP`, `35%` for `4x` items, `15%` for nothing.
+  - `Leprechaun + Monkey` (Thieving): common drops that sell for GP are sold automatically for `15x` base sale price; NPC and area uniques are not. Doubling does not add to this GP, and global GP modifiers exclude item sales. No Stealth or GP% bonus (the `Leprechaun` familiar alone gives `+50` GP from Thieving). Sources: wiki `Leprechaun` synergy table, `Money_Making/Thieving_with_Leprechaun_+_Monkey_Synergy`.
+  - `Leprechaun + Devil` (Thieving): `50%` for `+100% GP`, `35%` for `4x` items, `15%` for no items or GP. No Stealth bonus.
   - `Crow + Devil` (Runecrafting): `+10` Fire Runes per elemental craft.
   - `Centaur + Cyclops` (Ranged Slayer): `+10%` of Ranged Max Hit added to Min Hit.

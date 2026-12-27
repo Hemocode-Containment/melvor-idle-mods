@@ -19,12 +19,12 @@ export interface DashboardRenderData {
 }
 
 export type TabKey =
+  | "roadmap"
   | "skills"
+  | "items"
   | "combat"
   | "monsters"
   | "pets"
-  | "items"
-  | "roadmap"
   | "bank";
 
 const BANK_KIND_LABELS: Record<BankSlotSourceKind, string> = {
@@ -406,11 +406,75 @@ function buildPetsTab(data: DashboardRenderData): HTMLElement {
   );
 }
 
+function buildGpAdvice(eco: NonNullable<CompletionEstimatePlan["economySummary"]>): HTMLElement {
+  const method = eco.currentGpMethod;
+  const methodCard = el(
+    "div",
+    { className: "card rec-card" },
+    el("span", { className: "label" }, "Best GP method now"),
+    el("div", { className: "value" }, method ? method.name : "No modeled method available"),
+    el(
+      "p",
+      undefined,
+      method
+        ? `~${fmt(method.gpPerHour, 0)} GP/h at your current levels (modeled).`
+        : "None of the modeled methods is reachable at your current levels."
+    ),
+    ...(method?.setup ?? []).map((step) => el("p", { className: "muted" }, `Setup: ${step}`))
+  );
+  const row = el("div", { className: "rec-grid" }, methodCard);
+
+  const advice = eco.townHallAdvice;
+  if (!advice) return row;
+  const next = `Town Hall ${advice.builtHalls + 1} of ${advice.maxHalls}`;
+  const [value, text] = {
+    build: [`Build ${next}`, "Expected to repay its cost before you finish the Cape."],
+    save: ["Save your GP", `${next} is not expected to repay its cost before you finish the Cape.`],
+    covered: ["No Town Hall needed", "Your projected income already covers the remaining Cape costs."],
+    locked: ["Unlock Town Halls", "Requires Township level 80 and 40,000 population."],
+    complete: ["All Town Halls built", `${advice.maxHalls} of ${advice.maxHalls} built.`],
+    unknown: ["Not enough Township data", "The save does not provide enough data to estimate Town Hall income."],
+  }[advice.status] as [string, string];
+  const hallCard = el(
+    "div",
+    { className: "card rec-card" },
+    el("span", { className: "label" }, "Next passive GP step"),
+    el("div", { className: "value" }, value),
+    el("p", undefined, text)
+  );
+  const { gpPerHourPerHall, paybackHours } = advice;
+  if (gpPerHourPerHall !== undefined && paybackHours !== undefined) {
+    hallCard.appendChild(
+      el(
+        "p",
+        { className: "muted" },
+        `+${fmt(gpPerHourPerHall, 0)} GP/h · ${fmt(advice.hallCostGp, 0)} GP · pays back in ~${fmt(paybackHours, 0)} h · ~${fmt(advice.earningHours, 0)} h of earning time assumed`
+      )
+    );
+  }
+  if (advice.status === "build") {
+    const gpShort = advice.hallCostGp - eco.currentGp;
+    if (gpShort > 0) {
+      hallCard.appendChild(el("p", { className: "muted" }, `You need ${fmt(gpShort, 0)} more GP first.`));
+    }
+    hallCard.appendChild(
+      el(
+        "p",
+        { className: "muted" },
+        "Also costs Township resources: 100,000 each of Wood, Stone and Bar, 50,000 each of Herbs and Potions, before cost reductions."
+      )
+    );
+  }
+  row.appendChild(hallCard);
+  return row;
+}
+
 function buildItemsTab(data: DashboardRenderData): HTMLElement {
   const { plan, names } = data;
   const wrap = el("div", { className: "tab-content" });
   const eco = plan.economySummary;
   if (eco) {
+    wrap.appendChild(buildGpAdvice(eco));
     wrap.appendChild(
       el(
         "div",
@@ -418,9 +482,9 @@ function buildItemsTab(data: DashboardRenderData): HTMLElement {
         createCard("Current GP", fmt(eco.currentGp, 0)),
         createCard("GP needed", fmt(eco.totalGpNeeded, 0)),
         createCard("GP deficit", fmt(eco.gpDeficit, 0)),
-        createCard("Best GP method", eco.bestGpMethodName),
-        createCard("Active GP / h", fmt(eco.activeGpPerHour, 0)),
-        createCard("Passive GP / h", fmt(eco.passiveGpPerHour, 0)),
+        createCard("Projected best GP method", eco.bestGpMethodName),
+        createCard("Projected active GP / h", fmt(eco.activeGpPerHour, 0)),
+        createCard("Projected Township GP / h", fmt(eco.passiveGpPerHour, 0)),
         createCard("GP grind hours", `${fmt(eco.gpGrindHours, 1)} h`),
         createCard(
           "Slayer coins",
@@ -673,7 +737,7 @@ export interface RenderedDashboard {
 
 export function renderDashboard(
   data: DashboardRenderData,
-  initialTab: TabKey = "skills",
+  initialTab: TabKey = "roadmap",
   onSelectTab?: (tab: TabKey) => void
 ): RenderedDashboard {
   const root = el("div", { className: "dashboard" });
@@ -681,10 +745,22 @@ export function renderDashboard(
 
   const tabSpecs: Array<{ key: TabKey; label: string; count: number; build: () => HTMLElement }> = [
     {
+      key: "roadmap",
+      label: "Unlock Roadmap",
+      count: data.plan.unlockRoadmap?.length ?? 0,
+      build: () => buildRoadmapTab(data),
+    },
+    {
       key: "skills",
       label: "Skills & Mastery",
       count: data.plan.skillMasteryPlans.length,
       build: () => buildSkillsTab(data),
+    },
+    {
+      key: "items",
+      label: "Items & Economy",
+      count: data.plan.itemDemandRows?.length ?? 0,
+      build: () => buildItemsTab(data),
     },
     {
       key: "combat",
@@ -703,18 +779,6 @@ export function renderDashboard(
       label: "Pets",
       count: data.plan.petRows?.length ?? 0,
       build: () => buildPetsTab(data),
-    },
-    {
-      key: "items",
-      label: "Items & Economy",
-      count: data.plan.itemDemandRows?.length ?? 0,
-      build: () => buildItemsTab(data),
-    },
-    {
-      key: "roadmap",
-      label: "Unlock Roadmap",
-      count: data.plan.unlockRoadmap?.length ?? 0,
-      build: () => buildRoadmapTab(data),
     },
     {
       key: "bank",

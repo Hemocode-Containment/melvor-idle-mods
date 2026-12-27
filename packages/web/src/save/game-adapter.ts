@@ -207,6 +207,15 @@ function buildVirtualSkills(
         ? { masteryModifiedInterval: template.masteryModifiedIntervalMs }
         : {}),
       modQuery: { skillId: template.id, realmId: realm.id } satisfies ModifierQuery,
+      getCurrencyModifierQuery: (currency: { modQuery: ModifierQuery }, action: unknown): ModifierQuery => {
+        const actionId = asRecord(action)?.id;
+        return {
+          ...currency.modQuery,
+          skillId: template.id,
+          realmId: realm.id,
+          ...(typeof actionId === "string" ? { actionId } : {}),
+        };
+      },
       modifyInterval: (baseIntervalMs: number, action: unknown) => {
         const actionRecord = asRecord(action);
         const actionId = actionRecord?.id;

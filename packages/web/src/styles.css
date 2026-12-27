@@ -527,7 +527,7 @@ td {
   border-bottom: 1px solid var(--border-subtle);
   font-size: 0.88rem;
   vertical-align: top;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 th {

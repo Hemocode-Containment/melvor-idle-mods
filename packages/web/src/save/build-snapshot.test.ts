@@ -114,6 +114,42 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(adventureSnap.unsupportedReason).toBeTruthy();
   });
 
+  it("reads Thieving GP bonuses from equipped gear and pets, not from unworn purchases", () => {
+    const npc = (overrides: Parameters<typeof createSyntheticParsedSave>[0]) => {
+      const snap = buildSnapshotFromSave(createSyntheticParsedSave(overrides), catalog);
+      return snap.skills["melvorD:Thieving"]!.masteryActions.find((a) => a.id === "melvorF:MAN")!;
+    };
+    const cape = "melvorF:Thieving_Skillcape";
+    const bare = npc({ shopPurchased: { [cape]: 1 } });
+    // Man's own mastery level 1 already grants +1%.
+    expect(bare).toMatchObject({ thievingGpGainPct: 1, thievingFlatGp: 0, thievingMinGpPct: 0 });
+
+    const geared = npc({
+      shopPurchased: { [cape]: 1 },
+      pets: ["melvorF:Snek"],
+      equipment: [
+        { slot: "melvorD:Cape", item: cape },
+        { slot: "melvorD:Gloves", item: "melvorF:Gloves_of_Silence" },
+        { slot: "melvorD:Consumable", item: "melvorF:Thiefs_Moneysack" },
+      ],
+    });
+    expect(geared).toMatchObject({ thievingGpGainPct: 151, thievingFlatGp: 150, thievingMinGpPct: 20 });
+  });
+
+  it("treats the Leprechaun as worn only in the active equipment set", () => {
+    const leprechaun = { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Leprechaun" };
+    const active = createSyntheticParsedSave({ equipment: [leprechaun] });
+    const inactive = createSyntheticParsedSave({ equipment: [leprechaun] });
+    const sets = inactive.combat.player.equipmentSets;
+    sets.push(sets[0]!);
+    sets[0] = { ...sets[0]!, equipment: [] };
+
+    expect(buildSnapshotFromSave(active, catalog).leprechaunEquipped).toBe(true);
+    const snap = buildSnapshotFromSave(inactive, catalog);
+    expect(snap.items[leprechaun.item]!.equipped).toBe(true);
+    expect(snap.leprechaunEquipped).toBe(false);
+  });
+
   it("includes Melvor realm-scoped masteryXP modifiers in skill modQuery", () => {
     const wcPoolCap =
       catalog.skillTemplates.find((s) => s.id === "melvorD:Woodcutting")?.baseMasteryPoolCap ?? 4_500_000;

@@ -157,6 +157,34 @@ describe("Web App UI (mountApp)", () => {
       type: "complete",
       id: reqId,
       plan: makeMockPlan({
+        economySummary: {
+          currentGp: 5_000_000,
+          totalGpNeeded: 300_000_000,
+          gpDeficit: 295_000_000,
+          bestGpMethodName: "Dragon Javelins",
+          activeGpPerHour: 3_000_000,
+          passiveGpPerHour: 0,
+          gpGrindHours: 98,
+          currentSlayerCoins: 1000,
+          slayerCoinsNeeded: 0,
+          slayerCoinsDeficit: 0,
+          slayerCoinsPerHour: 0,
+          scGrindHours: 0,
+          currentGpMethod: {
+            name: "Mining (Ruby Ore + Gem Gloves)",
+            gpPerHour: 700_000,
+            setup: ["Equip Gem Gloves (500,000 GP per 2,000 charges)"],
+          },
+          townHallAdvice: {
+            status: "save",
+            builtHalls: 0,
+            maxHalls: 8,
+            hallCostGp: 100_000_000,
+            gpPerHourPerHall: 60_000,
+            paybackHours: 1666.7,
+            earningHours: 330,
+          },
+        },
         isSupportedMode: false,
         gamemodeName: "Adventure Mode",
         unsupportedReason: "Adventure Mode skill unlock gating is not modeled.",
@@ -191,8 +219,13 @@ describe("Web App UI (mountApp)", () => {
     expect(root.querySelectorAll(".table-scroll-frame").length).toBeGreaterThan(0);
     expect(root.querySelectorAll(".summary-panel th.num").length).toBe(3);
 
+    expect([...root.querySelectorAll("[role=tab]")].map((tab) => tab.id)).toEqual(
+      ["roadmap", "skills", "items", "combat", "monsters", "pets", "bank"].map((key) => `tab-${key}`)
+    );
+
     // Home / End keyboard navigation on the tablist
-    const firstTab = root.querySelector<HTMLButtonElement>("#tab-skills")!;
+    const firstTab = root.querySelector<HTMLButtonElement>("#tab-roadmap")!;
+    expect(firstTab.getAttribute("aria-selected")).toBe("true");
     firstTab.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
     expect(root.querySelector<HTMLButtonElement>("#tab-bank")!.getAttribute("aria-selected")).toBe("true");
     root.querySelector<HTMLButtonElement>("#tab-bank")!.dispatchEvent(
@@ -203,6 +236,13 @@ describe("Web App UI (mountApp)", () => {
     // Switch to Items & Economy tab and verify all 120 rows render and filter cleanly
     const itemsTab = root.querySelector<HTMLButtonElement>("#tab-items")!;
     itemsTab.click();
+    const advice = root.querySelector("#panel-items .tab-content")!.firstElementChild!;
+    expect(advice.className).toBe("rec-grid");
+    expect(advice.textContent).toContain("Best GP method now");
+    expect(advice.textContent).toContain("Setup: Equip Gem Gloves (500,000 GP per 2,000 charges)");
+    expect(advice.textContent).toContain("Save your GP");
+    expect(advice.textContent).toContain("Town Hall 1 of 8 is not expected to repay its cost");
+    expect(advice.textContent).not.toContain("more GP first");
     expect(root.querySelectorAll("#panel-items tbody tr").length).toBe(120);
     // Humanized source label instead of raw melvorD: ID
     expect(root.querySelector("#panel-items")?.textContent).toContain("Drop: Red Dragon");
@@ -416,15 +456,40 @@ describe("Web App UI (mountApp)", () => {
     root
       .querySelector<HTMLButtonElement>("#tab-bank")!
       .dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true }));
-    expect(root.querySelector<HTMLButtonElement>("#tab-skills")!.getAttribute("aria-selected")).toBe("true");
+    expect(root.querySelector<HTMLButtonElement>("#tab-roadmap")!.getAttribute("aria-selected")).toBe("true");
 
     root
-      .querySelector<HTMLButtonElement>("#tab-skills")!
+      .querySelector<HTMLButtonElement>("#tab-roadmap")!
       .dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-    expect(root.querySelector<HTMLButtonElement>("#tab-combat")!.getAttribute("aria-selected")).toBe("true");
+    expect(root.querySelector<HTMLButtonElement>("#tab-skills")!.getAttribute("aria-selected")).toBe("true");
 
     root.querySelector<HTMLButtonElement>("#run")!.click();
-    workers[1]!.emit({ type: "complete", ...payload, id: workers[1]!.posted[0]!.id });
-    expect(root.querySelector<HTMLButtonElement>("#tab-combat")!.getAttribute("aria-selected")).toBe("true");
+    workers[1]!.emit({
+      type: "complete",
+      ...payload,
+      id: workers[1]!.posted[0]!.id,
+      plan: makeMockPlan({
+        economySummary: {
+          currentGp: 1_000,
+          totalGpNeeded: 0,
+          gpDeficit: 0,
+          bestGpMethodName: "Dragon Javelins",
+          activeGpPerHour: 3_000_000,
+          passiveGpPerHour: 0,
+          gpGrindHours: 0,
+          currentSlayerCoins: 0,
+          slayerCoinsNeeded: 0,
+          slayerCoinsDeficit: 0,
+          slayerCoinsPerHour: 0,
+          scGrindHours: 0,
+        },
+      }),
+    });
+    expect(root.querySelector<HTMLButtonElement>("#tab-skills")!.getAttribute("aria-selected")).toBe("true");
+    root.querySelector<HTMLButtonElement>("#tab-items")!.click();
+    expect(root.querySelector("#panel-items")!.textContent).toContain("No modeled method available");
+    expect(root.querySelector("#panel-items")!.textContent).toContain(
+      "None of the modeled methods is reachable at your current levels."
+    );
   });
 });

@@ -1766,6 +1766,40 @@ describe("planner", () => {
     }
   });
 
+  it("credits bonus pickpocketed GP without item doubling", () => {
+    const deficit = (thievingGpGainPct: number, doublingPct: number) => {
+      const snap = makeBaseSnapshot({ gp: 0 });
+      snap.skills["melvorD:Thieving"] = {
+        ...snap.skills["melvorD:Firemaking"]!,
+        id: "melvorD:Thieving",
+        name: "Thieving",
+        level: 99,
+        xp: 13_034_431,
+        doublingPct,
+        masteryActions: [
+          {
+            id: "melvorD:Man",
+            name: "Man",
+            levelReq: 1,
+            masteryLevel: 1,
+            masteryXp: 0,
+            baseIntervalMs: 3000,
+            baseXp: 5,
+            perception: 100,
+            maxCurrencyGp: 100,
+            expectedLootGp: 0,
+            inputs: [],
+            productQty: 1,
+          },
+        ],
+      };
+      const mods = { ...emptySimModifiers(), thievingGpGainPct };
+      return evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods).reuseContext.gpEconomy.netGpToFarm;
+    };
+    expect(deficit(100, 0)).toBeLessThan(deficit(0, 0));
+    expect(deficit(100, 100)).toBeCloseTo(deficit(100, 0));
+  });
+
   it("avoids phantom passive-GP double subtraction under reuse and notes Stardust surplus on Secret Stardust Potion", () => {
     const snap = makeBaseSnapshot();
     snap.skills["melvorD:Farming"]!.level = 99;
