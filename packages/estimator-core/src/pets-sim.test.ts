@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
-import { emptyCombatGrindCredit } from "./combat-sim.ts";
+import { emptyCombatGrindCredit, monsterCoinGp } from "./combat-sim.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import { evaluateStrongholdClear, simulateCombatPets, simulateRemainingPets } from "./pets-sim.ts";
 import type { CompletionSnapshot, SkillSnapshot } from "./types.ts";
@@ -195,6 +195,13 @@ describe("pets-sim", () => {
     expect(partialCredit.killsByMonster["melvorF:BossA"]).toBeCloseTo(40 * 10 * 0.9 ** 5);
     expect(replay).toEqual(partial);
     expect(replayCredit).toEqual(partialCredit);
+    expect(partialCredit.fights).toHaveLength(1);
+    expect(partialCredit.fights[0]!.count).toBeCloseTo(40 * 10 * 0.9 ** 5);
+    snap.combatGp = { perHit: 1 };
+    const payout = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: partialCredit.killsByMonster, fights: partialCredit.fights });
+    const replayPayout = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: replayCredit.killsByMonster, fights: replayCredit.fights });
+    expect(payout).toBeGreaterThan(0);
+    expect(replayPayout).toBeCloseTo(payout);
 
     const certain = makePetSnapshot({
       pets: {
@@ -425,6 +432,22 @@ describe("pets-sim", () => {
     });
     // 31 marks at Tier 3 (~(2*2400)/(2000*16) % = 0.015%) takes >> 0.25h/mark (~13h total).
     expect(res.activeRng.expectedHours).toBeGreaterThan(10);
+  });
+
+  it("retains the modified Superior monsters and grouped counts in the clear cache", () => {
+    const snap = makePetSnapshot({});
+    const id = "melvorF:StrongholdOfTheGods";
+    snap.strongholds![id]!.superiorPassives = [
+      { modifierId: "melvorD:maxHitpoints", value: 50 },
+      { modifierId: "melvorD:maxHit", value: 20 },
+    ];
+    const options = { snapshot: snap, strongholdId: id, mods: emptySimModifiers(), allowManualClears: true };
+    const clear = evaluateStrongholdClear(options);
+    expect(clear.fights).toHaveLength(1);
+    expect(clear.fights[0]!.count).toBe(40);
+    expect(clear.fights[0]!.monster.maxHitpoints).toBe(7500);
+    expect(clear.fights[0]!.monster.maxHit).toBe(300);
+    expect(evaluateStrongholdClear(options).fights).toEqual(clear.fights);
   });
 
   it("caches combat-pet results across repeated calls with identical combat modifiers", () => {

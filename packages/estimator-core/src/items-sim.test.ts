@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { evaluateBestMonsterFight } from "./combat-sim.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import type { BaseItemSnapshot, CompletionSnapshot, SkillSnapshot } from "./types.ts";
@@ -214,13 +215,40 @@ describe("items-sim", () => {
         { kind: "shop", sourceId: "test:Shop", sourceName: "Shop", probability: 1, quantity: 1, slayerCoinCost: 100_000 },
       ]),
     });
-    const result = estimate(snap, { slayerKillsPerHour: { "melvorD:Golbin": 200 } });
+    const monster = snap.monsters["melvorD:Golbin"]!;
+    const fight = evaluateBestMonsterFight({ snapshot: snap, monster, mods: emptySimModifiers(), progressionMode: "milestone", onSlayerTask: true });
+    const slayerFightsPerHour = [{ monster, fight, count: 200, onTask: true }];
+    const result = estimate(snap, { slayerFightsPerHour });
     expect(result.scEconomy.activeScFarmHours).toBe(2);
     expect(result.slayerTaskKills["melvorD:Golbin"]).toBe(400);
     expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBe(400);
-    const covered = estimate({ ...snap, slayerCoins: 100_000 }, { slayerKillsPerHour: { "melvorD:Golbin": 200 } });
+    expect(result.grindCredit.fights).toHaveLength(1);
+    expect(result.grindCredit.fights[0]).toMatchObject({ count: 400, onTask: true, monster: { id: "melvorD:Golbin" } });
+    expect(result.grindCredit.fights[0]!.fight).toBe(fight);
+    const covered = estimate({ ...snap, slayerCoins: 100_000 }, { slayerFightsPerHour });
     expect(covered.slayerTaskKills).toEqual({});
     expect(covered.grindCredit.killsByMonster["melvorD:Golbin"]).toBeUndefined();
+  });
+
+  it("retains fractional direct and task samples for the same monster", () => {
+    const drop = "test:Drop";
+    const shop = "test:ShopItem";
+    const snap = makeSnapshot({
+      [drop]: makeItem(drop, [
+        { kind: "monster", sourceId: "melvorD:Golbin", sourceName: "Golbin", probability: 0.4, quantity: 1 },
+      ]),
+      [shop]: makeItem(shop, [
+        { kind: "shop", sourceId: "test:Shop", sourceName: "Shop", probability: 1, quantity: 1, slayerCoinCost: 25_000 },
+      ]),
+    });
+    const monster = snap.monsters["melvorD:Golbin"]!;
+    const fight = evaluateBestMonsterFight({ snapshot: snap, monster, mods: emptySimModifiers(), progressionMode: "milestone", onSlayerTask: true });
+    const result = estimate(snap, { slayerFightsPerHour: [{ monster, fight, count: 3, onTask: true }] });
+    const samples = result.grindCredit.fights.filter((sample) => sample.monster.id === "melvorD:Golbin");
+    expect(samples.find((sample) => !sample.onTask)?.count).toBeCloseTo(2.5);
+    expect(samples.find((sample) => sample.onTask)?.count).toBeCloseTo(1.5);
+    expect(samples.reduce((sum, sample) => sum + sample.count, 0))
+      .toBeCloseTo(result.grindCredit.killsByMonster["melvorD:Golbin"]!);
   });
 
   it("shares dungeon clears among direct rewards and the chest contents", () => {

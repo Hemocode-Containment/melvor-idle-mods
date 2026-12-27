@@ -3,11 +3,12 @@ import {
   counterAttackStyle,
   addKills,
   estimateSlayerCoinsPerHour,
+  monsterCoinGp,
   evaluateBestMonsterFight,
   evaluateDetailedDungeonClear,
   simulateCombatCompletion,
 } from "./combat-sim.ts";
-import type { CombatCompletionSimulation, CombatGrindCredit, DetailedMonsterFightResult } from "./combat-sim.ts";
+import type { CombatCompletionSimulation, CombatGrindCredit, DetailedMonsterFightResult, ScheduledFight } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
@@ -23,7 +24,6 @@ import {
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
   thievingGpPerSuccess,
-  monsterCoinGp,
   modifyXp,
   sumRngHours,
   xpForLevel,
@@ -295,7 +295,7 @@ interface MonsterLogFights {
 
 interface SlayerRates {
   slayerCoinsPerHour: number;
-  killsPerHour: Record<string, number>;
+  fightsPerHour: ScheduledFight[];
 }
 
 function remainingMonsterFights(snapshot: CompletionSnapshot, mods: SimModifiers, allowManualClears: boolean): MonsterLogFights {
@@ -342,6 +342,7 @@ function planCombatWithMonsterLog(
       const hours = fight.secondsPerKill / 3600;
       monstersHours += count * hours;
       addKills(grindCredit.killsByMonster, id, count);
+      grindCredit.fights.push({ monster: snapshot.monsters[id]!, count, fight });
       addGrindCredit(
         grindCredit,
         fight.xpPerKill,
@@ -364,6 +365,7 @@ function planCombatWithMonsterLog(
     const hours = fight.secondsPerKill / 3600;
     monstersHours += count * hours;
     addKills(grindCredit.killsByMonster, id, count);
+    grindCredit.fights.push({ monster: snapshot.monsters[id]!, count, fight });
     addGrindCredit(
       grindCredit, fight.xpPerKill, count,
       fight.foodHpPerHour * hours, fight.prayerPointsPerHour * hours, fight.runesPerHour * hours
@@ -393,6 +395,7 @@ interface EvalReuseContext {
   combatPetsRng: RngRangeHours;
   combatSim: CombatCompletionSimulation;
   combatGrindCredit: CombatGrindCredit;
+  slayerTaskKills: Record<string, number>;
   dungeonClearsCredited: Record<string, number>;
   slayerAreaKillsCredited: Record<string, number>;
   combatPetRows: PetRow[];
@@ -896,6 +899,7 @@ export function evaluateRemainingCompletion(
   let scEconomy: ScEconomySummary;
   let combatPetsRng: RngRangeHours;
   let combatGrindCredit: CombatGrindCredit;
+  let slayerTaskKills: Record<string, number>;
   let combatSim: CombatCompletionSimulation;
   let preliminaryPassiveGp: number;
   let dungeonClearsCredited: Record<string, number>;
@@ -911,6 +915,7 @@ export function evaluateRemainingCompletion(
     scEconomy = reuse.scEconomy;
     combatPetsRng = reuse.combatPetsRng;
     combatGrindCredit = reuse.combatGrindCredit;
+    slayerTaskKills = reuse.slayerTaskKills;
     combatSim = reuse.combatSim;
     dungeonClearsCredited = reuse.dungeonClearsCredited;
     slayerAreaKillsCredited = reuse.slayerAreaKillsCredited;
@@ -924,7 +929,7 @@ export function evaluateRemainingCompletion(
       masteryRemainingBySkill,
       passiveGpEarned: preliminaryPassiveGp,
       slayerCoinsPerHour: slayerRates.slayerCoinsPerHour,
-      slayerKillsPerHour: slayerRates.killsPerHour,
+      slayerFightsPerHour: slayerRates.fightsPerHour,
       remainingMonstersHours: monsterLog.hours,
     });
     preliminaryItemsRng = itemsRes.itemsRng;
@@ -936,6 +941,7 @@ export function evaluateRemainingCompletion(
     // This evaluation owns the fresh item tally. The pet cache replays just the additional
     // fights, even when only item sources changed and combat rates stayed the same.
     combatGrindCredit = itemsRes.grindCredit;
+    slayerTaskKills = itemsRes.slayerTaskKills;
     const combatPets = simulateCombatPets({
       snapshot,
       mods,
@@ -998,10 +1004,20 @@ export function evaluateRemainingCompletion(
     );
   }
   // Price the current kills once. A reused mastery plan can also produce less passive GP.
-  const coinBonus = mods.currencyGainPct + mods.combatGpGainPct;
+  const extraPct = mods.currencyGainPct + mods.combatGpGainPct;
   const passiveGpEarned = credits.passiveGpEarned +
-    monsterCoinGp(snapshot, combatGrindCredit.killsByMonster, coinBonus) +
-    monsterCoinGp(snapshot, combatSim.killsByMonster, coinBonus);
+    monsterCoinGp({
+      snapshot, extraPct,
+      kills: combatGrindCredit.killsByMonster,
+      fights: combatGrindCredit.fights,
+      onTask: slayerTaskKills,
+    }) +
+    monsterCoinGp({
+      snapshot, extraPct,
+      kills: combatSim.killsByMonster,
+      fights: combatSim.trainingFights,
+      onTask: combatSim.onTaskKillsByMonster,
+    });
   const finalGpEconomy = passiveGpEarned === preliminaryPassiveGp
     ? gpEconomy
     : estimateDynamicGpEconomy({
@@ -1115,6 +1131,7 @@ export function evaluateRemainingCompletion(
       combatPetsRng,
       combatSim,
       combatGrindCredit,
+      slayerTaskKills,
       dungeonClearsCredited,
       slayerAreaKillsCredited,
       combatPetRows,

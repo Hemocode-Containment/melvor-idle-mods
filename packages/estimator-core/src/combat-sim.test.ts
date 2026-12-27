@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  addDungeonClearKills,
+  evaluateDetailedDungeonClear,
+  emptyCombatGrindCredit,
   buildVirtualCombatLoadout,
   combatSkillArrival,
   estimateSlayerCoinsPerHour,
@@ -8,15 +11,18 @@ import {
   simulateCombatCompletion,
 } from "./combat-sim.ts";
 import { xpForLevel, xpRemaining } from "./rates.ts";
+import { monsterCoinGp } from "./combat-sim.ts";
+import type { CombatGpBonuses } from "./types.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import { captureCompletionSnapshot } from "./snapshot.ts";
 import type {
   CombatCurseSpellSnapshot,
   CombatEquipmentItemSnapshot,
   CompletionSnapshot,
-  MonsterSnapshot,
-  SkillSnapshot,
-} from "./types.ts";
+   MonsterSnapshot,
+   SkillSnapshot,
+   SpecialAttackSpec,
+ } from "./types.ts";
 import type { CombatXpSegment } from "./combat-sim.ts";
 
 const STYLE_SKILL_IDS = [
@@ -380,7 +386,169 @@ function makeCombatSnapshot(): CompletionSnapshot {
   };
 }
 
+const coinSpecial = (overrides: Partial<SpecialAttackSpec> = {}): SpecialAttackSpec => ({
+  chance: 100,
+  attackCount: 3,
+  attackIntervalMs: 1000,
+  cantMiss: true,
+  lifestealPct: 0,
+  isDragonbreath: false,
+  stunChance: 0,
+  stunTurns: 0,
+  healPct: 0,
+  damageEntries: [],
+  ...overrides,
+});
+
 describe("combat-sim", () => {
+   it("counts every guaranteed special hit, but first-hit bonuses only once per attack on each side", () => {
+     const snap = makeCombatSnapshot();
+     const monster = snap.monsters["melvorF:Aeris"]!;
+     monster.specialAttacks = [coinSpecial()];
+     monster.specialSummary = undefined;
+     const mods = emptySimModifiers();
+     const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+     const loadout = {
+       ...base,
+       protectFromStyle: undefined,
+       slots: { ...base.slots, "melvorD:Weapon": { ...base.slots["melvorD:Weapon"]!, specialAttacks: [coinSpecial()] } },
+     };
+     const fight = evaluateDetailedMonsterFight({ snapshot: snap, monster, loadout, mods });
+     const active = fight.secondsPerKill - snap.combat.monsterRespawnMs / 1000;
+     const cycle = Math.max(loadout.attackSpeedMs / 1000, 3);
+     expect(fight.coinEvents.hits).toBeCloseTo((active / cycle) * 3);
+     expect(fight.coinEvents.enemyHits).toBeCloseTo((active / 3) * 3);
+     expect(fight.coinEvents.firstHits).toBeCloseTo(active / cycle);
+     expect(fight.coinEvents.enemyFirstHits).toBeCloseTo(active / 3);
+
+     // Price the same guaranteed special through the public scheduled-kill path.
+     snap.combatCatalog!.equipment["melvorF:Stormsnap"]!.specialAttacks = [coinSpecial()];
+     const best = evaluateBestMonsterFight({ snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true });
+     snap.combatGp = { perHit: 3, perHitPerCombatLevel: 2, whenHitPerResistance: 1, flatPerReward: 5 };
+     const result = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: {}, fights: [{ monster, fight: best, count: 1 }] });
+     expect(result).toBeCloseTo(
+       best.coinEvents.hits * 8 +
+       best.coinEvents.firstHits * 2 * monster.combatLevel +
+       best.coinEvents.enemyFirstHits * (best.coinEvents.playerDrPct > 0 ? best.coinEvents.playerDrPct + 5 : 0)
+     );
+   });
+
+   it("pays player damage dealt beyond a healing monster's HP without counting summon damage twice", () => {
+     const snap = makeCombatSnapshot();
+     const monster = snap.monsters["melvorF:Aeris"]!;
+     monster.specialSummary = { ...monster.specialSummary!, healPerTurnPct: 0.01, playerSkipRatio: 0 };
+     const mods = emptySimModifiers();
+     const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+     const loadout = { ...base, summonDps: 20 };
+     const fight = evaluateDetailedMonsterFight({ snapshot: snap, monster, loadout, mods });
+     const active = fight.secondsPerKill - snap.combat.monsterRespawnMs / 1000;
+     const summonDamage = 20 * 0.75 * active / (snap.numberMultiplier ?? 10);
+     const totalDamage = (monster.maxHitpoints + monster.maxHitpoints * 0.01 / 3 * active) / (snap.numberMultiplier ?? 10);
+     expect(fight.coinEvents.summonDamage).toBeCloseTo(summonDamage);
+     expect(fight.coinEvents.damage).toBeCloseTo(totalDamage - summonDamage);
+     expect(fight.xpPerKill.hitpoints).toBeCloseTo((totalDamage - summonDamage) * 1.33);
+     expect(fight.coinEvents.damage + fight.coinEvents.summonDamage).toBeGreaterThan(monster.maxHitpoints / (snap.numberMultiplier ?? 10));
+   });
+
+   it("includes special-only lifesteal in payout healing and pays the flat bonus only for lifestealing hits", () => {
+     const snap = makeCombatSnapshot();
+     const monster = snap.monsters["melvorF:Aeris"]!;
+     monster.specialSummary = { ...monster.specialSummary!, playerSkipRatio: 0 };
+     const mods = emptySimModifiers();
+     for (const gear of Object.values(snap.combatCatalog!.equipment)) {
+       if (gear.validSlots.includes("melvorD:Weapon")) {
+         gear.specialAttacks = [coinSpecial({ chance: 50, attackCount: 1, lifestealPct: 20 })];
+       }
+     }
+     const fight = evaluateBestMonsterFight({ snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true });
+     expect(fight.loadout.lifestealPct).toBe(0);
+     const active = fight.secondsPerKill - snap.combat.monsterRespawnMs / 1000;
+     const cycle = fight.loadout.attackSpeedMs / 1000;
+     // Half the cycles are guaranteed special hits; the other half use ordinary accuracy.
+     const specialDamage = fight.effectiveAvgDamagePerHit * 0.5 / (0.5 + 0.5 * fight.hitChance);
+     const healing = specialDamage * 0.2 * active / cycle / (snap.numberMultiplier ?? 10);
+     expect(fight.coinEvents.lifestealHealing).toBeCloseTo(healing);
+     snap.combatGp = { lifestealPct: 100, flatPerReward: 7 };
+     const gp = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: {}, fights: [{ monster, count: 1, fight }] });
+     expect(gp).toBeCloseTo(healing + 7 * active / cycle * 0.5);
+   });
+
+  it("pays no healing bonuses without incoming damage", () => {
+    const snapshot = makeCombatSnapshot();
+    const monster = { ...snapshot.monsters["melvorF:Aeris"]!, maxHit: 0, specialSummary: undefined, specialAttacks: [] };
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const fight = evaluateDetailedMonsterFight({ snapshot, monster, loadout: { ...base, lifestealPct: 50 }, mods });
+    expect(fight.coinEvents.lifestealHealing).toBe(0);
+    expect(fight.coinEvents.regenHealing).toBe(0);
+  });
+
+  it("only pays the captured Confetti Crossbow bonus when the fight uses it", () => {
+    const snapshot = makeCombatSnapshot();
+    snapshot.gp = 50_000_000;
+    snapshot.combatGp = { damagePctPerMillionGp: 50, minDamagePct: 100, maxDamagePct: 2500 };
+    const monster = snapshot.monsters["melvorF:Aeris"]!;
+    const mods = emptySimModifiers();
+    const fight = evaluateBestMonsterFight({ snapshot, monster, mods, progressionMode: "milestone", allowManualClears: true });
+    const gp = () => monsterCoinGp({ snapshot, extraPct: 0, kills: { [monster.id]: 1 },
+      fights: [{ monster, count: 1, fight }] });
+    expect(gp()).toBe(0);
+    fight.loadout.slots["melvorD:Weapon"] = { ...fight.loadout.slots["melvorD:Weapon"]!, id: "melvorF:Confetti_Crossbow" };
+    expect(gp()).toBeCloseTo(fight.coinEvents.damage * 25);
+  });
+
+   it("prices mixed task and non-task kills using the corresponding fight", () => {
+     const snap = makeCombatSnapshot();
+     const monster = snap.monsters["melvorF:Aeris"]!;
+     const mods = emptySimModifiers();
+     mods.damageDealtToSlayerTasksPct = 100;
+     snap.combatGp = { perHit: 3, damagePct: 50, flatPerReward: 7 };
+     const ordinary = evaluateBestMonsterFight({ snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: false });
+     const task = evaluateBestMonsterFight({ snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true });
+     expect(task.coinEvents.hits).toBeLessThan(ordinary.coinEvents.hits);
+     const price = (events: typeof ordinary.coinEvents) => events.hits * 17 + events.damage * 0.5;
+     const gp = monsterCoinGp({
+       snapshot: snap, extraPct: 0, kills: { [monster.id]: 3 }, onTask: { [monster.id]: 1 },
+       fights: [{ monster, count: 2, fight: ordinary }, { monster, count: 1, fight: task, onTask: true }],
+     });
+     expect(gp).toBeCloseTo(2 * price(ordinary.coinEvents) + price(task.coinEvents));
+   });
+
+  it("pays coin effects per event, compounding the flat per-payout bonus, with drops only on coin kills", () => {
+    const id = "melvorF:Aeris";
+    const gp = (combatGp: CombatGpBonuses, tally: "kills" | "dungeonKills" = "kills", onTask = 0, synergy?: string) => {
+      const snap = makeCombatSnapshot();
+      snap.combatGp = combatGp;
+      if (synergy) snap.activeSummoningSynergyKey = synergy;
+      snap.monsters[id] = { ...snap.monsters[id]!, gpDrop: { min: 100, max: 100 } };
+      const counts = { [id]: 2 };
+      const monster = snap.monsters[id]!;
+      const fight = evaluateBestMonsterFight({ snapshot: snap, monster, mods: emptySimModifiers(), progressionMode: "milestone" });
+      return monsterCoinGp({
+        snapshot: snap,
+        extraPct: 0,
+        kills: tally === "kills" ? counts : {},
+        fights: [{ monster, count: 2, fight }],
+        onTask: { [id]: onTask },
+      });
+    };
+    const { coinEvents } = evaluateBestMonsterFight({
+      snapshot: makeCombatSnapshot(),
+      monster: makeCombatSnapshot().monsters[id]!,
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+      allowManualClears: true,
+    });
+
+    expect(gp({})).toBe(200);
+    expect(gp({}, "dungeonKills")).toBe(0);
+    // Each hit is its own payout, so each also earns the flat bonus.
+    const perHit = gp({ perHit: 3, flatPerReward: 100 }, "dungeonKills");
+    expect(perHit).toBeCloseTo(2 * coinEvents.hits * 103);
+    expect(gp({ damagePct: 50 }, "dungeonKills")).toBeCloseTo(2 * coinEvents.damage * 0.5);
+    expect(gp({ slayerDropGainPct: 50 }, "kills", 1)).toBe(250);
+    expect(gp({}, "kills", 0, "melvorF:Dragon|melvorF:GolbinThief")).toBeCloseTo(200 * (1 + 1 / 6));
+  });
   it("picks best owned per-style loadouts even when active set wears skilling gear, and enforces 1H swap for Mirror Shield / Dragonfire Shield", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();
@@ -445,6 +613,48 @@ describe("combat-sim", () => {
     expect(fDragon.isIdleSafe).toBe(true);
   });
 
+  it("credits all five Impending Darkness cycles but only the last Bane drops coins", () => {
+    const snap = makeCombatSnapshot();
+    const id = "melvorF:Impending_Darkness";
+    const bane = "melvorF:Bane";
+    const knight = "melvorF:DarkKnight";
+    snap.monsters[bane] = { ...snap.monsters["melvorF:Aeris"]!, id: bane, name: "Bane" };
+    snap.monsters[knight]!.slayerAreaId = "melvorF:Dark_Waters";
+    snap.dungeons[id] = { id, name: "Impending Darkness", completions: 0, monsterIds: [bane], isGatekeeper: true };
+
+    const credit = emptyCombatGrindCredit();
+    const clear = evaluateDetailedDungeonClear({ snapshot: snap, dungeonId: id, mods: emptySimModifiers() });
+    addDungeonClearKills(credit, clear, 1);
+    snap.combatGp = { killPerCombatLevel: 1 };
+    const gp = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: {}, fights: credit.fights });
+    expect(gp).toBeCloseTo(5 * (snap.monsters[knight]!.combatLevel + snap.monsters[bane]!.combatLevel));
+    expect(credit.killsByMonster).toEqual({ [bane]: 1 });
+  });
+
+  it("keeps repeated ordinary dungeon waves separate from the final drop for fractional clears", () => {
+    const snap = makeCombatSnapshot();
+    const id = "melvorF:Air_God_Dungeon";
+    const boss = "melvorF:Aeris";
+    const knight = "melvorF:DarkKnight";
+    snap.dungeons[id] = {
+      id, name: "Air God Dungeon", completions: 0, monsterIds: [knight, knight, boss], isGatekeeper: false,
+    };
+
+    const credit = emptyCombatGrindCredit();
+    // The melee knights would use magic in isolation, but this clear uses the boss counter throughout.
+    snap.monsters[knight]!.attackType = "melee";
+    snap.monsters[boss]!.attackType = "magic";
+    const clear = evaluateDetailedDungeonClear({ snapshot: snap, dungeonId: id, mods: emptySimModifiers() });
+    addDungeonClearKills(credit, clear, 1.5);
+    const gp = () => monsterCoinGp({ snapshot: snap, extraPct: 0, kills: {}, fights: credit.fights });
+    snap.combatGp = { magicDamagePct: 100 };
+    expect(gp()).toBe(0);
+    snap.combatGp = { rangedDamagePct: 100 };
+    expect(clear.xpPerClear.ranged).toBeGreaterThan(0);
+    expect(gp()).toBeCloseTo(1.5 * clear.xpPerClear.ranged / 4);
+    expect(credit.killsByMonster).toEqual({ [boss]: 1.5 });
+  });
+
   it("deducts Combat/HP/Prayer/Slayer XP from dungeon/monster grinds instead of double-counting", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();
@@ -468,6 +678,7 @@ describe("combat-sim", () => {
         prayerPointsUsed: 0,
         runesUsed: 0,
         killsByMonster: {},
+        fights: [],
       },
     });
     expect(withHugeGrindCredit.combatSkillsHours).toBeLessThan(baseSim.combatSkillsHours * 0.35);
@@ -494,12 +705,37 @@ describe("combat-sim", () => {
     const sim = simulateCombatCompletion({ snapshot: snap, mods });
     const hours = sim.bySkillHours["melvorD:Hitpoints"]!;
     expect(hours).toBeGreaterThan(0);
+    snap.combatGp = { killPerCombatLevel: 1 };
+    const gp = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: {}, fights: sim.trainingFights });
+    expect(gp).toBeCloseTo(knight.combatLevel * (sim.killsByMonster[knight.id]! + sim.killsByMonster[second.id]!));
     for (const monster of [knight, second]) {
       const fight = evaluateBestMonsterFight({
         snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true,
       });
       expect(sim.killsByMonster[monster.id]).toBeCloseTo((hours / 2) * 3600 / fight.secondsPerKill, 6);
+      expect(sim.onTaskKillsByMonster[monster.id]).toBeCloseTo(sim.killsByMonster[monster.id]!, 6);
     }
+  });
+
+  it("pays melee rather than magic damage GP for Attack training against a melee target", () => {
+    const snap = makeHpTrainingSnapshot();
+    const knight = snap.monsters["melvorF:DarkKnight"]!;
+    knight.attackType = "melee";
+    knight.maxHit = 1;
+    snap.monsters = { [knight.id]: knight };
+    snap.skills["melvorD:Attack"] = makeSkill("melvorD:Attack", "Attack", 98, xpForLevel(98));
+    snap.skills["melvorD:Hitpoints"] = makeSkill("melvorD:Hitpoints", "Hitpoints", 99, xpForLevel(99));
+    const mods = emptySimModifiers();
+    const sim = simulateCombatCompletion({ snapshot: snap, mods });
+    const price = () => monsterCoinGp({
+      snapshot: snap, extraPct: 0, kills: sim.killsByMonster, fights: sim.trainingFights,
+    });
+    const drops = price();
+    snap.combatGp = { magicDamagePct: 100 };
+    expect(price()).toBeCloseTo(drops);
+    snap.combatGp = { meleeDamagePct: 100 };
+    const kills = xpRemaining(xpForLevel(98), 99) / 1800;
+    expect(price() - drops).toBeCloseTo(kills * knight.maxHitpoints / (snap.numberMultiplier ?? 10));
   });
 
   it.each([95, 98])("credits only additional kills on the faster Attack target at Hitpoints level %i", (hpLevel) => {
@@ -521,6 +757,7 @@ describe("combat-sim", () => {
     const hpKills = xpRemaining(hpXp, 99) / 598.5;
     expect(sim.killsByMonster[knight.id]).toBeCloseTo(Math.max(attackKills, hpKills), 6);
     expect(sim.killsByMonster[task.id]).toBeUndefined();
+    expect(sim.onTaskKillsByMonster).toEqual({});
   });
 
   it("extracts real monster equipmentStats and multi-set owned gear in captureCompletionSnapshot", () => {
@@ -945,6 +1182,7 @@ describe("combat-sim", () => {
         prayerPointsUsed: 0,
         runesUsed: 0,
         killsByMonster: {},
+        fights: [],
       },
     });
 
@@ -1031,6 +1269,7 @@ describe("combat-sim", () => {
         prayerPointsUsed: 0,
         runesUsed: 0,
         killsByMonster: {},
+        fights: [],
       },
     });
     // The simulation credits every remaining Prayer XP to the monster grinds, so nothing is left to train solo.

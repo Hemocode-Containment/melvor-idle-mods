@@ -226,6 +226,39 @@ export interface SlayerAreaEffectSnapshot {
   enemyHealEveryNTurns?: { turns: number; pct: number };
 }
 
+/** Combat GP modifiers beyond the global GP% share. Absent values are zero. */
+export interface CombatGpBonuses {
+  /** GP% on every combat payout. */
+  combatGainPct?: number;
+  /** Extra GP% on monster drops, always and on a Slayer task. */
+  dropGainPct?: number;
+  slayerDropGainPct?: number;
+  flatPerDrop?: number;
+  /** Added to every payout, including each per-hit one. */
+  flatPerReward?: number;
+  perHit?: number;
+  perHitPerCombatLevel?: number;
+  /** On a Slayer task, per 1% of the monster's damage reduction. */
+  perTaskHitPerResistance?: number;
+  /** When hit, per 1% of the player's damage reduction. */
+  whenHitPerResistance?: number;
+  /** Percentages of damage dealt that are paid as GP. */
+  damagePct?: number;
+  meleeDamagePct?: number;
+  rangedDamagePct?: number;
+  magicDamagePct?: number;
+  magicTaskDamagePct?: number;
+  summonDamagePct?: number;
+  /** Damage% per 1M GP held, clamped to the min/max below. */
+  damagePctPerMillionGp?: number;
+  minDamagePct?: number;
+  maxDamagePct?: number;
+  lifestealPct?: number;
+  regenPct?: number;
+  killEvasionPct?: number;
+  killPerCombatLevel?: number;
+}
+
 export interface MonsterSnapshot {
   id: string;
   name: string;
@@ -704,8 +737,8 @@ export interface CompletionSnapshot {
   unlockedSummoningSynergies?: string[];
   /** Sorted `familiarA|familiarB` key of the synergy equipped right now (already baked into live modifiers). */
   activeSummoningSynergyKey?: string;
-  /** Live bonuses to monster coin drops, excluding the global GP% share. */
-  combatGp?: { dropGainPct: number; flatPerDrop: number; flatPerReward: number };
+  /** Live combat GP effects from current gear, familiars and other modifiers. */
+  combatGp?: CombatGpBonuses;
   /** The Leprechaun familiar is in the active equipment set. */
   leprechaunEquipped?: boolean;
   activePotions?: Record<string, { itemId: string; charges: number }>;
