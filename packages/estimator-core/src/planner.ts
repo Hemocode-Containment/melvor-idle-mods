@@ -1013,6 +1013,7 @@ export function evaluateRemainingCompletion(
     monsterCoinGp({
       snapshot, mods, extraPct,
       kills: combatSim.killsByMonster,
+      trainingFights: combatSim.trainingFights,
       onTask: combatSim.onTaskKillsByMonster,
     });
   const finalGpEconomy = passiveGpEarned === preliminaryPassiveGp

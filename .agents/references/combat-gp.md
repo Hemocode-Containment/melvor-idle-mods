@@ -38,8 +38,8 @@ Monster drops also add `+X GP from Monster drops` (`flatCurrencyGainFromMonsterD
 | Modifier | Pays | Base-game source | Other sources |
 | --- | --- | --- | --- |
 | `flatCurrencyGainOnEnemyHit` | per hit | `Golbin Thief` familiar, `Top_Hat` | AoD `Candle_Lamp_Lit`, `Fox + Golbin Thief` |
-| `flatCurrencyGainOnEnemyHitBasedOnCombatLevel` | per attack, × monster combat level | none | `Golbin Thief + Spider` (conditional), AoD `Old_Pirate_Pants` |
-| `flatCurrencyGainWhenHitBasedOnResistance` | per enemy hit, × player DR | `Golbin Thief + Yak` | |
+| `flatCurrencyGainOnEnemyHitBasedOnCombatLevel` | first successful hit per attack, × monster combat level | none | `Golbin Thief + Spider` (conditional), AoD `Old_Pirate_Pants` |
+| `flatCurrencyGainWhenHitBasedOnResistance` | first successful hit per enemy attack, × player DR | `Golbin Thief + Yak` | |
 | `currencyGainPerMelee/Ranged/MagicDamageDealt` | % of damage | `Golbin Thief + Minotaur` / `Centaur` / `Witch` | |
 | `currencyGainPerDamageDealtBasedOnCurrencyAmount` | % of damage per 1M GP held | `Confetti_Crossbow` | |
 | `currencyGainPerDamageDealt` | % of damage | none | TotH `Lightning Spirit` / `Siren` synergies (conditional) |
