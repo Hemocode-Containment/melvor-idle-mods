@@ -16,6 +16,7 @@ import {
   evaluateThievingCycleSeconds,
   sumRngHours,
   thievingGpPerSuccess,
+  agilityObstacleGp,
 } from "./rates.ts";
 import type {
   BaseItemSnapshot,
@@ -468,7 +469,7 @@ export function estimateDynamicGpEconomy(params: {
         const builtSet = new Set(snapshot.agilityBuiltObstacleIds ?? []);
         for (const o of obsList) {
           if (!builtSet.has(o.id)) continue;
-          totalGp += o.gpReward;
+          totalGp += agilityObstacleGp(snapshot, o, mods.currencyGainPct + mods.agilityGpGainPct);
           totalSec += (o.baseIntervalMs / 1000) * intScale;
         }
       } else {
@@ -476,9 +477,10 @@ export function estimateDynamicGpEconomy(params: {
         for (const o of obsList) {
           if (o.level > agilLvl) continue;
           const sec = Math.max(0.25, (o.baseIntervalMs / 1000) * intScale);
-          const sc = o.gpReward / sec;
+          const gp = agilityObstacleGp(snapshot, o, mods.currencyGainPct + mods.agilityGpGainPct);
+          const sc = gp / sec;
           const prev = byCat.get(o.category);
-          if (!prev || sc > prev.score) byCat.set(o.category, { gp: o.gpReward, sec, score: sc });
+          if (!prev || sc > prev.score) byCat.set(o.category, { gp, sec, score: sc });
         }
         for (const v of byCat.values()) {
           totalGp += v.gp;
@@ -486,7 +488,7 @@ export function estimateDynamicGpEconomy(params: {
         }
       }
       if (totalSec > 0 && totalGp > 0) {
-        agilRate = (totalGp / totalSec) * 3600 * currencyMult(mods.agilityGpGainPct);
+        agilRate = (totalGp / totalSec) * 3600;
       }
     }
     if (agilRate <= 0 && !owned) {

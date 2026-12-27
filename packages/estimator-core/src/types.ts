@@ -98,6 +98,9 @@ export interface MasteryActionSnapshot {
   thievingGpGainPct?: number;
   thievingFlatGp?: number;
   thievingMinGpPct?: number;
+  /** Agility obstacle GP bonuses from live modifiers, excluding the global GP% share. */
+  agilityGpGainPct?: number;
+  agilityFlatGp?: number;
   /** Mining rock gives gems. */
   giveGems?: boolean;
   /** Cooking food base healing (unscaled). */

@@ -22,6 +22,7 @@ import {
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
   thievingGpPerSuccess,
+  agilityObstacleGp,
   modifyXp,
   sumRngHours,
   xpForLevel,
@@ -384,7 +385,6 @@ interface DoublingEconomyIndex {
   surplusActionMeta: Map<string, { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }>;
   miningNoGemsActionIds: Set<string>;
   avgGemSellGp: number;
-  agilityBaseGpPerHour: number;
   combatBaseGpPerHour: number;
 }
 
@@ -474,37 +474,6 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
       ? gemWeights.reduce((s, w) => s + (w.weight / Math.max(1, w.totalWeight)) * (snapshot.items[w.itemId]?.sellsForGp ?? 350), 0)
       : 353.75;
 
-  let agilityBaseGpPerHour = 1_500_000;
-  const obsList = snapshot.agilityCatalog?.obstacles ?? [];
-  if (obsList.length > 0) {
-    const builtSet = new Set(snapshot.agilityBuiltObstacleIds ?? []);
-    let gpSum = 0;
-    let secSum = 0;
-    if (builtSet.size > 0) {
-      for (const o of obsList) {
-        if (!builtSet.has(o.id)) continue;
-        gpSum += o.gpReward;
-        secSum += o.baseIntervalMs / 1000;
-      }
-    } else {
-      const byCat = new Map<number, { gp: number; sec: number; count: number }>();
-      for (const o of obsList) {
-        const cur = byCat.get(o.category) ?? { gp: 0, sec: 0, count: 0 };
-        cur.gp += o.gpReward;
-        cur.sec += o.baseIntervalMs / 1000;
-        cur.count += 1;
-        byCat.set(o.category, cur);
-      }
-      for (const c of byCat.values()) {
-        gpSum += c.gp / Math.max(1, c.count);
-        secSum += c.sec / Math.max(1, c.count);
-      }
-    }
-    if (secSum > 0 && gpSum > 0) {
-      agilityBaseGpPerHour = (gpSum / secSum) * 3600;
-    }
-  }
-
   let combatBaseGpPerHour = 0;
   let monsterSampleCount = 0;
   for (const m of Object.values(snapshot.monsters)) {
@@ -529,7 +498,6 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     surplusActionMeta,
     miningNoGemsActionIds,
     avgGemSellGp,
-    agilityBaseGpPerHour,
     combatBaseGpPerHour,
   };
   DOUBLING_ECONOMY_CACHE.set(snapshot, index);
@@ -630,8 +598,22 @@ function computePassiveDoublingCredits(params: {
   }
 
   // 2b. Agility GP, combat GP, Mining gems, and Firemaking diamonds from Astrology slots.
-  if (mods.agilityGpGainPct > 0) {
-    passiveGpEarned += (skillHoursMap["melvorD:Agility"] ?? 0) * idx.agilityBaseGpPerHour * (mods.agilityGpGainPct / 100);
+  // Laps of the built course pay GP while Agility trains; nothing is assumed for an unbuilt course.
+  const builtIds = new Set(snapshot.agilityBuiltObstacleIds ?? []);
+  let lapGp = 0;
+  let lapSec = 0;
+  for (const o of snapshot.agilityCatalog?.obstacles ?? []) {
+    if (!builtIds.has(o.id)) continue;
+    lapGp += agilityObstacleGp(snapshot, o, mods.currencyGainPct + mods.agilityGpGainPct);
+    lapSec += o.baseIntervalMs / 1000;
+  }
+  if (lapSec > 0) {
+    const intervalPct =
+      (snapshot.skills["melvorD:Agility"]?.intervalModPct ?? 0) +
+      mods.globalIntervalPct +
+      (mods.skillIntervalBonusPct["melvorD:Agility"] ?? 0);
+    const lapHours = (lapSec * Math.max(0.25, 1 + intervalPct / 100)) / 3600;
+    passiveGpEarned += (skillHoursMap["melvorD:Agility"] ?? 0) * (lapGp / lapHours);
   }
   if (mods.combatGpGainPct > 0) {
     passiveGpEarned += (combatSkillHours + monstersHours) * idx.combatBaseGpPerHour * (mods.combatGpGainPct / 100);

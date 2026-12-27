@@ -1766,6 +1766,43 @@ describe("planner", () => {
     }
   });
 
+  it("credits lap GP from the built Agility course only", () => {
+    const deficit = (built: boolean, agilityGpGainPct = 0) => {
+      const snap = makeBaseSnapshot({ gp: 0 });
+      snap.skills["melvorD:Agility"] = {
+        ...snap.skills["melvorD:Firemaking"]!,
+        id: "melvorD:Agility",
+        name: "Agility",
+        level: 50,
+        xp: 101_333,
+      };
+      snap.agilityCatalog = {
+        obstacles: [
+          {
+            id: "melvorF:CargoNet",
+            name: "Cargo Net",
+            category: 0,
+            level: 1,
+            gpReward: 1,
+            baseIntervalMs: 5000,
+            baseXp: 10,
+            liveGpCost: 0,
+            liveItemCosts: [],
+            modifiers: [],
+          },
+        ],
+        pillars: [],
+      };
+      snap.agilityBuiltObstacleIds = built ? ["melvorF:CargoNet"] : [];
+      const mods = { ...emptySimModifiers(), agilityGpGainPct };
+      return evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods).reuseContext.gpEconomy.netGpToFarm;
+    };
+    const base = deficit(false) - deficit(true);
+    expect(base).toBeGreaterThan(0);
+    expect(deficit(false) - deficit(true, 100)).toBeCloseTo(base * 2);
+    expect(deficit(false, 100)).toBeCloseTo(deficit(false));
+  });
+
   it("credits base and bonus pickpocketed GP without item doubling", () => {
     const deficit = (
       thievingGpGainPct: number,
