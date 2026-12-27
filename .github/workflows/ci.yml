@@ -25,14 +25,5 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
-
-      - name: Run tests
-        run: npm test
-
-      - name: Build static web app
-        run: npm run build:web
-
-      - name: Audit web bundle
-        run: npm run audit:web
+      - name: Run CI
+        run: npm run ci

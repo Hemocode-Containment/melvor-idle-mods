@@ -171,6 +171,10 @@ describe("refreshCheckpoint", () => {
   it.each(NON_IDLE_SAVES)("rejects an export with: %s", (_label, overrides, expected) => {
     expect(() => refreshCheckpoint(buildCheckpointSave("Cape Fresh", overrides), NOW)).toThrow(expected);
   });
+
+  it("rejects a same-name Standard export with only the demo namespace active", () => {
+    expect(() => refreshCheckpoint(buildCheckpointSave("Cape Fresh"), NOW)).toThrow(/active namespaces/);
+  });
 });
 
 describe("validateReplayCheckpoint", () => {
@@ -185,6 +189,25 @@ describe("validateReplayCheckpoint", () => {
     ["header.saveName", (save) => void (save.header.saveName = "Nobody"), /Unrecognized checkpoint character name/],
     ["characterName", (save) => void (save.characterName = "Nobody"), /Character name mismatch/],
     ["header.saveVersion", (save) => void (save.header.saveVersion = 130), /Unsupported save version: 130/],
+    ["header.gameMode", (save) => void (save.header.gameMode = "melvorD:Adventure"), /game mode.*melvorD:Standard/],
+    ["gameMode", (save) => void (save.gameMode = "melvorD:Adventure"), /game mode.*melvorD:Standard/],
+    ["a missing active namespace", (save) => void save.header.activeNamespaces.pop(), /active namespaces/],
+    [
+      "an unexpected active namespace without a count change",
+      (save) => void (save.header.activeNamespaces[0] = "ExampleMod"),
+      /active namespaces/,
+    ],
+    ["header.customNamespaces", (save) => void save.header.customNamespaces.push("ExampleMod"), /custom namespaces/],
+    [
+      "header.mods",
+      (save) => void (save.header.mods = { profileId: "example", profileName: "Empty profile", mods: [] }),
+      /mod profile/,
+    ],
+    [
+      "mods",
+      (save) => void (save.mods["123"] = { modId: 123, settings: {}, storage: {}, settingSections: [], storageKeys: [] }),
+      /mod data/,
+    ],
     ["diagnostics.exactEofMatch", (save) => void (save.diagnostics.exactEofMatch = false), /exactEofMatch/],
     [
       "diagnostics.warnings",
@@ -240,6 +263,7 @@ describe("readCheckpoint", () => {
       buildCheckpointSave("Cape Fresh", { activeAction: SYNTHETIC_NAMESPACE_IDS.Woodcutting }),
       /active action/,
     ],
+    ["a same-name export missing recipe namespaces", buildCheckpointSave("Cape Fresh"), /active namespaces/],
   ];
   it.each(BAD_EXPORTS)("rejects %s export", (_label, content, expected) => {
     withFixtureDir({ "fresh.txt": content }, () => {
@@ -248,7 +272,7 @@ describe("readCheckpoint", () => {
   });
 
   it("rejects an export whose character does not match the requested ID", () => {
-    withFixtureDir({ "economy.txt": buildCheckpointSave("Cape Fresh") }, () => {
+    withFixtureDir({ "economy.txt": readCheckpoint("fresh") }, () => {
       expect(() => readCheckpoint("economy")).toThrow(
         /Checkpoint "economy" must be the "Cape Economy" character, but the save is named "Cape Fresh"/
       );

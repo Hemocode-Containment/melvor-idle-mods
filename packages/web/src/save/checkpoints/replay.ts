@@ -2,7 +2,12 @@ import { deflateSync } from "node:zlib";
 import { BinaryReader, NamespaceTable, bytesToBase64, parseMelvorSave } from "@melvor-idle-mods/save-parser";
 import type { ParsedMelvorSave } from "@melvor-idle-mods/save-parser";
 import { decompressSaveString } from "../../../../save-parser/src/parser.ts";
-import { CHECKPOINT_SAVE_VERSION, checkpointIdForName } from "./recipes.ts";
+import {
+  CHECKPOINT_GAMEMODE_ID,
+  CHECKPOINT_NAMESPACES,
+  CHECKPOINT_SAVE_VERSION,
+  checkpointIdForName,
+} from "./recipes.ts";
 
 /**
  * Node-only replay tooling: refreshes a committed checkpoint export so the game sees no
@@ -10,8 +15,7 @@ import { CHECKPOINT_SAVE_VERSION, checkpointIdForName } from "./recipes.ts";
  */
 
 /**
- * Rejects anything that is not an intact, idle checkpoint character. Takes an already
- * parsed save so tests can exercise each rule against a fresh parse with one field changed.
+ * Rejects anything that is not an intact, idle vanilla Standard checkpoint character.
  */
 export function validateReplayCheckpoint(parsed: ParsedMelvorSave): void {
   const { header, diagnostics } = parsed;
@@ -26,7 +30,8 @@ export function validateReplayCheckpoint(parsed: ParsedMelvorSave): void {
   if (diagnostics.warnings.length > 0) {
     throw new Error(`Save produced parser warnings: ${diagnostics.warnings.join(" | ")}`);
   }
-  if (checkpointIdForName(header.saveName) === undefined) {
+  const id = checkpointIdForName(header.saveName);
+  if (id === undefined) {
     throw new Error(`Unrecognized checkpoint character name: ${JSON.stringify(header.saveName)}.`);
   }
   if (parsed.characterName !== header.saveName) {
@@ -43,6 +48,24 @@ export function validateReplayCheckpoint(parsed: ParsedMelvorSave): void {
   }
   if (parsed.pausedAction !== undefined) {
     throw new Error(`Character "${header.saveName}" has a paused action (${parsed.pausedAction}); a replay checkpoint must be idle.`);
+  }
+  if (header.gameMode !== CHECKPOINT_GAMEMODE_ID || parsed.gameMode !== CHECKPOINT_GAMEMODE_ID) {
+    throw new Error(`Checkpoint game mode must be ${CHECKPOINT_GAMEMODE_ID} in both header and body.`);
+  }
+  const expectedNamespaces = CHECKPOINT_NAMESPACES[id];
+  const activeNamespaces = new Set(header.activeNamespaces);
+  if (activeNamespaces.size !== expectedNamespaces.length || !expectedNamespaces.every((ns) => activeNamespaces.has(ns))) {
+    throw new Error(`Checkpoint active namespaces must match the "${id}" recipe: ${expectedNamespaces.join(", ")}.`);
+  }
+  // This parser field excludes vanilla entries, which are required in the namespace table.
+  if (header.customNamespaces.length > 0) {
+    throw new Error("Checkpoint namespace table must not contain custom namespaces.");
+  }
+  if (header.mods !== undefined) {
+    throw new Error("Checkpoint header must not contain a mod profile.");
+  }
+  if (Object.keys(parsed.mods).length > 0) {
+    throw new Error("Checkpoint body must not contain mod data.");
   }
 }
 

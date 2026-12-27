@@ -223,6 +223,7 @@ function runPreflight(id: CheckpointId): CharacterState {
   requireThat(slot === CHECKPOINT_SLOT, `wrong save slot: ${slot} is loaded, slot ${CHECKPOINT_SLOT} is required`);
 
   const name = CHECKPOINT_NAMES[id];
+  // The live header holds a Gamemode object; only the parsed export uses the string gameMode.
   const header = game.getSaveHeader();
   requireThat(header.characterName === name, `header character name is "${header.characterName}", expected "${name}"`);
   requireThat(game.characterName === name, `character name is "${game.characterName}", expected "${name}"`);
