@@ -215,7 +215,7 @@ interface CachedStaticCombatIndex {
   eligibleMilestoneBySlot: Map<string, CombatEquipmentItemSnapshot[]>;
 }
 
-const COMBAT_INDEX_CACHE = new WeakMap<CompletionSnapshot, CachedStaticCombatIndex>();
+const COMBAT_INDEX_CACHE = new WeakMap<CompletionSnapshot, Record<CombatStyle, CachedStaticCombatIndex>>();
 
 export function combatModsCacheKey(mods: SimModifiers): string {
   const fh = mods.flatHiddenSkillLevel
@@ -261,6 +261,20 @@ export function emptyPassive(): PassiveCombatModifiers {
     flatSlayerTaskCurrencyMagic: 0,
     slayerAreaNegation: 0,
     hasSlayerBypass: false,
+  };
+}
+
+/** Resolve combat assumptions before comparing gear, without changing the snapshot's base stats. */
+function effectiveGear(item: CombatEquipmentItemSnapshot, style?: CombatStyle): CombatEquipmentItemSnapshot {
+  const bonus = CONDITIONAL_GEAR[item.id];
+  if (!bonus || (bonus.style && bonus.style !== style)) return item;
+  return {
+    ...item,
+    maxHitPct: item.maxHitPct + (bonus.maxHitPct ?? 0),
+    lifestealPct: item.lifestealPct + (bonus.lifestealPct ?? 0),
+    flatAttackIntervalMs: item.flatAttackIntervalMs + (bonus.flatAttackIntervalMs ?? 0),
+    meleeDefenceBonus: item.meleeDefenceBonus + (bonus.meleeDefenceBonus ?? 0),
+    damageReductionPct: item.damageReductionPct + (bonus.damageReductionPct ?? 0),
   };
 }
 
@@ -373,78 +387,95 @@ function isStrictlyDominated(a: CombatEquipmentItemSnapshot, b: CombatEquipmentI
 
 const PRUNED_SLOT_CACHE = new WeakMap<CompletionSnapshot, Map<string, CombatEquipmentItemSnapshot[]>>();
 
-function getCombatIndex(snapshot: CompletionSnapshot): CachedStaticCombatIndex {
-  const cached = COMBAT_INDEX_CACHE.get(snapshot);
-  if (cached) return cached;
-
-  const catalog = snapshot.combatCatalog;
-  const ownedSet = new Set(catalog?.ownedEquipmentIds ?? []);
-  const milestoneSet = new Set(ownedSet);
-  const idCleared = (snapshot.dungeons["melvorF:Impending_Darkness"]?.completions ?? 0) > 0;
-  if (catalog) {
-    for (const [id, item] of Object.entries(catalog.equipment)) {
-      if (ownedSet.has(id)) continue;
-      if (!hasAnyCombatStat(item)) continue;
-      if (id === "melvorF:Cape_of_Completion") continue;
-      if (item.dungeonReqId === "melvorF:Impending_Darkness" && !idCleared) continue;
-      milestoneSet.add(id);
+function pruneMilestoneSlot(
+  slot: string,
+  list: CombatEquipmentItemSnapshot[],
+  ownedSet: Set<string>
+): CombatEquipmentItemSnapshot[] {
+  if (list.length <= 6) return list;
+  const isWeapon = slot === "melvorD:Weapon";
+  const groups = new Map<string, CombatEquipmentItemSnapshot[]>();
+  for (const it of list) {
+    const reqSig = [...it.skillReqs]
+      .sort((a, b) => a.skillId.localeCompare(b.skillId))
+      .map((r) => `${r.skillId}:${r.level}`)
+      .join(",");
+    const gKey = `${it.attackType ?? ""}|${it.ammoTypeRequired ?? ""}|${it.ammoType ?? ""}|${it.is2H ? 1 : 0}|${it.dungeonReqId ?? ""}|${reqSig}`;
+    let g = groups.get(gKey);
+    if (!g) {
+      g = [];
+      groups.set(gKey, g);
+    }
+    g.push(it);
+  }
+  const kept: CombatEquipmentItemSnapshot[] = [];
+  for (const g of groups.values()) {
+    for (const a of g) {
+      if (ownedSet.has(a.id) || !g.some((b) => b !== a && isStrictlyDominated(a, b, isWeapon))) {
+        kept.push(a);
+      }
     }
   }
+  return kept;
+}
 
-  const buildSlotMap = (ids: Set<string>, pruneDominated: boolean): Map<string, CombatEquipmentItemSnapshot[]> => {
-    const map = new Map<string, CombatEquipmentItemSnapshot[]>();
-    if (!catalog) return map;
-    for (const id of ids) {
-      const item = catalog.equipment[id];
-      if (!item) continue;
-      for (const slot of item.validSlots) {
-        let list = map.get(slot);
-        if (!list) {
-          list = [];
-          map.set(slot, list);
-        }
-        list.push(item);
-      }
-    }
-    if (pruneDominated) {
-      for (const [slot, list] of map.entries()) {
-        if (list.length <= 6) continue;
-        const isWeapon = slot === "melvorD:Weapon";
-        const groups = new Map<string, CombatEquipmentItemSnapshot[]>();
-        for (const it of list) {
-          const reqSig = [...it.skillReqs]
-            .sort((a, b) => a.skillId.localeCompare(b.skillId))
-            .map((r) => `${r.skillId}:${r.level}`)
-            .join(",");
-          const gKey = `${it.attackType ?? ""}|${it.ammoTypeRequired ?? ""}|${it.ammoType ?? ""}|${it.is2H ? 1 : 0}|${it.dungeonReqId ?? ""}|${reqSig}`;
-          let g = groups.get(gKey);
-          if (!g) {
-            g = [];
-            groups.set(gKey, g);
-          }
-          g.push(it);
-        }
-        const kept: CombatEquipmentItemSnapshot[] = [];
-        for (const g of groups.values()) {
-          for (const a of g) {
-            if (ownedSet.has(a.id) || !g.some((b) => b !== a && isStrictlyDominated(a, b, isWeapon))) {
-              kept.push(a);
-            }
-          }
-        }
-        map.set(slot, kept);
-      }
-    }
-    return map;
-  };
+function getCombatIndex(snapshot: CompletionSnapshot, style: CombatStyle): CachedStaticCombatIndex {
+  const cached = COMBAT_INDEX_CACHE.get(snapshot);
+  if (cached) return cached[style];
 
-  const built: CachedStaticCombatIndex = {
+  const catalog = snapshot.combatCatalog!;
+  const ownedSet = new Set(catalog.ownedEquipmentIds);
+  const makeIndex = (): CachedStaticCombatIndex => ({
     ownedSet,
-    eligibleOwnedBySlot: buildSlotMap(ownedSet, false),
-    eligibleMilestoneBySlot: buildSlotMap(milestoneSet, true),
+    eligibleOwnedBySlot: new Map(),
+    eligibleMilestoneBySlot: new Map(),
+  });
+  const indices = { melee: makeIndex(), ranged: makeIndex(), magic: makeIndex() };
+  const bySlot = new Map<string, Array<{ item: CombatEquipmentItemSnapshot; owned: boolean }>>();
+  const add = (item: CombatEquipmentItemSnapshot, owned: boolean) => {
+    for (const slot of item.validSlots) {
+      let list = bySlot.get(slot);
+      if (!list) {
+        list = [];
+        bySlot.set(slot, list);
+      }
+      list.push({ item, owned });
+    }
   };
-  COMBAT_INDEX_CACHE.set(snapshot, built);
-  return built;
+  // Preserve owned-first tie breaking in both progression modes.
+  for (const id of ownedSet) {
+    const item = catalog.equipment[id];
+    if (item) add(item, true);
+  }
+  const idCleared = (snapshot.dungeons["melvorF:Impending_Darkness"]?.completions ?? 0) > 0;
+  for (const [id, item] of Object.entries(catalog.equipment)) {
+    if (ownedSet.has(id) || id === "melvorF:Cape_of_Completion") continue;
+    if (item.dungeonReqId === "melvorF:Impending_Darkness" && !idCleared) continue;
+    add(item, false);
+  }
+
+  for (const [slot, items] of bySlot) {
+    const candidates = (forStyle?: CombatStyle) => {
+      const owned: CombatEquipmentItemSnapshot[] = [];
+      const milestone: CombatEquipmentItemSnapshot[] = [];
+      for (const entry of items) {
+        const item = effectiveGear(entry.item, forStyle);
+        if (entry.owned) owned.push(item);
+        else if (!hasAnyCombatStat(item)) continue;
+        milestone.push(item);
+      }
+      return { owned, milestone: pruneMilestoneSlot(slot, milestone, ownedSet) };
+    };
+    // Only recompute dominance for slots with a style-specific effect (e.g. Knight's Defender).
+    const shared = candidates();
+    for (const st of ["melee", "ranged", "magic"] as const) {
+      const pool = items.some(({ item }) => CONDITIONAL_GEAR[item.id]?.style === st) ? candidates(st) : shared;
+      indices[st].eligibleOwnedBySlot.set(slot, pool.owned);
+      indices[st].eligibleMilestoneBySlot.set(slot, pool.milestone);
+    }
+  }
+  COMBAT_INDEX_CACHE.set(snapshot, indices);
+  return indices[style];
 }
 
 export function counterAttackStyle(
@@ -791,7 +822,7 @@ export function buildVirtualCombatLoadout(params: {
     return fallbackLoadout;
   }
 
-  const idx = getCombatIndex(snapshot);
+  const idx = getCombatIndex(snapshot, style);
   const slotMap = progressionMode === "milestone" ? idx.eligibleMilestoneBySlot : idx.eligibleOwnedBySlot;
   const candidatePool = (slotId: string): CombatEquipmentItemSnapshot[] =>
     (slotMap.get(slotId) ?? []).filter((item) =>
@@ -907,7 +938,7 @@ export function buildVirtualCombatLoadout(params: {
     if (slayerItem && (progressionMode === "milestone" || idx.ownedSet.has(requiredSlayerItemId))) {
       const targetSlot = slayerItem.validSlots[0];
       if (targetSlot) {
-        slots[targetSlot] = slayerItem;
+        slots[targetSlot] = effectiveGear(slayerItem, style);
         if (targetSlot === "melvorD:Shield" && slots["melvorD:Weapon"]?.is2H) {
           // Swap to best 1H weapon if forced into a Slayer shield like Mirror Shield.
           const oneHand = weapons
@@ -979,19 +1010,7 @@ function assembleLoadoutStats(params: {
 }): VirtualCombatLoadout {
   const { snapshot, style, meleeSubStyle, progressionMode, effLevels, slots, prayers, spell, mods, passive, preferDefense = false } = params;
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
-  // Gear with its conditional effect added when the condition holds for this style.
-  const equippedList = Object.values(slots).map((item) => {
-    const bonus = CONDITIONAL_GEAR[item.id];
-    if (!bonus || (bonus.style && bonus.style !== style)) return item;
-    return {
-      ...item,
-      maxHitPct: item.maxHitPct + (bonus.maxHitPct ?? 0),
-      lifestealPct: item.lifestealPct + (bonus.lifestealPct ?? 0),
-      flatAttackIntervalMs: item.flatAttackIntervalMs + (bonus.flatAttackIntervalMs ?? 0),
-      meleeDefenceBonus: item.meleeDefenceBonus + (bonus.meleeDefenceBonus ?? 0),
-      damageReductionPct: item.damageReductionPct + (bonus.damageReductionPct ?? 0),
-    };
-  });
+  const equippedList = Object.values(slots);
   const equippedIds = new Set(equippedList.map((s) => s.id));
   const flatMeleeStr = mods.flatMeleeStrengthBonus ?? 0;
   const flatRangedStr = mods.flatRangedStrengthBonus ?? 0;
@@ -2014,7 +2033,7 @@ export function evaluateBestMonsterFight(params: {
 
   // Pareto-pruned 1-pass coordinate descent over key gear slots to optimize real TTK + idle safety.
   if (snapshot.combatCatalog && (!res.isIdleSafe || monster.isBoss || monster.combatLevel >= 100)) {
-    const idx = getCombatIndex(snapshot);
+    const idx = getCombatIndex(snapshot, preferredStyle);
     const slotMap = progressionMode === "milestone" ? idx.eligibleMilestoneBySlot : idx.eligibleOwnedBySlot;
     const lvl = (id: string): number => effectiveOverrides?.[id] ?? snapshot.skills[id]?.level ?? 1;
     const flatHidden = mods.flatHiddenSkillLevel ?? {};

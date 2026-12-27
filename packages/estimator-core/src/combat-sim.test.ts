@@ -593,6 +593,82 @@ describe("combat-sim", () => {
     expect(sword.maxHit).toBe(plainSword.maxHit);
   });
 
+  it.each(["owned", "milestone"] as const)("selects Elder Crown before %s filtering and pruning", (progressionMode) => {
+    const snap = makeCombatSnapshot();
+    const crown = makeGear("melvorF:Elder_Crown", "melvorD:Helmet");
+    const helmet = makeGear("melvorD:Bronze_Helmet", "melvorD:Helmet", { meleeDefenceBonus: 1 });
+    const fillers = Array.from({ length: 6 }, (_, n) =>
+      makeGear(`test:Helmet_${n}`, "melvorD:Helmet", { meleeDefenceBonus: n + 2 })
+    );
+    snap.combatCatalog!.equipment = Object.fromEntries([crown, helmet, ...fillers].map((item) => [item.id, item]));
+    snap.combatCatalog!.ownedEquipmentIds = progressionMode === "owned" ? [crown.id, helmet.id] : [helmet.id];
+    const loadout = buildVirtualCombatLoadout({
+      snapshot: snap, style: "melee", mods: emptySimModifiers(), progressionMode,
+      levelOverrides: { "melvorD:Slayer": 1 },
+    });
+    expect(loadout.slots["melvorD:Helmet"]?.id).toBe(crown.id);
+    expect(loadout.attackSpeedMs).toBe(3900);
+    expect(loadout.lifestealPct).toBe(10);
+    expect(crown.flatAttackIntervalMs).toBe(0);
+    expect(crown.lifestealPct).toBe(0);
+  });
+
+  it("ranks Ancient Sword after cancelling its conditional damage bonus", () => {
+    const snap = makeCombatSnapshot();
+    const sword = makeGear("melvorD:Ancient_Sword", "melvorD:Weapon", {
+      attackType: "melee", maxHitPct: 20, meleeStrengthBonus: 50,
+    });
+    const scimitar = makeGear("melvorD:Dragon_Scimitar", "melvorD:Weapon", {
+      attackType: "melee", meleeStrengthBonus: 60,
+    });
+    snap.combatCatalog!.equipment = { [sword.id]: sword, [scimitar.id]: scimitar };
+    snap.combatCatalog!.ownedEquipmentIds = [sword.id, scimitar.id];
+    const loadout = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods: emptySimModifiers() });
+    expect(loadout.slots["melvorD:Weapon"]?.id).toBe(scimitar.id);
+    expect(sword.maxHitPct).toBe(20);
+  });
+
+  it("ranks Knight's Defender using melee-only effects without leaking them into other styles", () => {
+    const snap = makeCombatSnapshot();
+    const defender = makeGear("melvorF:Knights_Defender", "melvorD:Shield", { damageReductionPct: 5 });
+    const shield = makeGear("test:Shield", "melvorD:Shield", { damageReductionPct: 3 });
+    const meleeWeapon = makeGear("test:Melee", "melvorD:Weapon", { attackType: "melee" });
+    const rangedWeapon = makeGear("test:Ranged", "melvorD:Weapon", { attackType: "ranged" });
+    snap.combatCatalog!.equipment = Object.fromEntries(
+      [defender, shield, meleeWeapon, rangedWeapon].map((item) => [item.id, item])
+    );
+    snap.combatCatalog!.ownedEquipmentIds = [defender.id, shield.id, meleeWeapon.id, rangedWeapon.id];
+    const mods = emptySimModifiers();
+    const melee = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods });
+    const ranged = buildVirtualCombatLoadout({ snapshot: snap, style: "ranged", mods });
+    expect(melee.slots["melvorD:Shield"]?.id).toBe(shield.id);
+    expect(ranged.slots["melvorD:Shield"]?.id).toBe(defender.id);
+
+    const onlyDefender = { ...snap, combatCatalog: { ...snap.combatCatalog!, ownedEquipmentIds: [defender.id, meleeWeapon.id] } };
+    const plain = { ...snap, combatCatalog: {
+      ...snap.combatCatalog!, equipment: { [shield.id]: { ...defender, id: shield.id }, [meleeWeapon.id]: meleeWeapon },
+      ownedEquipmentIds: [shield.id, meleeWeapon.id],
+    } };
+    const withDefender = buildVirtualCombatLoadout({ snapshot: onlyDefender, style: "melee", mods });
+    const withoutBonus = buildVirtualCombatLoadout({ snapshot: plain, style: "melee", mods });
+    expect(withDefender.attackSpeedMs).toBe(withoutBonus.attackSpeedMs - 100);
+    expect(withDefender.evasionMelee - withoutBonus.evasionMelee).toBe((90 + 9) * 7);
+    expect(withDefender.damageReductionPct).toBe(withoutBonus.damageReductionPct - 3);
+    expect(defender.damageReductionPct).toBe(5);
+  });
+
+  it("selects Sand Treaders for their conditional interval and applies it once", () => {
+    const snap = makeCombatSnapshot();
+    const treaders = makeGear("melvorF:Sand_Treaders", "melvorD:Boots");
+    const boots = makeGear("test:Boots", "melvorD:Boots", { meleeDefenceBonus: 1 });
+    snap.combatCatalog!.equipment = { [treaders.id]: treaders, [boots.id]: boots };
+    snap.combatCatalog!.ownedEquipmentIds = [treaders.id, boots.id];
+    const loadout = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods: emptySimModifiers() });
+    expect(loadout.slots["melvorD:Boots"]?.id).toBe(treaders.id);
+    expect(loadout.attackSpeedMs).toBe(3900);
+    expect(treaders.flatAttackIntervalMs).toBe(0);
+  });
+
   it("pays resistance-based Slayer Coins but no magic damage bonus on melee tasks", () => {
     const rate = (slayerCoinMagicTaskDamagePct: number, slayerCoinPerTaskHitPerResistance = 0) => {
       const snap = makeCombatSnapshot();
