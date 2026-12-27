@@ -15,6 +15,7 @@ import type {
   CombatEquipmentItemSnapshot,
   CombatPrayerSnapshot,
   CombatSpellSnapshot,
+  CombatGpBonuses,
   CompletionSnapshot,
   DropSourceSnapshot,
   DungeonSnapshot,
@@ -273,16 +274,45 @@ function baseIntervalForLive(act: Record<string, unknown>, fallbackSkillBase = 0
   return Math.max(0, own > 0 ? own : fallbackSkillBase);
 }
 
-/** Live bonuses to coins from monster kills, beyond the global GP% share. */
-function readCombatGpBonuses(gameObj: Game): NonNullable<CompletionSnapshot["combatGp"]> {
+/** Live combat GP modifiers, beyond the global GP% share. */
+function readCombatGpBonuses(gameObj: Game): CombatGpBonuses {
   const gp = gameObj.gp as unknown as { modQuery?: unknown } | undefined;
   const mods = gameObj.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
-  const read = (id: string): number =>
-    gp?.modQuery && typeof mods?.getValue === "function" ? num(safeCall(() => mods.getValue!(id, gp.modQuery), 0), 0) : 0;
+  const currencyQuery = gp?.modQuery;
+  if (!currencyQuery || typeof mods?.getValue !== "function") return {};
+  // Resistance-based payouts are also scoped by damage type; base-game monsters use Normal damage.
+  let resistanceQuery: unknown = { ...(currencyQuery as object), damageTypeId: "melvorD:Normal" };
+  const queryClass = (currencyQuery as object).constructor;
+  if (queryClass !== Object && "damageTypes" in gameObj) {
+    const damageTypes = gameObj.damageTypes as { getObjectByID?: (id: string) => unknown };
+    // Same class the game builds its own scoped queries with.
+    const Query = queryClass as new (scope: { currency: unknown; damageType: unknown }) => object;
+    resistanceQuery = new Query({ currency: gp, damageType: damageTypes.getObjectByID?.("melvorD:Normal") });
+  }
+  const read = (id: string, q: unknown = currencyQuery): number => num(safeCall(() => mods.getValue!(id, q), 0), 0);
   return {
-    dropGainPct: read("melvorD:currencyGainFromMonsterDrops") + read("melvorD:currencyGainFromCombat"),
+    combatGainPct: read("melvorD:currencyGainFromCombat"),
+    dropGainPct: read("melvorD:currencyGainFromMonsterDrops"),
+    slayerDropGainPct: read("melvorD:currencyGainFromSlayerTaskMonsterDrops"),
     flatPerDrop: read("melvorD:flatCurrencyGainFromMonsterDrops"),
     flatPerReward: read("melvorD:flatCurrencyGain"),
+    perHit: read("melvorD:flatCurrencyGainOnEnemyHit"),
+    perHitPerCombatLevel: read("melvorD:flatCurrencyGainOnEnemyHitBasedOnCombatLevel"),
+    perTaskHitPerResistance: read("melvorD:flatCurrencyGainOnHitOnSlayerTask", resistanceQuery),
+    whenHitPerResistance: read("melvorD:flatCurrencyGainWhenHitBasedOnResistance", resistanceQuery),
+    damagePct: read("melvorD:currencyGainPerDamageDealt"),
+    meleeDamagePct: read("melvorD:currencyGainPerMeleeDamageDealt"),
+    rangedDamagePct: read("melvorD:currencyGainPerRangedDamageDealt"),
+    magicDamagePct: read("melvorD:currencyGainPerMagicDamageDealt"),
+    magicTaskDamagePct: read("melvorD:currencyGainPerMagicDamageDealtOnSlayerTask"),
+    summonDamagePct: read("melvorD:currencyGainBasedOnSummonDamage"),
+    damagePctPerMillionGp: read("melvorD:currencyGainPerDamageDealtBasedOnCurrencyAmount"),
+    minDamagePct: read("melvorD:minCurrencyMultiplierPerDamage"),
+    maxDamagePct: read("melvorD:maxCurrencyMultiplierPerDamage"),
+    lifestealPct: read("melvorD:currencyGainFromLifesteal"),
+    regenPct: read("melvorD:currencyGainOnRegenBasedOnHPGained"),
+    killEvasionPct: read("melvorD:currencyGainOnMonsterKillBasedOnEvasion"),
+    killPerCombatLevel: read("melvorD:flatCurrencyGainOnMonsterKillBasedOnCombatLevel"),
   };
 }
 

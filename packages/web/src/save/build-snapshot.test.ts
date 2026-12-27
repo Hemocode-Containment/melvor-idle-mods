@@ -225,6 +225,12 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(action).toMatchObject({ thievingFlatGp: 150, thievingFlatRewardGp: 100 });
   });
 
+  it("reads combat GP effects from the equipped familiar", () => {
+    const golbin = { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Golbin_Thief" };
+    expect(buildSnapshotFromSave(createSyntheticParsedSave({}), catalog).combatGp?.perHit).toBe(0);
+    expect(buildSnapshotFromSave(createSyntheticParsedSave({ equipment: [golbin] }), catalog).combatGp?.perHit).toBeGreaterThan(0);
+  });
+
   it("treats the Leprechaun as worn only in the active equipment set", () => {
     const leprechaun = { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Leprechaun" };
     const active = createSyntheticParsedSave({ equipment: [leprechaun] });

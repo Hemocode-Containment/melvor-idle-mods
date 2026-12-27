@@ -11,6 +11,7 @@ import {
   combatTriangleMultiplier,
   computeHitChance,
   effectivePreservationRatio,
+  meanMonsterDropGp,
   xpForLevel,
   xpRemaining,
 } from "./rates.ts";
@@ -103,6 +104,18 @@ export interface DetailedMonsterFightResult {
   foodHpPerHour: number;
   prayerPointsPerHour: number;
   runesPerHour: number;
+  /** Per-kill event counts that pay GP when the matching modifier is active. */
+  coinEvents: {
+    hits: number;
+    enemyHits: number;
+    damage: number;
+    summonAttacks: number;
+    summonDamage: number;
+    lifestealHealing: number;
+    regenTicks: number;
+    regenHealing: number;
+    playerDrPct: number;
+  };
 }
 
 /** One ordered slice of the deterministic remaining combat sequence and the XP it earns concurrently. */
@@ -139,6 +152,8 @@ export interface CombatCompletionSimulation {
   slayerCoinsPerHour: number;
   /** Kills made while training the residual combat levels, for coin drops. */
   killsByMonster: Record<string, number>;
+  /** The share of `killsByMonster` made on Slayer tasks. */
+  onTaskKillsByMonster: Record<string, number>;
   /** Total upkeep hours (Cooking/Fishing food + RC/AltMagic runes + Prayer bones/urns) needed for combat. */
   upkeepHours: number;
   /** Best simulated loadouts per style in `milestone` and `owned` modes. */
@@ -1684,7 +1699,102 @@ export function evaluateDetailedMonsterFight(params: {
     foodHpPerHour: netFoodHpPerHour,
     prayerPointsPerHour,
     runesPerHour,
+    coinEvents: {
+      hits: (activeCombatSec / effectiveCycleSec) * hitChance,
+      enemyHits: (activeCombatSec / enemyAtkSec) * monsterHitChance,
+      damage: normHp,
+      summonAttacks: summonNetDps > 0 ? activeCombatSec / 3 : 0,
+      summonDamage: (summonNetDps * activeCombatSec) / numberMultiplier,
+      lifestealHealing: normHp * (loadout.lifestealPct / 100),
+      // Regeneration ticks every 10s for 1% of maximum HP.
+      regenTicks: secondsPerKill / 10,
+      regenHealing: (secondsPerKill / 10) * (maxHp / 100 / numberMultiplier),
+      playerDrPct: totalDr,
+    },
   };
+}
+
+/**
+ * GP from scheduled kills: coin drops (`kills` only, never non-final dungeon monsters) plus every
+ * per-hit, per-damage and per-kill effect. `onTask` is the share of `kills` made on a Slayer task.
+ * `extraPct` is GP% beyond the save's live global and combat bonuses.
+ */
+export function monsterCoinGp(params: {
+  snapshot: CompletionSnapshot;
+  mods: SimModifiers;
+  extraPct: number;
+  kills: Record<string, number>;
+  dungeonKills?: Record<string, number>;
+  onTask?: Record<string, number>;
+}): number {
+  const { snapshot, mods, extraPct, kills, dungeonKills = {}, onTask = {} } = params;
+  const b = snapshot.combatGp ?? {};
+  const pct = snapshot.globalModifiers.currencyGainPct + (b.combatGainPct ?? 0) + extraPct;
+  const paid = (amount: number): number =>
+    amount > 0 ? Math.max(0, amount * (1 + pct / 100) + (b.flatPerReward ?? 0)) : 0;
+  // Golbin Thief + Dragon pays +200% drop GP while the monster burns. The condition is absent from live
+  // modifiers, so use burn uptime: the Dragon applies a 2.5s Burn on 10% of its attacks, one every 3s.
+  const burnChance =
+    snapshot.activeSummoningSynergyKey === "melvorF:Dragon|melvorF:GolbinThief" ? 0.1 * (2.5 / 3) : 0;
+  const dropPct = pct + (b.dropGainPct ?? 0);
+  const dropReward = (drop: { min: number; max: number }, gainPct: number): number => {
+    const base = meanMonsterDropGp(drop, gainPct, b.flatPerDrop, b.flatPerReward);
+    if (!burnChance) return base;
+    const burning = meanMonsterDropGp(drop, gainPct + 200, b.flatPerDrop, b.flatPerReward);
+    return base + burnChance * (burning - base);
+  };
+  const millionPct = b.damagePctPerMillionGp
+    ? Math.min(Math.max((snapshot.gp / 1e6) * b.damagePctPerMillionGp, b.minDamagePct ?? 0), b.maxDamagePct ?? 0)
+    : 0;
+  // Fights are only simulated when some effect depends on how a kill goes.
+  const needsFight = [
+    b.perHit, b.perHitPerCombatLevel, b.perTaskHitPerResistance, b.whenHitPerResistance, b.damagePct, b.meleeDamagePct,
+    b.rangedDamagePct, b.magicDamagePct, b.magicTaskDamagePct, b.summonDamagePct, millionPct, b.lifestealPct, b.regenPct,
+  ].some(Boolean);
+
+  let total = 0;
+  for (const [tally, paysDrop] of [[kills, true], [dungeonKills, false]] as const) {
+    for (const [monsterId, count] of Object.entries(tally)) {
+      const monster = snapshot.monsters[monsterId];
+      if (!monster) continue;
+      const taskCount = paysDrop ? Math.min(count, onTask[monsterId] ?? 0) : 0;
+      if (paysDrop && monster.gpDrop) {
+        const boosted = b.slayerDropGainPct ? taskCount : 0;
+        if (count > boosted) total += (count - boosted) * dropReward(monster.gpDrop, dropPct);
+        if (boosted) total += boosted * dropReward(monster.gpDrop, dropPct + (b.slayerDropGainPct ?? 0));
+      }
+      const evasion = Math.max(monster.evasionMelee, monster.evasionRanged, monster.evasionMagic);
+      total +=
+        count *
+        (paid((evasion * (b.killEvasionPct ?? 0)) / 100) + paid(monster.combatLevel * (b.killPerCombatLevel ?? 0)));
+      if (!needsFight) continue;
+
+      const fight = evaluateBestMonsterFight({ snapshot, monster, mods, progressionMode: "milestone", allowManualClears: true });
+      const e = fight.coinEvents;
+      const stylePct =
+        fight.style === "melee" ? b.meleeDamagePct : fight.style === "ranged" ? b.rangedDamagePct : b.magicDamagePct;
+      // Each source pays per event, so the flat per-payout bonus compounds with the event count.
+      const perEvent = (events: number, sum: number): number => (events > 0 ? events * paid(sum / events) : 0);
+      const effects = (task: boolean): number => {
+        const damagePct =
+          (b.damagePct ?? 0) + (stylePct ?? 0) + millionPct + (task && fight.style === "magic" ? (b.magicTaskDamagePct ?? 0) : 0);
+        const hitFlat =
+          (b.perHit ?? 0) +
+          (b.perHitPerCombatLevel ?? 0) * monster.combatLevel +
+          (task ? (b.perTaskHitPerResistance ?? 0) * monster.damageReductionPct : 0);
+        return (
+          e.hits * paid(hitFlat) +
+          perEvent(e.hits, (e.damage * damagePct) / 100) +
+          e.enemyHits * paid((b.whenHitPerResistance ?? 0) * e.playerDrPct) +
+          perEvent(e.hits, (e.lifestealHealing * (b.lifestealPct ?? 0)) / 100) +
+          perEvent(e.regenTicks, (e.regenHealing * (b.regenPct ?? 0)) / 100) +
+          perEvent(e.summonAttacks, (e.summonDamage * (b.summonDamagePct ?? 0)) / 100)
+        );
+      };
+      total += (count - taskCount) * effects(false) + taskCount * effects(true);
+    }
+  }
+  return total;
 }
 
 function milestoneLevelsForCombatLevel(
@@ -2159,8 +2269,10 @@ export interface CombatGrindCredit {
   foodHpUsed: number;
   prayerPointsUsed: number;
   runesUsed: number;
-  /** Kills scheduled outside dungeons, for coin drops. */
+  /** Kills that can drop coins: outside dungeons, plus each clear's last monster. */
   killsByMonster: Record<string, number>;
+  /** The other dungeon kills, which pay only per-hit and per-kill effects. */
+  dungeonKillsByMonster: Record<string, number>;
 }
 
 /** Adds `count` kills of one monster to a kill tally. */
@@ -2168,15 +2280,17 @@ export function addKills(kills: Record<string, number>, monsterId: string, count
   if (count > 0) kills[monsterId] = (kills[monsterId] ?? 0) + count;
 }
 
-/** Adds the one coin-paying kill of each dungeon clear: its last monster. */
+/** Adds every kill of `clears` dungeon clears; only the last monster of each can drop coins. */
 export function addDungeonClearKills(
-  kills: Record<string, number>,
+  credit: CombatGrindCredit,
   snapshot: CompletionSnapshot,
   dungeonId: string,
   clears: number
 ): void {
-  const last = snapshot.dungeons[dungeonId]?.monsterIds.at(-1);
-  if (last) addKills(kills, last, clears);
+  const monsterIds = snapshot.dungeons[dungeonId]?.monsterIds ?? [];
+  for (let i = 0; i < monsterIds.length; i += 1) {
+    addKills(i === monsterIds.length - 1 ? credit.killsByMonster : credit.dungeonKillsByMonster, monsterIds[i]!, clears);
+  }
 }
 
 /** Adds every tally in `from` to `into`. */
@@ -2200,6 +2314,7 @@ export function emptyCombatGrindCredit(): CombatGrindCredit {
     prayerPointsUsed: 0,
     runesUsed: 0,
     killsByMonster: {},
+    dungeonKillsByMonster: {},
   };
 }
 
@@ -2600,9 +2715,11 @@ export function simulateCombatCompletion(params: {
   }
   const residualSlayerHours = Math.max(0, totalSlayerHoursNeeded - mainCombatHours * 0.75);
   // Only the Slayer hours not overlapped by style training add kills of their own.
+  const onTaskKillsByMonster: Record<string, number> = {};
   for (const [mid, count] of Object.entries(slayerTierKills)) {
-    addKills(killsByMonster, mid, count * (residualSlayerHours / totalSlayerHoursNeeded));
+    addKills(onTaskKillsByMonster, mid, count * (residualSlayerHours / totalSlayerHoursNeeded));
   }
+  mergeKills(killsByMonster, onTaskKillsByMonster);
 
   // Hitpoints gains 1.33x per 4x combat style XP concurrently with Attack/Strength/Defence/Ranged/Magic + residual Slayer.
   const concurrentHpXp =
@@ -2637,6 +2754,7 @@ export function simulateCombatCompletion(params: {
     const scale = residualHpHours / hpSampleHours;
     for (const [mid, count] of Object.entries(hpSampleKills)) {
       addKills(killsByMonster, mid, count * scale);
+      if (hpSampleKills === slayerRates.killsPerHour) addKills(onTaskKillsByMonster, mid, count * scale);
     }
   }
 
@@ -2930,6 +3048,7 @@ export function simulateCombatCompletion(params: {
     remainingXpBySkill,
     slayerCoinsPerHour: slayerRates.slayerCoinsPerHour,
     killsByMonster,
+    onTaskKillsByMonster,
     upkeepHours: foodPrepHours + runePrepHours + prayPrepHours,
     ownedLoadouts,
     milestoneLoadouts,

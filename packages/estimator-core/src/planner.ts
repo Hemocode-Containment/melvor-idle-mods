@@ -3,6 +3,7 @@ import {
   counterAttackStyle,
   addKills,
   estimateSlayerCoinsPerHour,
+  monsterCoinGp,
   evaluateBestMonsterFight,
   evaluateDetailedDungeonClear,
   simulateCombatCompletion,
@@ -23,7 +24,6 @@ import {
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
   thievingGpPerSuccess,
-  monsterCoinGp,
   modifyXp,
   sumRngHours,
   xpForLevel,
@@ -393,6 +393,7 @@ interface EvalReuseContext {
   combatPetsRng: RngRangeHours;
   combatSim: CombatCompletionSimulation;
   combatGrindCredit: CombatGrindCredit;
+  slayerTaskKills: Record<string, number>;
   dungeonClearsCredited: Record<string, number>;
   slayerAreaKillsCredited: Record<string, number>;
   combatPetRows: PetRow[];
@@ -896,6 +897,7 @@ export function evaluateRemainingCompletion(
   let scEconomy: ScEconomySummary;
   let combatPetsRng: RngRangeHours;
   let combatGrindCredit: CombatGrindCredit;
+  let slayerTaskKills: Record<string, number>;
   let combatSim: CombatCompletionSimulation;
   let preliminaryPassiveGp: number;
   let dungeonClearsCredited: Record<string, number>;
@@ -911,6 +913,7 @@ export function evaluateRemainingCompletion(
     scEconomy = reuse.scEconomy;
     combatPetsRng = reuse.combatPetsRng;
     combatGrindCredit = reuse.combatGrindCredit;
+    slayerTaskKills = reuse.slayerTaskKills;
     combatSim = reuse.combatSim;
     dungeonClearsCredited = reuse.dungeonClearsCredited;
     slayerAreaKillsCredited = reuse.slayerAreaKillsCredited;
@@ -936,6 +939,7 @@ export function evaluateRemainingCompletion(
     // This evaluation owns the fresh item tally. The pet cache replays just the additional
     // fights, even when only item sources changed and combat rates stayed the same.
     combatGrindCredit = itemsRes.grindCredit;
+    slayerTaskKills = itemsRes.slayerTaskKills;
     const combatPets = simulateCombatPets({
       snapshot,
       mods,
@@ -998,10 +1002,19 @@ export function evaluateRemainingCompletion(
     );
   }
   // Price the current kills once. A reused mastery plan can also produce less passive GP.
-  const coinBonus = mods.currencyGainPct + mods.combatGpGainPct;
+  const extraPct = mods.currencyGainPct + mods.combatGpGainPct;
   const passiveGpEarned = credits.passiveGpEarned +
-    monsterCoinGp(snapshot, combatGrindCredit.killsByMonster, coinBonus) +
-    monsterCoinGp(snapshot, combatSim.killsByMonster, coinBonus);
+    monsterCoinGp({
+      snapshot, mods, extraPct,
+      kills: combatGrindCredit.killsByMonster,
+      dungeonKills: combatGrindCredit.dungeonKillsByMonster,
+      onTask: slayerTaskKills,
+    }) +
+    monsterCoinGp({
+      snapshot, mods, extraPct,
+      kills: combatSim.killsByMonster,
+      onTask: combatSim.onTaskKillsByMonster,
+    });
   const finalGpEconomy = passiveGpEarned === preliminaryPassiveGp
     ? gpEconomy
     : estimateDynamicGpEconomy({
@@ -1115,6 +1128,7 @@ export function evaluateRemainingCompletion(
       combatPetsRng,
       combatSim,
       combatGrindCredit,
+      slayerTaskKills,
       dungeonClearsCredited,
       slayerAreaKillsCredited,
       combatPetRows,

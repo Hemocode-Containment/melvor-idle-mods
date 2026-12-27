@@ -674,7 +674,7 @@ export function estimateItemsAndEconomy(params: {
   const creditDungeon = (id: string, clears: number) => {
     const clear = getDungeon(id);
     dungeonClearsCredited[id] = clears;
-    addDungeonClearKills(grindCredit.killsByMonster, snapshot, id, clears);
+    addDungeonClearKills(grindCredit, snapshot, id, clears);
     addCredit(grindCredit, clear.xpPerClear, clears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
   };
 

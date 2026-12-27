@@ -8,6 +8,8 @@ import {
   simulateCombatCompletion,
 } from "./combat-sim.ts";
 import { xpForLevel, xpRemaining } from "./rates.ts";
+import { monsterCoinGp } from "./combat-sim.ts";
+import type { CombatGpBonuses } from "./types.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import { captureCompletionSnapshot } from "./snapshot.ts";
 import type {
@@ -381,6 +383,40 @@ function makeCombatSnapshot(): CompletionSnapshot {
 }
 
 describe("combat-sim", () => {
+  it("pays coin effects per event, compounding the flat per-payout bonus, with drops only on coin kills", () => {
+    const id = "melvorF:Aeris";
+    const gp = (combatGp: CombatGpBonuses, tally: "kills" | "dungeonKills" = "kills", onTask = 0, synergy?: string) => {
+      const snap = makeCombatSnapshot();
+      snap.combatGp = combatGp;
+      if (synergy) snap.activeSummoningSynergyKey = synergy;
+      snap.monsters[id] = { ...snap.monsters[id]!, gpDrop: { min: 100, max: 100 } };
+      const counts = { [id]: 2 };
+      return monsterCoinGp({
+        snapshot: snap,
+        mods: emptySimModifiers(),
+        extraPct: 0,
+        kills: tally === "kills" ? counts : {},
+        dungeonKills: tally === "dungeonKills" ? counts : {},
+        onTask: { [id]: onTask },
+      });
+    };
+    const { coinEvents } = evaluateBestMonsterFight({
+      snapshot: makeCombatSnapshot(),
+      monster: makeCombatSnapshot().monsters[id]!,
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+      allowManualClears: true,
+    });
+
+    expect(gp({})).toBe(200);
+    expect(gp({}, "dungeonKills")).toBe(0);
+    // Each hit is its own payout, so each also earns the flat bonus.
+    const perHit = gp({ perHit: 3, flatPerReward: 100 }, "dungeonKills");
+    expect(perHit).toBeCloseTo(2 * coinEvents.hits * 103);
+    expect(gp({ damagePct: 50 }, "dungeonKills")).toBeCloseTo(2 * coinEvents.damage * 0.5);
+    expect(gp({ slayerDropGainPct: 50 }, "kills", 1)).toBe(250);
+    expect(gp({}, "kills", 0, "melvorF:Dragon|melvorF:GolbinThief")).toBeCloseTo(200 * (1 + 1 / 6));
+  });
   it("picks best owned per-style loadouts even when active set wears skilling gear, and enforces 1H swap for Mirror Shield / Dragonfire Shield", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();
@@ -468,6 +504,7 @@ describe("combat-sim", () => {
         prayerPointsUsed: 0,
         runesUsed: 0,
         killsByMonster: {},
+        dungeonKillsByMonster: {},
       },
     });
     expect(withHugeGrindCredit.combatSkillsHours).toBeLessThan(baseSim.combatSkillsHours * 0.35);
@@ -499,6 +536,7 @@ describe("combat-sim", () => {
         snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true,
       });
       expect(sim.killsByMonster[monster.id]).toBeCloseTo((hours / 2) * 3600 / fight.secondsPerKill, 6);
+      expect(sim.onTaskKillsByMonster[monster.id]).toBeCloseTo(sim.killsByMonster[monster.id]!, 6);
     }
   });
 
@@ -521,6 +559,7 @@ describe("combat-sim", () => {
     const hpKills = xpRemaining(hpXp, 99) / 598.5;
     expect(sim.killsByMonster[knight.id]).toBeCloseTo(Math.max(attackKills, hpKills), 6);
     expect(sim.killsByMonster[task.id]).toBeUndefined();
+    expect(sim.onTaskKillsByMonster).toEqual({});
   });
 
   it("extracts real monster equipmentStats and multi-set owned gear in captureCompletionSnapshot", () => {
@@ -945,6 +984,7 @@ describe("combat-sim", () => {
         prayerPointsUsed: 0,
         runesUsed: 0,
         killsByMonster: {},
+        dungeonKillsByMonster: {},
       },
     });
 
@@ -1031,6 +1071,7 @@ describe("combat-sim", () => {
         prayerPointsUsed: 0,
         runesUsed: 0,
         killsByMonster: {},
+        dungeonKillsByMonster: {},
       },
     });
     // The simulation credits every remaining Prayer XP to the monster grinds, so nothing is left to train solo.
