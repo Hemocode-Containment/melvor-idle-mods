@@ -415,11 +415,11 @@ describe("combat-sim", () => {
      };
      const fight = evaluateDetailedMonsterFight({ snapshot: snap, monster, loadout, mods });
      const active = fight.secondsPerKill - snap.combat.monsterRespawnMs / 1000;
-     const cycle = Math.max(loadout.attackSpeedMs / 1000, 3);
+     const cycle = loadout.attackSpeedMs / 1000 + 2;
      expect(fight.coinEvents.hits).toBeCloseTo((active / cycle) * 3);
-     expect(fight.coinEvents.enemyHits).toBeCloseTo((active / 3) * 3);
+     expect(fight.coinEvents.enemyHits).toBeCloseTo((active / 5) * 3);
      expect(fight.coinEvents.firstHits).toBeCloseTo(active / cycle);
-     expect(fight.coinEvents.enemyFirstHits).toBeCloseTo(active / 3);
+     expect(fight.coinEvents.enemyFirstHits).toBeCloseTo(active / 5);
 
      // Price the same guaranteed special through the public scheduled-kill path.
      snap.combatCatalog!.equipment["melvorF:Stormsnap"]!.specialAttacks = [coinSpecial()];
@@ -568,6 +568,296 @@ describe("combat-sim", () => {
     expect(gp({ slayerDropGainPct: 50 }, "kills", 1)).toBe(250);
     expect(gp({}, "kills", 0, "melvorF:Dragon|melvorF:GolbinThief")).toBeCloseTo(200 * (1 + 1 / 6));
   });
+  it("models player and monster bleeds", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const monster = {
+      ...snap.monsters["melvorF:Aeris"]!,
+      maxHitpoints: 1_000_000,
+      attackType: "melee" as const,
+      specialAttacks: undefined,
+    };
+    const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const weapon = base.slots["melvorD:Weapon"]!;
+    const spec = {
+      id: "melvorD:SunsetStab",
+      chance: 100,
+      attackCount: 1,
+      attackIntervalMs: 0,
+      cantMiss: true,
+      lifestealPct: 0,
+      isDragonbreath: false,
+      stunChance: 0,
+      stunTurns: 0,
+      healPct: 0,
+      damageEntries: [{ kind: "MaxHit", minPct: 100, maxPct: 100, fixedValue: 0, roll: false, character: "Attacker" }],
+    };
+    const fight = (specId: string, extra?: string, enemy?: string) => {
+      const slots = {
+        ...base.slots,
+        "melvorD:Weapon": { ...weapon, specialAttacks: [{ ...spec, id: specId }] },
+        ...(extra ? { "melvorD:Shield": { ...weapon, id: extra, specialAttacks: undefined } } : {}),
+      };
+      return evaluateDetailedMonsterFight({
+        snapshot: snap,
+        monster: enemy ? { ...monster, specialAttacks: [{ ...spec, id: enemy, chance: 50 }] } : monster,
+        loadout: { ...base, slots, lifestealPct: 0 },
+        mods,
+      });
+    };
+
+    const plain = fight("melvorD:NoBleed");
+    const bleeding = fight(spec.id);
+    expect(bleeding.secondsPerKill).toBeLessThan(plain.secondsPerKill);
+    // Elder Crown heals from bleed damage, so less food is eaten.
+    expect(fight(spec.id, "melvorF:Elder_Crown").foodHpPerHour).toBeLessThan(bleeding.foodHpPerHour);
+    // A monster whose attack bleeds costs more food than the same attack without the bleed.
+    expect(fight("melvorD:NoBleed", undefined, "melvorF:Ram").foodHpPerHour).toBeGreaterThan(
+      fight("melvorD:NoBleed", undefined, "melvorD:NoBleed").foodHpPerHour
+    );
+  });
+
+  describe("bleed application and tick damage", () => {
+    function setup() {
+      const snapshot = makeCombatSnapshot();
+      snapshot.numberMultiplier = 10;
+      const mods = emptySimModifiers();
+      const loadout = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+      const weapon = makeGear("melvorD:Sunset_Rapier", "melvorD:Weapon");
+      const monster: MonsterSnapshot = {
+        ...snapshot.monsters["melvorF:Aeris"]!, maxHitpoints: 100_000, isBoss: false,
+        attackType: "melee", minHit: 100, maxHit: 100, attackIntervalMs: 3000,
+        damageReductionPct: 0, evasionMelee: 0, specialSummary: undefined,
+      };
+      Object.assign(loadout, {
+        minHit: 100, maxHit: 100, attackSpeedMs: 2000, damageDealtPct: 0,
+        damageReductionPct: 0, evasionMelee: 0, protectFromStyle: undefined, summonDps: 0,
+        lifestealPct: 0, specialDamageMultiplier: 1, slots: { "melvorD:Weapon": weapon },
+      });
+      const attack = (id: string, chance = 100) => coinSpecial({ id, chance, attackCount: 1 });
+      const equip = (slot: string, id: string) => {
+        loadout.slots[slot] = makeGear(id, slot);
+      };
+      const fight = () => evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods });
+      return { snapshot, monster, loadout, weapon, attack, equip, fight };
+    }
+
+    it("locks out reflected bleeds while the weapon occupies every tick, including lifesteal", () => {
+      const { weapon, attack, equip, fight } = setup();
+      weapon.specialAttacks = [attack("melvorD:SunsetStab")];
+      equip("melvorD:Helmet", "melvorF:Elder_Crown");
+      const weaponOnly = fight();
+      expect(weaponOnly.playerDps).toBeCloseTo(50 + 20);
+      equip("melvorD:Ring", "melvorF:Spiked_Shell_Ring");
+      const both = fight();
+      expect(both.playerDps).toBeCloseTo(weaponOnly.playerDps);
+      expect(both.coinEvents.lifestealHealing).toBeCloseTo(weaponOnly.coinEvents.lifestealHealing);
+      weapon.specialAttacks = [];
+      expect(fight().playerDps).toBeGreaterThan(50);
+    });
+
+    it("rounds each hit's bleed tick before averaging and does not deliver a tick after the kill", () => {
+      const { weapon, loadout, monster, attack, fight } = setup();
+      weapon.specialAttacks = [attack("melvorD:SunsetStab")];
+      loadout.minHit = 99;
+      // Rolls 99 and 100 give 9 and 10 damage every half-second.
+      expect(fight().playerDps).toBeCloseTo(99.5 / 2 + 19);
+      monster.maxHitpoints = 100;
+      expect(fight().playerDps).toBeCloseTo(99.5 / 2);
+    });
+
+    it("applies monster resistance once to the raw Sunset Stab roll", () => {
+      const { weapon, loadout, monster, attack, fight } = setup();
+      weapon.specialAttacks = [attack("melvorD:SunsetStab")];
+      loadout.minHit = loadout.maxHit = 77;
+      monster.damageReductionPct = 9;
+      // Direct HP loss 70, then 7 per half-second, not 6 from mitigating 70 again.
+      expect(fight().playerDps).toBeCloseTo(70 / 2 + 7 * 2);
+    });
+
+    it("uses the observed post-strike Rend roll and keeps the self buff separate from the bleed", () => {
+      const { monster, loadout, weapon, attack, fight } = setup();
+      monster.damageReductionPct = 9;
+      weapon.specialAttacks = [attack("melvorF:Rend")];
+      loadout.minHit = loadout.maxHit = 126;
+      loadout.attackSpeedMs = 12_500;
+      const normal = fight();
+      monster.passives = [{ modifierId: "melvorD:effectImmunity", effectGroupId: "melvorD:BleedDOT", value: 1 }];
+      const immune = fight();
+      // One application per 10 s enhanced cycle. The effect deals 14 per tick, not 22.
+      expect(normal.effectiveAvgDamagePerHit).toBeCloseTo(immune.effectiveAvgDamagePerHit);
+      expect(normal.playerDps - immune.playerDps).toBeCloseTo(14 * 2);
+    });
+
+    it("reflects the raw incoming strike against monster resistance, not player HP loss", () => {
+      const { monster, loadout, equip, fight } = setup();
+      monster.minHit = monster.maxHit = 201;
+      monster.damageReductionPct = 9;
+      monster.attackIntervalMs = 12_500;
+      equip("melvorD:Ring", "melvorF:Spiked_Shell_Ring");
+      loadout.damageReductionPct = 10;
+      const reflected = fight().playerDps;
+      // 201 × 3 × 91% gives 27 per tick. Every attack is outside the 10-second lockout.
+      expect(reflected).toBeCloseTo(91 / 2 + 0.2 * 20 * 27 / 12.5);
+      loadout.damageReductionPct = 50;
+      expect(fight().playerDps).toBeCloseTo(reflected);
+    });
+
+    it("scales competing specials without letting equipment order choose the bleed", () => {
+      const { weapon, attack, fight } = setup();
+      weapon.specialAttacks = [attack("melvorF:DeadlyCut"), attack("other")];
+      const first = fight();
+      weapon.specialAttacks.reverse();
+      expect(fight().playerDps).toBeCloseTo(first.playerDps);
+      weapon.specialAttacks = [attack("melvorF:DeadlyCut")];
+      expect(first.playerDps).toBeLessThan(fight().playerDps);
+      expect(first.playerDps).toBeGreaterThan(50);
+    });
+
+    it("excludes weapon and reflected bleeds against Bone Plate and scoped bleed immunity", () => {
+      const { weapon, monster, attack, equip, fight } = setup();
+      weapon.specialAttacks = [attack("melvorF:DeadlyCut")];
+      equip("melvorD:Ring", "melvorF:Spiked_Shell_Ring");
+      equip("melvorD:Helmet", "melvorF:Elder_Crown");
+      monster.id = "melvorF:GreaterSkeletalDragon";
+      expect(fight().playerDps).toBe(50);
+      expect(fight().coinEvents.lifestealHealing).toBe(0);
+      monster.id = "melvorF:Aeris";
+      monster.passives = [{ modifierId: "melvorD:effectImmunity", effectGroupId: "melvorD:BleedDOT", value: 1 }];
+      expect(fight().playerDps).toBe(50);
+      monster.passives[0]!.effectGroupId = "melvorD:BurnDOT";
+      expect(fight().playerDps).toBeGreaterThan(50);
+    });
+
+    it("checks even a rare Cleave tick against auto-eat without discounting it for partial ignore", () => {
+      const { snapshot, monster, attack, loadout, equip, fight } = setup();
+      snapshot.combat.maxHitpoints = 100;
+      snapshot.combat.autoEatThresholdPct = 34;
+      loadout.flatMaxHitpoints = 0;
+      loadout.maxHitpointsPct = 0;
+      monster.minHit = monster.maxHit = 30;
+      monster.specialAttacks = [attack("melvorF:Cleave", 1)];
+      equip("melvorD:Gloves", "melvorF:Spiked_Shell_Gloves");
+      expect(fight().enemyMaxHitAfterDr).toBe(35);
+      expect(fight().isIdleSafe).toBe(false);
+      snapshot.combat.autoEatThresholdPct = 35;
+      expect(fight().isIdleSafe).toBe(true);
+      monster.specialAttacks[0]!.chance = 0;
+      expect(fight().enemyMaxHitAfterDr).toBe(30);
+    });
+
+    it("snapshots Shell resistance on Cleave without rolling evasion on ticks or exceeding the cap", () => {
+      const { monster, attack, loadout, snapshot, equip, fight } = setup();
+      monster.minHit = monster.maxHit = 1;
+      monster.specialAttacks = [attack("melvorF:Cleave")];
+      loadout.damageReductionPct = 10;
+      equip("melvorD:Gloves", "melvorF:Spiked_Shell_Gloves");
+      expect(fight().enemyMaxHitAfterDr).toBe(31);
+      equip("melvorD:Ring", "melvorF:Spiked_Shell_Ring");
+      expect(fight().enemyMaxHitAfterDr).toBe(29);
+      loadout.evasionMelee = 1_000_000;
+      expect(fight().enemyMaxHitAfterDr).toBe(29);
+      snapshot.combat.damageReductionCapPct = 12;
+      expect(fight().enemyMaxHitAfterDr).toBe(30);
+    });
+
+    it("allows Shell Gloves to ignore application and to end the effect after a damaging tick", () => {
+      const { monster, attack, equip, fight, snapshot } = setup();
+      monster.attackIntervalMs = 12_000;
+      monster.specialAttacks = [attack("melvorF:Cleave")];
+      equip("melvorD:Gloves", "melvorF:Spiked_Shell_Gloves");
+      const result = fight();
+      const active = result.secondsPerKill - snapshot.combat.monsterRespawnMs / 1000;
+      const healed = result.foodHpPerHour * result.secondsPerKill / 3600 + result.coinEvents.regenHealing * 10;
+      // Every turn starts unbled. Tick n requires n successful 90% rolls, including application.
+      let damage = 100;
+      for (let n = 1; n <= 20; n++) damage += 35 * 0.9 ** n;
+      expect(healed / active).toBeCloseTo(damage / 12);
+    });
+
+    it("uses the already active set for unavoidable direct hits, independently of evasion", () => {
+      const { monster, attack, loadout, equip, fight } = setup();
+      monster.specialAttacks = [attack("melvorF:Cleave")];
+      equip("melvorD:Ring", "melvorF:Spiked_Shell_Ring");
+      equip("melvorD:Gloves", "melvorF:Spiked_Shell_Gloves");
+      const plain = fight().foodHpPerHour;
+      loadout.evasionMelee = 1_000_000;
+      expect(fight().foodHpPerHour).toBeCloseTo(plain);
+    });
+
+    it("uses only the first strike as the Shell Ring damage source", () => {
+      const { monster, attack, equip, fight } = setup();
+      equip("melvorD:Ring", "melvorF:Spiked_Shell_Ring");
+      const first = attack("plain");
+      monster.specialAttacks = [first];
+      const single = fight().playerDps;
+      // Equal turn periods: the second hit is not another proc or a larger reflected hit.
+      monster.attackIntervalMs -= 300;
+      monster.specialAttacks = [{ ...first, attackCount: 2, attackIntervalMs: 300 }];
+      expect(single).toBeGreaterThan(50);
+      expect(fight().playerDps).toBeCloseTo(single);
+    });
+
+    it("keeps the minimum Spike Shot tick without poison and permits the full roll after poison", () => {
+      const { monster, attack, fight, snapshot } = setup();
+      monster.specialAttacks = [attack("melvorF:PenetratingSpikeShot")];
+      monster.attackIntervalMs = 12_000;
+      monster.minHit = monster.maxHit = 10;
+      const unpoisoned = fight();
+      const active = unpoisoned.secondsPerKill - snapshot.combat.monsterRespawnMs / 1000;
+      const healed = unpoisoned.foodHpPerHour * unpoisoned.secondsPerKill / 3600 + unpoisoned.coinEvents.regenHealing * 10;
+      expect(healed / active).toBeCloseTo((10 + 20) / 12);
+      expect(unpoisoned.enemyMaxHitAfterDr).toBe(10);
+      monster.id = "melvorF:LegaranWurm";
+      monster.attackIntervalMs = 3000;
+      expect(fight().enemyMaxHitAfterDr).toBe(45);
+    });
+
+    it("checks Auto Eat against the maximum rolled Savage Spike plus the bleed bonus", () => {
+      const { snapshot, monster, attack, loadout, equip, fight } = setup();
+      snapshot.combat.maxHitpoints = 1000;
+      snapshot.combat.autoEatThresholdPct = 35;
+      loadout.flatMaxHitpoints = 0;
+      loadout.maxHitpointsPct = 0;
+      loadout.dragonBreathReductionPct = 20;
+      equip("melvorD:Gloves", "melvorF:Spiked_Shell_Gloves");
+      equip("melvorD:Ring", "melvorF:Spiked_Shell_Ring");
+      monster.minHit = 45;
+      monster.maxHit = 215;
+      monster.specialAttacks = [
+        {
+          ...attack("melvorF:SavageSpike", 50),
+          isDragonbreath: true,
+          damageEntries: [{ kind: "Normal", minPct: 100, maxPct: 100, fixedValue: 0, roll: true, character: "Attacker" }],
+        },
+        { ...attack("melvorF:Cleave", 50), stunChance: 100, stunTurns: 1 },
+      ];
+      // floor((215 + 180) × 1.3 × 0.8 × 0.95) = 390. Using the mean roll of 130 gives only 306.
+      expect(fight()).toMatchObject({ enemyMaxHitAfterDr: 390, autoEatThresholdHp: 350, isIdleSafe: false });
+      snapshot.combat.autoEatThresholdPct = 39;
+      expect(fight()).toMatchObject({ autoEatThresholdHp: 390, isIdleSafe: true });
+      snapshot.combat.autoEatThresholdPct = 35;
+      monster.specialAttacks[1]!.id = "plain";
+      expect(fight()).toMatchObject({ enemyMaxHitAfterDr: 279, isIdleSafe: true });
+    });
+
+    it("includes the conditional Savage Spike bonus but not two separately timed strikes in one hit", () => {
+      const { monster, attack, fight } = setup();
+      const fixed = (id: string, chance: number, fixedValue: number) => ({
+        ...attack(id, chance),
+        damageEntries: [{ kind: "Fixed", fixedValue, minPct: 0, maxPct: fixedValue, roll: false, character: "Attacker" }],
+      });
+      monster.specialAttacks = [
+        { ...fixed("melvorF:CrushingClaws", 40, 85), attackCount: 2, attackIntervalMs: 300 },
+        fixed("melvorF:Cleave", 40, 70),
+        fixed("melvorF:SavageSpike", 20, 100),
+      ];
+      expect(fight().enemyMaxHitAfterDr).toBe(1180);
+      monster.specialAttacks[1]!.id = "plain";
+      expect(fight().enemyMaxHitAfterDr).toBe(1000);
+    });
+  });
+
   it("applies conditional gear only when its condition holds", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();
@@ -1920,5 +2210,180 @@ describe("combat-sim", () => {
 
     const guaranteed = simulateCombatCompletion({ snapshot: cookingSnap(1, 100), mods });
     expect(guaranteed.upkeepHours).toBeLessThan(lowMastery.upkeepHours);
+  });
+});
+
+it.each(["boss", "idle-safe"] as const)("evaluates owned bleed weapons against the %s target", (target) => {
+  const snapshot = makeCombatSnapshot();
+  if (target === "idle-safe") snapshot.skills["melvorD:Strength"] = makeSkill("melvorD:Strength", "Strength", 1, 0);
+  const monster = target === "boss" ? snapshot.monsters["melvorF:Aeris"]! : {
+    ...snapshot.monsters["melvorF:Aeris"]!,
+    isBoss: false,
+    specialSummary: undefined,
+    combatLevel: 80,
+    maxHitpoints: 1500,
+    maxHit: 100,
+    evasionMelee: 2000,
+    attackType: "ranged" as const,
+  };
+  // Wiki Module:GameData/data2 items and data3 attacks[melvorF:DeadlyCut].
+  const weapon = (id: string, level: number, stats: Partial<CombatEquipmentItemSnapshot>) =>
+    makeGear(id, "melvorD:Weapon", {
+      attackType: "melee",
+      skillReqs: [{ skillId: "melvorD:Attack", level }],
+      ...stats,
+    });
+  const dragons = [
+    weapon("melvorD:Dragon_Sword", 60, {
+      attackSpeedMs: 2400, stabAttackBonus: 67, slashAttackBonus: 41, blockAttackBonus: 26, meleeStrengthBonus: 63,
+    }),
+    weapon("melvorD:Dragon_Scimitar", 60, {
+      attackSpeedMs: 2400, stabAttackBonus: 8, slashAttackBonus: 67, blockAttackBonus: 8, meleeStrengthBonus: 66,
+    }),
+    weapon("melvorD:Dragon_2H_Sword", 60, {
+      attackSpeedMs: 3600, stabAttackBonus: -4, slashAttackBonus: 115, blockAttackBonus: 115, meleeStrengthBonus: 167,
+      is2H: true, occupiesSlots: ["melvorD:Shield"],
+    }),
+  ];
+  const dagger = weapon("melvorF:Darksteel_Dagger", 80, {
+    attackSpeedMs: 2200, stabAttackBonus: 60, slashAttackBonus: 30, blockAttackBonus: 60, meleeStrengthBonus: 50,
+    specialAttacks: [coinSpecial({
+      id: "melvorF:DeadlyCut",
+      attackCount: 1,
+      attackIntervalMs: 50,
+      cantMiss: false,
+      damageEntries: [{ kind: "Normal", minPct: 0, maxPct: 100, fixedValue: 0, roll: true, character: "Attacker" }],
+    })],
+  });
+  snapshot.combatCatalog!.equipment = Object.fromEntries([...dragons, dagger].map((item) => [item.id, item]));
+  const fight = (owned: CombatEquipmentItemSnapshot[]) => evaluateBestMonsterFight({
+    snapshot: {
+      ...snapshot,
+      combatCatalog: { ...snapshot.combatCatalog!, ownedEquipmentIds: owned.map((item) => item.id) },
+    },
+    monster,
+    mods: emptySimModifiers(),
+    progressionMode: "owned",
+  });
+  const baseline = fight(dragons);
+  const best = fight([...dragons, dagger]);
+  expect(best.loadout.slots["melvorD:Weapon"]?.id).toBe(dagger.id);
+  expect(best.secondsPerKill).toBeLessThan(baseline.secondsPerKill);
+  const ineligible = evaluateBestMonsterFight({
+    snapshot: {
+      ...snapshot,
+      skills: { ...snapshot.skills, "melvorD:Attack": makeSkill("melvorD:Attack", "Attack", 79, 0) },
+      combatCatalog: { ...snapshot.combatCatalog!, ownedEquipmentIds: [...dragons, dagger].map((item) => item.id) },
+    },
+    monster,
+    mods: emptySimModifiers(),
+    progressionMode: "owned",
+  });
+  expect(ineligible.loadout.slots["melvorD:Weapon"]?.id).not.toBe(dagger.id);
+});
+
+describe("Combat Passive Slot", () => {
+  const passive = "melvorD:Passive";
+  const gloves = makeGear("melvorF:Spiked_Shell_Gloves", "melvorD:Gloves", {
+    validSlots: ["melvorD:Gloves", passive],
+    damageReductionPct: 8, meleeStrengthBonus: 10, slashAttackBonus: 13,
+    meleeDefenceBonus: 13, magicDefenceBonus: -1,
+  });
+  const strongerGloves = makeGear("test:Gloves", "melvorD:Gloves", { damageReductionPct: 14 });
+
+  function build(items: CombatEquipmentItemSnapshot[], progressionMode: "owned" | "milestone" = "owned") {
+    const snapshot = makeCombatSnapshot();
+    snapshot.combat.passiveSlotUnlocked = true;
+    const weapon = snapshot.combatCatalog!.equipment["melvorD:Rune_Dagger"]!;
+    const gear = [weapon, ...items];
+    snapshot.combatCatalog!.equipment = Object.fromEntries(gear.map((item) => [item.id, item]));
+    snapshot.combatCatalog!.ownedEquipmentIds = progressionMode === "owned" ? gear.map((item) => item.id) : [weapon.id];
+    return buildVirtualCombatLoadout({ snapshot, style: "melee", mods: emptySimModifiers(), progressionMode });
+  }
+
+  it.each(["owned", "milestone"] as const)("counts Shell Gloves armour only in Gloves (%s)", (mode) => {
+    const control = build([strongerGloves], mode);
+    const pair = build([strongerGloves, gloves], mode);
+    expect(pair.slots[passive]?.id).toBe(gloves.id);
+    expect(pair.damageReductionPct).toBe(control.damageReductionPct);
+    expect(pair.accuracy).toBe(control.accuracy);
+    expect(pair.maxHit).toBe(control.maxHit);
+    expect(pair.evasionMelee).toBe(control.evasionMelee);
+    expect(pair.evasionMagic).toBe(control.evasionMagic);
+    const ordinary = build([gloves], mode);
+    expect(ordinary.damageReductionPct).toBe(8);
+    expect(ordinary.maxHit).toBeGreaterThan(control.maxHit);
+    expect(ordinary.slots[passive]).toBeUndefined();
+  });
+
+  it("ranks Guardian Amulet's resistance modifier above Shell Gloves' inactive armour", () => {
+    const id = "melvorF:Guardian_Amulet";
+    const raw = {
+      id, namespace: "melvorF", validSlots: [{ id: "melvorD:Amulet" }, { id: passive }],
+      modifiers: [
+        { modifier: { id: "melvorD:flatResistance" }, value: 5, damageType: { id: "melvorD:Normal" } },
+        { modifier: { id: "melvorD:attackInterval" }, value: 10 },
+      ],
+    };
+    const captured = captureCompletionSnapshot({
+      items: { equipment: { allObjects: [raw] } },
+    } as unknown as Parameters<typeof captureCompletionSnapshot>[0]);
+    const amulet = makeGear("test:Amulet", "melvorD:Amulet", { damageReductionPct: 6 });
+    const control = build([strongerGloves, amulet]);
+    const loadout = build([strongerGloves, amulet, gloves, captured.combatCatalog!.equipment[id]!]);
+    expect(loadout.slots[passive]?.id).toBe(id);
+    expect(loadout.damageReductionPct).toBe(control.damageReductionPct + 5);
+    expect(loadout.attackSpeedMs).toBeGreaterThan(control.attackSpeedMs);
+  });
+
+  it("separates captured armour resistance from resistance modifiers on the same item", () => {
+    const id = "melvorF:Test_Hybrid_Gloves";
+    const raw = {
+      id, namespace: "melvorF", validSlots: [{ id: "melvorD:Gloves" }, { id: passive }],
+      equipmentStats: [{ key: "resistance", value: 8, damageType: { id: "melvorD:Normal" } }],
+      modifiers: [{ modifier: { id: "melvorD:flatResistance" }, value: 5, damageType: { id: "melvorD:Normal" } }],
+    };
+    const captured = captureCompletionSnapshot({
+      items: { equipment: { allObjects: [raw] } },
+    } as unknown as Parameters<typeof captureCompletionSnapshot>[0]);
+    const hybrid = captured.combatCatalog!.equipment[id]!;
+    expect(build([hybrid]).damageReductionPct).toBe(13);
+    const control = build([strongerGloves]);
+    const pair = build([strongerGloves, hybrid]);
+    expect(pair.slots[passive]?.id).toBe(id);
+    expect(pair.damageReductionPct).toBe(control.damageReductionPct + 5);
+  });
+
+  it("keeps Shell Gloves' bleed ignore effect in the Passive slot", () => {
+    const snapshot = makeCombatSnapshot();
+    const monster: MonsterSnapshot = {
+      ...snapshot.monsters["melvorF:Aeris"]!,
+      maxHitpoints: 100_000,
+      minHit: 100,
+      maxHit: 100,
+      attackIntervalMs: 3000,
+      specialSummary: undefined,
+      specialAttacks: [coinSpecial({ id: "melvorF:Ram", chance: 100, attackCount: 1 })],
+    };
+    const fight = (items: CombatEquipmentItemSnapshot[]) =>
+      evaluateDetailedMonsterFight({
+        snapshot, monster, loadout: build(items), mods: emptySimModifiers(),
+      });
+    expect(fight([strongerGloves, gloves]).foodHpPerHour).toBeLessThan(fight([strongerGloves]).foodHpPerHour);
+  });
+
+  it("applies Knight's Defender's conditional melee modifiers after removing its attack stats", () => {
+    const defender = makeGear("melvorF:Knights_Defender", "melvorD:Shield", {
+      validSlots: ["melvorD:Shield", passive], meleeStrengthBonus: 7, slashAttackBonus: 7,
+    });
+    const shield = makeGear("test:Shield", "melvorD:Shield", { damageReductionPct: 8 });
+    const control = build([shield]);
+    const loadout = build([shield, defender]);
+    expect(loadout.slots[passive]?.id).toBe(defender.id);
+    expect(loadout.accuracy).toBe(control.accuracy);
+    expect(loadout.maxHit).toBe(control.maxHit);
+    expect(loadout.evasionMelee - control.evasionMelee).toBe((90 + 9) * 7);
+    expect(loadout.damageReductionPct).toBe(control.damageReductionPct - 3);
+    expect(loadout.attackSpeedMs).toBe(control.attackSpeedMs - 100);
   });
 });

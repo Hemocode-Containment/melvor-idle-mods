@@ -108,6 +108,40 @@ export const STYLE_MATCHUP_NECKLACES: Record<string, { style: string; target: st
   "melvorF:Gold_Diamond_Necklace": { style: "magic", target: "melee" },
 };
 
+/** A Bleed ticks 20 times over 10s and cannot be refreshed while it lasts. */
+export const BLEED_SECONDS = 10;
+
+/**
+ * Base-game bleeds by special-attack id (wiki combat effects). `pctOfHit` is a share of the attack's
+ * damage, `fixed` is in unmultiplied HP, `pctMaxHp` a share of the target's maximum HP.
+ */
+export const BLEED_ATTACKS: Record<string, { pctOfHit?: number; fixed?: number; pctMaxHp?: number }> = {
+  "melvorD:SunsetStab": { pctOfHit: 200 },
+  "melvorF:DeadlyCut": { fixed: 20, pctMaxHp: 4 },
+  "melvorF:Rend": { pctOfHit: 250 },
+  "melvorF:Ram": { pctOfHit: 100 },
+  "melvorF:Cleave": { fixed: 70 },
+  "melvorF:PenetratingSpikeShot": { fixed: 90 },
+};
+
+/** `melvorF:SavageSpike` deals this much extra (unmultiplied HP) to a bleeding target. */
+export const SAVAGE_SPIKE_BLEEDING_BONUS = 18;
+
+/** Blood Ring (TotH) and Darksteel Shield (AoD) are outside the base-game equipment catalog. */
+export const BLEED_GEAR: Record<
+  string,
+  {
+    lifestealPct?: number;
+    /** Chance to bleed an attacker for 300% of the hit taken. */
+    reflectChancePct?: number;
+    ignoreChancePct?: number;
+  }
+> = {
+  "melvorF:Elder_Crown": { lifestealPct: 100 },
+  "melvorF:Spiked_Shell_Ring": { reflectChancePct: 20 },
+  "melvorF:Spiked_Shell_Gloves": { ignoreChancePct: 10 },
+};
+
 /**
  * Mastery-formula action counts — the single convention shared by every `masteryXpPerAction`
  * call site (approved remediation plan §1.1, live-verified in round 1): the modeled BASE-GAME

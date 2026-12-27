@@ -83,8 +83,28 @@ function hydrateCatalog(catalog: CapeCatalogV2): StaticBaseCatalog {
   for (const task of data.townshipStatic.tasks) {
     (task as unknown as { taskRef: { id: string } }).taskRef = { id: task.id };
   }
-  HYDRATED_CATALOGS.set(catalog, data);
-  return data;
+  // Older frozen catalogs merged armour resistance and flatResistance. Recover the
+  // modifier separately without changing the serialized combat equipment.
+  let equipment: typeof data.combatCatalog.equipment | undefined;
+  for (const [id, item] of Object.entries(data.combatCatalog.equipment)) {
+    if (item.flatResistancePct !== undefined) continue;
+    let shortValue: number | undefined;
+    let fullValue = 0;
+    for (const modifier of catalog.allItemModifiers?.[id]?.modifiers ?? []) {
+      if (modifier.damageTypeId && modifier.damageTypeId !== "melvorD:Normal") continue;
+      if (modifier.modifierId === "flatResistance") shortValue = (shortValue ?? 0) + modifier.value;
+      else if (modifier.modifierId === "melvorD:flatResistance") fullValue += modifier.value;
+    }
+    const flatResistancePct = shortValue ?? fullValue;
+    if (flatResistancePct === 0) continue;
+    equipment ??= { ...data.combatCatalog.equipment };
+    equipment[id] = { ...item, flatResistancePct };
+  }
+  const hydrated = equipment
+    ? { ...data, combatCatalog: { ...data.combatCatalog, equipment } }
+    : data;
+  HYDRATED_CATALOGS.set(catalog, hydrated);
+  return hydrated;
 }
 
 interface VirtualItem {
@@ -1162,10 +1182,14 @@ export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatal
   const woodcutting = buildWoodcutting(catalog, modifiers, virtualItemsById);
   const bankQty = buildBankQty(parsed);
 
-  const activePotions = new Map<unknown, { item: { id: string }; charges: number }>();
+  const activePotions = new Map<unknown, { item: { id: string; stats?: { modifiers: Record<string, unknown>[] } }; charges: number }>();
   for (const [skillId, active] of Object.entries(parsed.potions?.active ?? {})) {
     const skillObj = skills.find((s) => asRecord(s)?.id === skillId);
-    activePotions.set(skillObj ?? { id: skillId }, { item: { id: active.item }, charges: active.charges });
+    // The simulator replaces the combat potion. Supply its applied stats so the snapshot can subtract them.
+    const stats = skillId === "melvorD:Combat" && active.charges > 0
+      ? { modifiers: toRawModifiers(allItems[active.item]?.statModifiers ?? catalog.itemStatModifiers[active.item]) }
+      : undefined;
+    activePotions.set(skillObj ?? { id: skillId }, { item: { id: active.item, stats }, charges: active.charges });
   }
 
   const upgradesPurchased = new Map<unknown, number>();

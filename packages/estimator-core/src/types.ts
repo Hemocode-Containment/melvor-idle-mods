@@ -386,6 +386,8 @@ export interface PassiveCombatModifiers {
   flatSlayerTaskCurrencyMagic: number;
   /** General Slayer Coin gain, separate from GP and task-only bonuses. */
   slayerCoinGainPct?: number;
+  /** Lifesteal on bleed damage from modifiers other than gear (e.g. Wolf + Unicorn). */
+  bleedLifestealPct?: number;
   /** Slayer Coins paid as a percentage of lifesteal healing. */
   slayerCoinLifestealPct?: number;
   /** Slayer Coins paid as a percentage of Magic damage on a task. */
@@ -425,6 +427,8 @@ export interface CombatEquipmentItemSnapshot {
   rangedDefenceBonus: number;
   magicDefenceBonus: number;
   damageReductionPct: number;
+  /** The flatResistance modifier included in damageReductionPct, excluding armour stats. */
+  flatResistancePct?: number;
   evasionPct?: number;
   meleeEvasionPct?: number;
   rangedEvasionPct?: number;

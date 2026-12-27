@@ -3,6 +3,8 @@ import { resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
+import { buildVirtualCombatLoadout } from "../../../estimator-core/src/combat-sim.ts";
+import { emptySimModifiers } from "../../../estimator-core/src/mastery-sim.ts";
 import { buildSummoningSynergies, type CapeCatalogV2 } from "./catalog-capture.ts";
 import { decodeSave } from "./decode.ts";
 import { buildSnapshotFromSave } from "./game-adapter.ts";
@@ -16,6 +18,39 @@ const catalogRaw = gunzipSync(
 const catalog = JSON.parse(catalogRaw) as CapeCatalogV2;
 
 describe("buildSnapshotFromSave (synthetic fixtures)", () => {
+  it("preserves modifier resistance in virtual Passive gear from the shipped catalog", () => {
+    const guardian = "melvorF:Guardian_Amulet";
+    const fury = "melvorD:Fury_of_the_Elemental_Zodiac";
+    const frozen = JSON.parse(catalogRaw) as CapeCatalogV2;
+    const original = frozen.data.combatCatalog.equipment[guardian]!;
+    const capture = (hasGuardian: boolean) => buildSnapshotFromSave(createSyntheticParsedSave({
+      dungeonCompletions: { "melvorF:Into_the_Mist": 1 },
+      bankItems: { [fury]: 1, ...(hasGuardian ? { [guardian]: 1 } : {}) },
+    }), frozen);
+    const mods = emptySimModifiers();
+    const control = buildVirtualCombatLoadout({ snapshot: capture(false), style: "melee", mods });
+    const snapshot = capture(true);
+    const loadout = buildVirtualCombatLoadout({ snapshot, style: "melee", mods });
+
+    expect(original.flatResistancePct).toBeUndefined();
+    expect(frozen.data.combatCatalog.equipment[guardian]).toBe(original);
+    expect(snapshot.combatCatalog!.equipment[guardian]?.flatResistancePct).toBe(5);
+    expect(loadout.slots["melvorD:Amulet"]?.id).toBe(fury);
+    expect(loadout.slots["melvorD:Passive"]?.id).toBe(guardian);
+    expect(loadout.damageReductionPct).toBe(control.damageReductionPct + 5);
+  });
+
+  it("excludes non-Normal resistance modifiers when hydrating a frozen catalog", () => {
+    const guardian = "melvorF:Guardian_Amulet";
+    const frozen = JSON.parse(catalogRaw) as CapeCatalogV2;
+    frozen.allItemModifiers[guardian]!.modifiers.push({
+      modifierId: "melvorD:flatResistance", value: 99, damageTypeId: "melvorItA:Abyssal",
+    });
+    const snapshot = buildSnapshotFromSave(createSyntheticParsedSave(), frozen);
+    expect(snapshot.combatCatalog!.equipment[guardian]?.flatResistancePct).toBe(5);
+    expect(frozen.data.combatCatalog.equipment[guardian]?.flatResistancePct).toBeUndefined();
+  });
+
   it("detects Passive slot unlock from Into the Mist completions and checks Passive-slot items", () => {
     const lockedSave = createSyntheticParsedSave({
       dungeonCompletions: {},
@@ -252,6 +287,14 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(bonus("melvorF:MonkeyBars")).toBe(0); // Reduced skill interval.
   });
 
+  it.each([0, 10])("does not carry Reaper Potion lifesteal into a replacement loadout (%i charges)", (charges) => {
+    const save = createSyntheticParsedSave({
+      activeNamespaces: ["melvorD", "melvorF", "melvorTotH"],
+      potionsActive: { "melvorD:Combat": { item: "melvorTotH:Reaper_Potion_IV", charges } },
+    });
+    expect(buildSnapshotFromSave(save, catalog).combat.passiveModifiers?.bleedLifestealPct).toBe(0);
+  });
+
   it("ignores depleted active potions with 0 charges", () => {
     const depletedSave = createSyntheticParsedSave({
       potionsActive: {
@@ -425,6 +468,34 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     const equipment = [{ slot: "melvorD:Consumable", item: "melvorF:Slayer_Harvest_Scroll" }];
     const snap = buildSnapshotFromSave(createSyntheticParsedSave({ equipment }), catalog);
     expect(snap.combat.passiveModifiers?.slayerCoinLifestealPct).toBe(50);
+  });
+
+  it("keeps only unlocked Wolf + Unicorn bleed lifesteal when changing gear, including the Passive slot", () => {
+    const capture = (wolfMarks: number) => buildSnapshotFromSave(createSyntheticParsedSave({
+      activeNamespaces: ["melvorD", "melvorF", "melvorTotH", "melvorAoD"],
+      dungeonCompletions: { "melvorF:Into_the_Mist": 1 },
+      equipment: [
+        { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Wolf" },
+        { slot: "melvorD:Summon2", item: "melvorF:Summoning_Familiar_Unicorn" },
+        { slot: "melvorD:Passive", item: "melvorF:Elder_Crown" },
+        { slot: "melvorD:Ring", item: "melvorTotH:Blood_Ring" },
+        { slot: "melvorD:Shield", item: "melvorAoD:Darksteel_Shield" },
+      ],
+      skills: {
+        "melvorD:Summoning": {
+          xp: 3_000_000,
+          unlocked: true,
+          skillSpecific: { marksUnlocked: { "melvorF:Wolf": wolfMarks, "melvorF:Unicorn": 6 } },
+        },
+      },
+    }), catalog);
+
+    expect(capture(30).combat.passiveModifiers?.bleedLifestealPct).toBe(0);
+    const unlocked = capture(31);
+    expect(unlocked.combat.passiveModifiers?.bleedLifestealPct).toBe(50);
+    expect(unlocked.combatCatalog?.ownedEquipmentIds).toContain("melvorF:Elder_Crown");
+    expect(unlocked.combatCatalog?.equipment["melvorTotH:Blood_Ring"]).toBeUndefined();
+    expect(unlocked.combatCatalog?.equipment["melvorAoD:Darksteel_Shield"]).toBeUndefined();
   });
 
   it("keeps Wolf lifesteal but pays Slayer Coins only once the Cyclops synergy unlocks", () => {
