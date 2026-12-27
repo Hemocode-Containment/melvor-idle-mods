@@ -39,13 +39,10 @@ Monster drops also add `+X GP from Monster drops` (`flatCurrencyGainFromMonsterD
 | --- | --- | --- | --- |
 | `flatCurrencyGainOnEnemyHit` | per hit | `Golbin Thief` familiar, `Top_Hat` | AoD `Candle_Lamp_Lit`, `Fox + Golbin Thief` |
 | `flatCurrencyGainOnEnemyHitBasedOnCombatLevel` | per attack, × monster combat level | none | `Golbin Thief + Spider` (conditional), AoD `Old_Pirate_Pants` |
-| `flatCurrencyGainOnHitOnSlayerTask` | per hit on task, × monster DR | none | `Cyclops + Spectre` |
 | `flatCurrencyGainWhenHitBasedOnResistance` | per enemy hit, × player DR | `Golbin Thief + Yak` | |
 | `currencyGainPerMelee/Ranged/MagicDamageDealt` | % of damage | `Golbin Thief + Minotaur` / `Centaur` / `Witch` | |
-| `currencyGainPerMagicDamageDealtOnSlayerTask` | % of damage on task | `Witch + Cyclops` | |
 | `currencyGainPerDamageDealtBasedOnCurrencyAmount` | % of damage per 1M GP held | `Confetti_Crossbow` | |
 | `currencyGainPerDamageDealt` | % of damage | none | TotH `Lightning Spirit` / `Siren` synergies (conditional) |
-| `currencyGainFromLifesteal` | % of healing | `Wolf + Cyclops`, `Slayer_Harvest_Scroll` | |
 | `currencyGainOnRegenBasedOnHPGained` | % of HP regenerated | `Golbin Thief + Unicorn` | |
 | `currencyGainOnMonsterKillBasedOnEvasion` | % of monster evasion per kill | `Golbin Thief + Occultist` | |
 | `flatCurrencyGainOnMonsterKillBasedOnCombatLevel` | × combat level per kill | none | Abyssal synergy |
@@ -55,9 +52,20 @@ Monster drops also add `+X GP from Monster drops` (`flatCurrencyGainFromMonsterD
 
 ## Not modeled (no base-game source)
 
-- `currencyGainPerPoisonDamage`: TotH `Cyclops + Spider` synergy and AoD `SlayerRelic1`.
 - `currencyGainBasedOnBarrierDamage`: AoD `Barrier + Golbin Thief`; base-game monsters have no barriers.
 - `currencyGainFromMonsterDropsBasedOnDebuffs`: Abyssal synergy only.
 - Conditional `Golbin Thief` synergies with TotH familiars (stun, sleep, slow and poison).
+
+## Slayer Coins, not GP
+
+These share the modifier names above but only ever pay Slayer Coins (checked by `currencyID` in the wiki data):
+
+| Modifier | Pays | Base-game source | Other sources |
+| --- | --- | --- | --- |
+| `currencyGainFromLifesteal` | % of healing | `Wolf + Cyclops`, `Slayer_Harvest_Scroll` | Abyssal |
+| `currencyGainPerMagicDamageDealtOnSlayerTask` | % of damage on task | `Witch + Cyclops` | |
+| `flatCurrencyGainOnHitOnSlayerTask` | per hit on task, × monster DR | none | TotH `Cyclops + Spectre` |
+| `currencyGainPerDamageDealt` | % of damage | none | TotH `Cyclops + Lightning Spirit` / `Siren` (conditional) |
+| `currencyGainPerPoisonDamage` | % of poison damage | none | TotH `Cyclops + Spider`, AoD `SlayerRelic1` |
 
 Sources: wiki `Monsters`, `Combat/Boosts`, `Burn`, `Module:GameData/data`, `data2`, `data3` (every combat currency modifier in them is listed above). Payout order and triggers come from the live v1.3.1 client (`dropEnemyCurrency`, `addCurrency`, `onHit`, `onBeingHit`, `rewardCurrencyForDamage`, `rewardCurrencyForKill`, `increaseDungeonProgress`).
