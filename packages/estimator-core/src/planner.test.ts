@@ -1766,41 +1766,62 @@ describe("planner", () => {
     }
   });
 
-  it("credits lap GP from the built Agility course only", () => {
-    const deficit = (built: boolean, agilityGpGainPct = 0) => {
+  it("credits only built Agility laps, timing each obstacle without reapplying live bonuses", () => {
+    const skillId = "melvorD:Agility";
+    const estimate = (built: boolean, agilityGpGainPct = 0) => {
       const snap = makeBaseSnapshot({ gp: 0 });
-      snap.skills["melvorD:Agility"] = {
-        ...snap.skills["melvorD:Firemaking"]!,
-        id: "melvorD:Agility",
-        name: "Agility",
-        level: 50,
-        xp: 101_333,
+      const net = {
+        id: "melvorF:CargoNet",
+        name: "Cargo Net",
+        category: 0,
+        level: 1,
+        gpReward: 1,
+        baseIntervalMs: 700,
+        baseXp: 10,
+        liveGpCost: 0,
+        liveItemCosts: [],
+        modifiers: [],
       };
-      snap.agilityCatalog = {
-        obstacles: [
+      const climb = { ...net, id: "melvorF:TreeClimb", name: "Tree Climb", category: 1, baseIntervalMs: 3000 };
+      snap.agilityCatalog = { obstacles: [net, climb], pillars: [] };
+      snap.agilityBuiltObstacleIds = built ? [net.id, climb.id] : [];
+      snap.skills[skillId] = {
+        ...snap.skills["melvorD:Firemaking"]!,
+        id: skillId,
+        name: "Agility",
+        level: 98,
+        xp: xpForLevel(98),
+        intervalModPct: -10,
+        flatIntervalModMs: -200,
+        masteryActions: [
           {
-            id: "melvorF:CargoNet",
-            name: "Cargo Net",
-            category: 0,
-            level: 1,
-            gpReward: 1,
-            baseIntervalMs: 5000,
-            baseXp: 10,
-            liveGpCost: 0,
-            liveItemCosts: [],
-            modifiers: [],
+            id: climb.id,
+            name: climb.name,
+            levelReq: climb.level,
+            masteryLevel: 99,
+            masteryXp: xpForLevel(99),
+            baseIntervalMs: climb.baseIntervalMs,
+            currentIntervalMs: 1250,
+            baseXp: climb.baseXp,
+            productQty: 1,
+            inputs: [],
           },
         ],
-        pillars: [],
       };
-      snap.agilityBuiltObstacleIds = built ? ["melvorF:CargoNet"] : [];
       const mods = { ...emptySimModifiers(), agilityGpGainPct };
-      return evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods).reuseContext.gpEconomy.netGpToFarm;
+      mods.skillIntervalBonusPct[skillId] = -10;
+      mods.skillFlatIntervalMs[skillId] = -200;
+      return evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods).reuseContext;
     };
-    const base = deficit(false) - deficit(true);
-    expect(base).toBeGreaterThan(0);
-    expect(deficit(false) - deficit(true, 100)).toBeCloseTo(base * 2);
-    expect(deficit(false, 100)).toBeCloseTo(deficit(false));
+    const unbuilt = estimate(false);
+    const deficit = unbuilt.gpEconomy.netGpToFarm;
+    // Net: 700 × 0.8 − 400 clamps to 250 ms. Captured climb: 1250 × 0.9 − 200 ticks down to 900 ms.
+    const laps = (xpForLevel(99) - xpForLevel(98)) / 20;
+    expect(unbuilt.baselineSkillBySkill[skillId]).toBeCloseTo(laps * (250 + 900) / 3_600_000, 6);
+    const credit = laps * 2;
+    expect(deficit - estimate(true).gpEconomy.netGpToFarm).toBeCloseTo(credit);
+    expect(deficit - estimate(true, 100).gpEconomy.netGpToFarm).toBeCloseTo(credit * 2);
+    expect(estimate(false, 100).gpEconomy.netGpToFarm).toBeCloseTo(deficit);
   });
 
   it("credits base and bonus pickpocketed GP without item doubling", () => {

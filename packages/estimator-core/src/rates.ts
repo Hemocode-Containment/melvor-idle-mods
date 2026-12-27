@@ -1,4 +1,4 @@
-import type { CompletionSnapshot, RngRangeHours, SkillSnapshot } from "./types.ts";
+import type { RngRangeHours, SkillSnapshot } from "./types.ts";
 
 export const TICK_INTERVAL_MS = 50;
 export const MIN_ACTION_INTERVAL_MS = 250;
@@ -45,17 +45,6 @@ export function thievingGpPerSuccess(act: SkillSnapshot["masteryActions"][number
       ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
       : act.expectedLootGp !== undefined ? 0 : thievingGpFallbackGp(act.levelReq);
   return rolledGp + (act.thievingFlatGp ?? 0);
-}
-
-/** GP for one clear of an obstacle; `extraPct` is GP% beyond the save's live global and obstacle bonuses. */
-export function agilityObstacleGp(
-  snapshot: CompletionSnapshot,
-  obstacle: { id: string; gpReward: number },
-  extraPct: number
-): number {
-  const act = snapshot.skills["melvorD:Agility"]?.masteryActions.find((a) => a.id === obstacle.id);
-  const gainPct = snapshot.globalModifiers.currencyGainPct + extraPct + (act?.agilityGpGainPct ?? 0);
-  return (obstacle.gpReward + (act?.agilityFlatGp ?? 0)) * Math.max(0.25, 1 + gainPct / 100);
 }
 
 /**

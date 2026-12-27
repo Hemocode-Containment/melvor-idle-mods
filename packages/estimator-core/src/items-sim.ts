@@ -4,6 +4,7 @@ import {
   evaluateDetailedDungeonClear,
 } from "./combat-sim.ts";
 import type { CombatGrindCredit } from "./combat-sim.ts";
+import { agilityCourseRate } from "./agility.ts";
 import { effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import {
@@ -16,7 +17,6 @@ import {
   evaluateThievingCycleSeconds,
   sumRngHours,
   thievingGpPerSuccess,
-  agilityObstacleGp,
 } from "./rates.ts";
 import type {
   BaseItemSnapshot,
@@ -453,44 +453,9 @@ export function estimateDynamicGpEconomy(params: {
   }
 
   // 4. Agility passive/active course GP.
-  const agil = snapshot.skills["melvorD:Agility"];
-  if (agil && skLvl("melvorD:Agility") >= (owned ? 1 : 70)) {
-    const agilLvl = skLvl("melvorD:Agility");
-    const intScale = Math.max(
-      0.25,
-      1 + (agil.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Agility"] ?? 0)) / 100
-    );
-    let agilRate = 0;
-    const obsList = snapshot.agilityCatalog?.obstacles ?? [];
-    if (obsList.length > 0) {
-      let totalGp = 0;
-      let totalSec = 0;
-      if (owned) {
-        const builtSet = new Set(snapshot.agilityBuiltObstacleIds ?? []);
-        for (const o of obsList) {
-          if (!builtSet.has(o.id)) continue;
-          totalGp += agilityObstacleGp(snapshot, o, mods.currencyGainPct + mods.agilityGpGainPct);
-          totalSec += (o.baseIntervalMs / 1000) * intScale;
-        }
-      } else {
-        const byCat = new Map<number, { gp: number; sec: number; score: number }>();
-        for (const o of obsList) {
-          if (o.level > agilLvl) continue;
-          const sec = Math.max(0.25, (o.baseIntervalMs / 1000) * intScale);
-          const gp = agilityObstacleGp(snapshot, o, mods.currencyGainPct + mods.agilityGpGainPct);
-          const sc = gp / sec;
-          const prev = byCat.get(o.category);
-          if (!prev || sc > prev.score) byCat.set(o.category, { gp, sec, score: sc });
-        }
-        for (const v of byCat.values()) {
-          totalGp += v.gp;
-          totalSec += v.sec;
-        }
-      }
-      if (totalSec > 0 && totalGp > 0) {
-        agilRate = (totalGp / totalSec) * 3600;
-      }
-    }
+  const agilLvl = skLvl("melvorD:Agility");
+  if (agilLvl >= (owned ? 1 : 70)) {
+    let agilRate = agilityCourseRate(snapshot, mods, owned ? { kind: "built" } : { kind: "gp", level: agilLvl });
     if (agilRate <= 0 && !owned) {
       agilRate = 1_500_000 * currencyMult(mods.agilityGpGainPct);
     }

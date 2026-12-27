@@ -8,6 +8,7 @@ import {
   simulateCombatCompletion,
 } from "./combat-sim.ts";
 import type { CombatCompletionSimulation, CombatGrindCredit } from "./combat-sim.ts";
+import { agilityCourseRate } from "./agility.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
 import { simulateFarmingLeveling, simulateTownshipProgression } from "./farming-township-sim.ts";
@@ -22,7 +23,6 @@ import {
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
   thievingGpPerSuccess,
-  agilityObstacleGp,
   modifyXp,
   sumRngHours,
   xpForLevel,
@@ -170,26 +170,7 @@ function estimateSingleNonCombatSkillHours(
         : 1;
     let xpPerHour = 0;
     if (skill.id === "melvorD:Agility" && snapshot.agilityCatalog && snapshot.agilityCatalog.obstacles.length > 0) {
-      // Agility runs a sequential multi-obstacle course (1 best unlocked obstacle per slot 0..9).
-      const bestBySlot = new Map<number, { xp: number; sec: number }>();
-      const intScale = Math.max(
-        0.25,
-        1 + (skill.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Agility"] ?? 0)) / 100
-      );
-      for (const o of snapshot.agilityCatalog.obstacles) {
-        if (o.level > midLevel) continue;
-        const sec = Math.max(0.25, (o.baseIntervalMs * intScale + skill.flatIntervalModMs + (mods.skillFlatIntervalMs["melvorD:Agility"] ?? 0)) / 1000);
-        const xp = Math.max(1, modifyXp(o.baseXp, xpPct, snapshot.globalModifiers.halveSkillXp));
-        const prev = bestBySlot.get(o.category);
-        if (!prev || xp / sec > prev.xp / prev.sec) bestBySlot.set(o.category, { xp, sec });
-      }
-      let courseXp = 0;
-      let courseSec = 0;
-      for (const v of bestBySlot.values()) {
-        courseXp += v.xp;
-        courseSec += v.sec;
-      }
-      if (courseSec > 0) xpPerHour = (courseXp * 3600) / courseSec;
+      xpPerHour = agilityCourseRate(snapshot, mods, { kind: "xp", level: midLevel, xpPct });
     } else if (treeLimit >= 2) {
       // Multi-tree cutting (live game source): every action yields one cut from EACH active tree
       // at the slowest tree's interval, so the best active set anchors the shared cycle and the
@@ -599,21 +580,9 @@ function computePassiveDoublingCredits(params: {
 
   // 2b. Agility GP, combat GP, Mining gems, and Firemaking diamonds from Astrology slots.
   // Laps of the built course pay GP while Agility trains; nothing is assumed for an unbuilt course.
-  const builtIds = new Set(snapshot.agilityBuiltObstacleIds ?? []);
-  let lapGp = 0;
-  let lapSec = 0;
-  for (const o of snapshot.agilityCatalog?.obstacles ?? []) {
-    if (!builtIds.has(o.id)) continue;
-    lapGp += agilityObstacleGp(snapshot, o, mods.currencyGainPct + mods.agilityGpGainPct);
-    lapSec += o.baseIntervalMs / 1000;
-  }
-  if (lapSec > 0) {
-    const intervalPct =
-      (snapshot.skills["melvorD:Agility"]?.intervalModPct ?? 0) +
-      mods.globalIntervalPct +
-      (mods.skillIntervalBonusPct["melvorD:Agility"] ?? 0);
-    const lapHours = (lapSec * Math.max(0.25, 1 + intervalPct / 100)) / 3600;
-    passiveGpEarned += (skillHoursMap["melvorD:Agility"] ?? 0) * (lapGp / lapHours);
+  const agilityHours = skillHoursMap["melvorD:Agility"] ?? 0;
+  if (agilityHours > 0) {
+    passiveGpEarned += agilityHours * agilityCourseRate(snapshot, mods, { kind: "built" });
   }
   if (mods.combatGpGainPct > 0) {
     passiveGpEarned += (combatSkillHours + monstersHours) * idx.combatBaseGpPerHour * (mods.combatGpGainPct / 100);
