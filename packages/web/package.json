@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "build:catalog-capture": "vite build --config vite.catalog-capture.config.ts",
+    "build:checkpoints": "vite build --config vite.checkpoints.config.ts",
     "preview": "vite preview"
   },
   "dependencies": {
