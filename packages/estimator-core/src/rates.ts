@@ -66,6 +66,19 @@ function meanGpReward(min: number, max: number, before: number, mult: number, af
   return total / (max - min + 1);
 }
 
+/** A zero monster roll skips addCurrency entirely unless the monster-specific bonus raises it. */
+export function meanMonsterDropGp(
+  { min, max }: { min: number; max: number },
+  pct: number,
+  flatPerDrop = 0,
+  flatPerReward = 0
+): number {
+  const first = Math.max(min, 1 - Math.ceil(flatPerDrop));
+  if (first > max) return 0;
+  const paid = meanGpReward(first, max, flatPerDrop, 1 + pct / 100, flatPerReward);
+  return first === min ? paid : paid * (max - first + 1) / (max - min + 1);
+}
+
 /** GP from `kills` of each monster; `extraPct` is GP% beyond the save's live global and combat bonuses. */
 export function monsterCoinGp(
   snapshot: CompletionSnapshot,
@@ -73,11 +86,11 @@ export function monsterCoinGp(
   extraPct: number
 ): number {
   const { dropGainPct = 0, flatPerDrop = 0, flatPerReward = 0 } = snapshot.combatGp ?? {};
-  const mult = Math.max(0.25, 1 + (snapshot.globalModifiers.currencyGainPct + dropGainPct + extraPct) / 100);
+  const pct = snapshot.globalModifiers.currencyGainPct + dropGainPct + extraPct;
   let total = 0;
   for (const [monsterId, count] of Object.entries(kills)) {
     const drop = snapshot.monsters[monsterId]?.gpDrop;
-    if (drop) total += count * (((drop.min + drop.max) / 2 + flatPerDrop) * mult + flatPerReward);
+    if (drop) total += count * meanMonsterDropGp(drop, pct, flatPerDrop, flatPerReward);
   }
   return total;
 }

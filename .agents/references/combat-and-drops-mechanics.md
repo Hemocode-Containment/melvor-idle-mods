@@ -25,6 +25,7 @@ Read this file when simulating combat TTK, idle-safety thresholds, Slayer/Dungeo
   - `Impending_Darkness` (`melvorF:Impending_Darkness`): `weight: 1` (`Bone` pet on 1st clear) and `dungeon.event.itemRewards` awards `Shield_Of_Melee_Power`, `Shield_Of_Ranged_Power`, `Shield_Of_Magic_Power`, `Ring_Of_Power`, and `Impending_Darkness` across clears.
 - **Strongholds (`increaseStrongholdProgress`)**:
   - Tiers: `Standard`, `Augmented`, `Superior`.
+  - A successful tier reward roll gives all items in that tier's reward list together. The required items for `Augmented` come from `Standard`, and those for `Superior` come from `Augmented`.
   - Stronghold pets (`Hades`, `Caleb`, `Cindar`, `Maxwell`, `weight: 250`) **only roll on `Superior` tier**.
 
 ## Global Rare & Special Base Game Items (All `1,281` Items Covered)

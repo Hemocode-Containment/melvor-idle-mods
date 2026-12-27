@@ -7,7 +7,7 @@ Read this file when estimating GP earned from killing monsters.
 - Monsters fought in combat areas, Slayer areas, and Strongholds can drop GP on each kill.
 - Inside a dungeon only the **last monster** pays GP, once per clear (in addition to the dungeon rewards).
 - GP is collected automatically and does not depend on the item drop chance.
-- Each monster drops a uniform `min`–`max` amount (`currencyDrops` in wiki `Module:GameData/data3`). The committed web catalog stores it as `gpDrop`; its 110 ranges match the module.
+- Each monster drops a uniform `min`–`max` amount (`currencyDrops` in wiki `Module:GameData/data3`). The web catalog stores 119 ranges as `gpDrop`, including the nine dungeon bosses below.
 
 ## Dungeon-only final monsters
 
@@ -27,7 +27,7 @@ These drop GP but appear in no combat area:
 
 ## Bonuses
 
-Per kill: `(drop + "GP from Monster drops") × (1 + GP% / 100) + flat GP`.
+If the roll plus "GP from Monster drops" is zero or less, the monster pays nothing, including no flat GP. Otherwise, each roll pays `floor((drop + "GP from Monster drops") × (1 + GP% / 100)) + flat GP`, with a minimum of zero.
 
 - `GP%` adds Global GP (`currencyGain`), `+X% GP from Combat` (`currencyGainFromCombat`), and `+X% GP from Monster drops` (`currencyGainFromMonsterDrops`).
 - `+X GP from Monster drops` (`flatCurrencyGainFromMonsterDrops`): `Gold_Topaz_Necklace` `+50`, `Gloves_of_Silence` `+150`.

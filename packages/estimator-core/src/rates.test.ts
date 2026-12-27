@@ -12,6 +12,7 @@ import {
   markDiscoveryChancePct,
   markEquippedModifier,
   masteryXpPerAction,
+  meanMonsterDropGp,
   modifyInterval,
   modifyXp,
   thievingGpFallbackGp,
@@ -21,6 +22,14 @@ import {
 } from "./rates.ts";
 
 describe("rates", () => {
+  it("pays general flat GP only on positive monster drops and rounds each roll before averaging", () => {
+    const monarch = { min: 0, max: 1 };
+    expect(meanMonsterDropGp(monarch, 50, 0, 100)).toBe(50.5);
+    expect(meanMonsterDropGp(monarch, 50, 1, 100)).toBe(102);
+    expect(meanMonsterDropGp(monarch, 100, 0, 100)).toBe(51);
+    expect(meanMonsterDropGp({ min: 100, max: 100 }, -100)).toBe(0);
+  });
+
   it("shares one thieving GP fallback across planner and items-sim", () => {
     expect(thievingGpFallbackGp(10)).toBe(480);
     expect(thievingGpFallbackGp(0)).toBe(220);

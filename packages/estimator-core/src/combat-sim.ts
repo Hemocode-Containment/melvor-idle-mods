@@ -2442,9 +2442,11 @@ export function simulateCombatCompletion(params: {
     prayerPtsUsed: number;
     runesUsed: number;
     segments: CombatXpSegment[];
+    kills: Record<string, number>;
   } => {
+    const kills: Record<string, number> = {};
     if (remXp <= 0) {
-      return { hours: 0, hpXpEarned: 0, prayerXpEarned: 0, foodHpUsed: 0, prayerPtsUsed: 0, runesUsed: 0, segments: [] };
+      return { hours: 0, hpXpEarned: 0, prayerXpEarned: 0, foodHpUsed: 0, prayerPtsUsed: 0, runesUsed: 0, segments: [], kills };
     }
     const sk = snapshot.skills[skillId];
     const startXp = Math.max(0, (sk?.xp ?? 0) + (xpRemaining(sk?.xp ?? 0, BASE_GAME_SKILL_CAP) - remXp));
@@ -2514,7 +2516,7 @@ export function simulateCombatCompletion(params: {
         foodHr = fight.foodHpPerHour;
         prayPtsHr = fight.prayerPointsPerHour;
         runesHr = fight.runesPerHour;
-        addKills(killsByMonster, target.id, (segXp / styleXpPerHour) * killsPerHour);
+        addKills(kills, target.id, (segXp / styleXpPerHour) * killsPerHour);
       } else {
         // Fallback when mock snapshot has no monsters populated: model standard evasion vs player accuracy.
         const rawAvg = (loadout.minHit + loadout.maxHit) / 2;
@@ -2553,7 +2555,7 @@ export function simulateCombatCompletion(params: {
       cursorXp = segEnd;
     }
 
-    return { hours, hpXpEarned, prayerXpEarned, foodHpUsed, prayerPtsUsed, runesUsed, segments };
+    return { hours, hpXpEarned, prayerXpEarned, foodHpUsed, prayerPtsUsed, runesUsed, segments, kills };
   };
 
   const atkRes = simulateStyleBrackets("melvorD:Attack", remAtk, "melee", "Attack");
@@ -2611,14 +2613,32 @@ export function simulateCombatCompletion(params: {
     magRes.hpXpEarned +
     residualSlayerHours * slayerRates.hpXpPerHour;
   const leftoverHpXp = Math.max(0, remHp - concurrentHpXp * xpMult("melvorD:Hitpoints"));
-  const bestSimHpRate = Math.max(
-    slayerRates.hpXpPerHour,
-    ...[atkRes, strRes, defRes, rngRes, magRes].map((r) => (r.hours > 0 ? r.hpXpEarned / r.hours : 0))
-  );
+  // The best HP rate is either one hour of tasks or a style's entire bracket mix.
+  // Keep the matching sample of kills so only the extra HP hours repeat that mix.
+  const styleResults = [atkRes, strRes, defRes, rngRes, magRes];
+  let bestSimHpRate = slayerRates.hpXpPerHour;
+  let hpSampleKills = slayerRates.killsPerHour;
+  let hpSampleHours = 1;
+  for (const style of styleResults) {
+    if (style.hours <= 0) continue;
+    mergeKills(killsByMonster, style.kills);
+    const hpRate = style.hpXpEarned / style.hours;
+    if (hpRate > bestSimHpRate) {
+      bestSimHpRate = hpRate;
+      hpSampleKills = style.kills;
+      hpSampleHours = style.hours;
+    }
+  }
   const residualHpHours =
     leftoverHpXp > 0
       ? leftoverHpXp / Math.max(10_000, (bestSimHpRate > 0 ? bestSimHpRate : 65_000) * xpMult("melvorD:Hitpoints"))
       : 0;
+  if (residualHpHours > 0) {
+    const scale = residualHpHours / hpSampleHours;
+    for (const [mid, count] of Object.entries(hpSampleKills)) {
+      addKills(killsByMonster, mid, count * scale);
+    }
+  }
 
   // Prayer gains XP concurrently from active combat prayers + residual combat/Altar if combat finishes early.
   const concurrentPrayerXp =
@@ -2639,7 +2659,7 @@ export function simulateCombatCompletion(params: {
   );
   const bestStylePrayerRate = Math.max(
     slayerRates.prayerXpPerHour,
-    ...[atkRes, strRes, defRes, rngRes, magRes].map((r) => (r.hours > 0 ? r.prayerXpEarned / r.hours : 0))
+    ...styleResults.map((r) => (r.hours > 0 ? r.prayerXpEarned / r.hours : 0))
   );
   const residualPrayerHours =
     leftoverPrayerXp > 0

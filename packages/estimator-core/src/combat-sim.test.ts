@@ -476,6 +476,53 @@ describe("combat-sim", () => {
     expect(sc.slayerCoinsPerHour).toBeGreaterThan(20_000);
   });
 
+  function makeHpTrainingSnapshot(): CompletionSnapshot {
+    const snap = makeCombatSnapshot();
+    for (const skill of Object.values(snap.skills)) {
+      if (skill.id !== "melvorD:Hitpoints") snap.skills[skill.id] = makeSkill(skill.id, skill.name, 99, xpForLevel(99));
+    }
+    return snap;
+  }
+
+  it("credits the eligible Slayer task mix when only Hitpoints remains", () => {
+    const snap = makeHpTrainingSnapshot();
+    const mods = emptySimModifiers();
+    const knight = snap.monsters["melvorF:DarkKnight"]!;
+    const second = { ...knight, id: "test:SecondTask", maxHitpoints: 2500 };
+    snap.monsters[second.id] = second;
+    snap.combatCatalog!.slayerCategories[0]!.monsterIds.push(second.id);
+    const sim = simulateCombatCompletion({ snapshot: snap, mods });
+    const hours = sim.bySkillHours["melvorD:Hitpoints"]!;
+    expect(hours).toBeGreaterThan(0);
+    for (const monster of [knight, second]) {
+      const fight = evaluateBestMonsterFight({
+        snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true,
+      });
+      expect(sim.killsByMonster[monster.id]).toBeCloseTo((hours / 2) * 3600 / fight.secondsPerKill, 6);
+    }
+  });
+
+  it.each([95, 98])("credits only additional kills on the faster Attack target at Hitpoints level %i", (hpLevel) => {
+    const snap = makeHpTrainingSnapshot();
+    const knight = snap.monsters["melvorF:DarkKnight"]!;
+    const task = { ...knight, id: "test:LowHpTask", combatLevel: 5, maxHitpoints: 30, slayerLevelReq: 1 };
+    snap.monsters[task.id] = task;
+    snap.combatCatalog!.slayerCategories = [
+      { id: "test:Easy", name: "Easy", levelReq: 1, currencyPercent: 10, monsterIds: [task.id] },
+    ];
+    snap.skills["melvorD:Attack"] = makeSkill("melvorD:Attack", "Attack", 98, xpForLevel(98));
+    const hpXp = hpLevel === 95 ? xpForLevel(95) : xpForLevel(99) - 100;
+    snap.skills["melvorD:Hitpoints"] = makeSkill("melvorD:Hitpoints", "Hitpoints", hpLevel, hpXp);
+
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+    expect(sim.bySkillHours["melvorD:Hitpoints"]! > 0).toBe(hpLevel === 95);
+    // Each knight gives both 1,800 Attack XP and 598.5 HP XP during Attack training.
+    const attackKills = xpRemaining(xpForLevel(98), 99) / 1800;
+    const hpKills = xpRemaining(hpXp, 99) / 598.5;
+    expect(sim.killsByMonster[knight.id]).toBeCloseTo(Math.max(attackKills, hpKills), 6);
+    expect(sim.killsByMonster[task.id]).toBeUndefined();
+  });
+
   it("extracts real monster equipmentStats and multi-set owned gear in captureCompletionSnapshot", () => {
     const mockGame = {
       currentGamemode: { id: "melvorD:Standard", name: "Standard", isPermaDeath: false },

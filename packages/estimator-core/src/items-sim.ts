@@ -1,11 +1,14 @@
 import {
+  addDungeonClearKills,
+  addKills,
   emptyCombatGrindCredit,
+  estimateSlayerCoinsPerHour,
   evaluateBestMonsterFight,
   evaluateDetailedDungeonClear,
 } from "./combat-sim.ts";
 import type { CombatGrindCredit } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
-import { addDungeonClearKills, addKills } from "./combat-sim.ts";
+import { addCredit, evaluateStrongholdClear } from "./pets-sim.ts";
 import { effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import {
@@ -55,7 +58,12 @@ export interface ItemsAndEconomyResult {
   gpEconomy: GpEconomySummary;
   scEconomy: ScEconomySummary;
   grindCredit: CombatGrindCredit;
+  /** Subset of grindCredit.killsByMonster from farming additional Slayer Coins. */
+  slayerTaskKills: Record<string, number>;
   dungeonClearsCredited: Record<string, number>;
+  /** Superior pet rolls, excluding the lower-tier prerequisite runs. */
+  strongholdClearsCredited: Record<string, number>;
+  strongholdPrerequisiteClearsCredited: Record<string, number>;
   slayerAreaKillsCredited: Record<string, number>;
 }
 
@@ -571,6 +579,7 @@ export function estimateItemsAndEconomy(params: {
   masteryRemainingBySkill: Record<string, number>;
   passiveGpEarned: number;
   slayerCoinsPerHour: number;
+  slayerKillsPerHour?: Record<string, number>;
   remainingMonstersHours: number;
   estimatedTotalCombatHours?: number;
 }): ItemsAndEconomyResult {
@@ -587,6 +596,8 @@ export function estimateItemsAndEconomy(params: {
 
   const grindCredit = emptyCombatGrindCredit();
   const dungeonClearsCredited: Record<string, number> = {};
+  const strongholdClearsCredited: Record<string, number> = {};
+  const strongholdPrerequisiteClearsCredited: Record<string, number> = {};
   const slayerAreaKillsCredited: Record<string, number> = {};
   const safeScRate = Math.max(10_000, slayerCoinsPerHour);
   const prelimGpRate = estimateDynamicGpEconomy({
@@ -650,6 +661,26 @@ export function estimateItemsAndEconomy(params: {
     return hit;
   };
 
+  const creditMonster = (id: string, kills: number, fight = getMonster(id)) => {
+    addKills(grindCredit.killsByMonster, id, kills);
+    const areaId = snapshot.monsters[id]?.slayerAreaId;
+    if (areaId) addKills(slayerAreaKillsCredited, areaId, kills);
+    if (!fight) return;
+    const hours = fight.secondsPerKill / 3600;
+    addCredit(grindCredit, fight.xpPerKill, kills, fight.foodHpPerHour * hours,
+      fight.prayerPointsPerHour * hours, fight.runesPerHour * hours);
+  };
+
+  const creditDungeon = (id: string, clears: number) => {
+    const clear = getDungeon(id);
+    dungeonClearsCredited[id] = clears;
+    addDungeonClearKills(grindCredit.killsByMonster, snapshot, id, clears);
+    addCredit(grindCredit, clear.xpPerClear, clears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
+  };
+
+  const getSuperiorClear = (strongholdId: string) =>
+    evaluateStrongholdClear({ snapshot, strongholdId, mods, allowManualClears: allowManualBossClears });
+
   // Precompute expected remaining actions by skill for overlap/survival checks.
   const remainingActionsBySkill = new Map<string, number>();
   for (const [sid, remH] of Object.entries(masteryRemainingBySkill)) {
@@ -684,11 +715,13 @@ export function estimateItemsAndEconomy(params: {
   }
 
   // Hours to acquire 1 unit of an intermediate input / container chest cleanly (cycle-guarded).
-  const containerUnitCache = new Map<string, { hoursPerOpen: number; dungeonId?: string; monsterId?: string }>();
-  const resolveContainerUnit = (
-    containerId: string,
-    visiting: Set<string>
-  ): { hoursPerOpen: number; dungeonId?: string; monsterId?: string } => {
+  type ContainerUnit = {
+    hoursPerOpen: number;
+    dungeonId?: string;
+    monster?: { id: string; killsPerOpen: number };
+  };
+  const containerUnitCache = new Map<string, ContainerUnit>();
+  const resolveContainerUnit = (containerId: string, visiting: Set<string>): ContainerUnit => {
     const cached = containerUnitCache.get(containerId);
     if (cached) return cached;
 
@@ -706,19 +739,18 @@ export function estimateItemsAndEconomy(params: {
     visiting.add(containerId);
 
     const item = snapshot.items[containerId];
-    let bestH = 0.03;
-    let monsterId: string | undefined;
+    let best: ContainerUnit = { hoursPerOpen: 0.03 };
     if (item && item.sources.length > 0) {
       let minScore = Infinity;
       for (const s of item.sources) {
         if (s.kind === "monster") {
           const mf = getMonster(s.sourceId);
           if (!mf) continue;
-          const h = (mf.secondsPerKill / 3600) / Math.max(0.0005, s.probability * Math.max(1, s.quantity)) / lootDoubleFactor;
+          const killsPerOpen = 1 / (Math.max(0.0005, s.probability * Math.max(1, s.quantity)) * lootDoubleFactor);
+          const h = (mf.secondsPerKill / 3600) * killsPerOpen;
           if (h < minScore) {
             minScore = h;
-            bestH = h;
-            monsterId = s.sourceId;
+            best = { hoursPerOpen: h, monster: { id: s.sourceId, killsPerOpen } };
           }
         } else if (s.kind === "skill") {
           const skHrs = masteryRemainingBySkill[s.sourceId] ?? 0;
@@ -730,16 +762,14 @@ export function estimateItemsAndEconomy(params: {
           const adj = expectedPassive >= 30 && skHrs > 1 ? Math.min(0.02, rawUnit * 0.15) : rawUnit;
           if (adj < minScore) {
             minScore = adj;
-            bestH = adj;
-            monsterId = undefined;
+            best = { hoursPerOpen: Math.max(0.0005, adj) };
           }
         }
       }
     }
     visiting.delete(containerId);
-    const out = { hoursPerOpen: Math.max(0.0005, bestH), ...(monsterId ? { monsterId } : {}) };
-    containerUnitCache.set(containerId, out);
-    return out;
+    containerUnitCache.set(containerId, best);
+    return best;
   };
 
   const capeShopEntry = snapshot.shopCatalog?.find(
@@ -850,13 +880,18 @@ export function estimateItemsAndEconomy(params: {
   };
 
   type WinningPick =
-    | { kind: "det"; hours: number; extraGp?: number; extraSc?: number; dungeonCreditId?: string }
+    | { kind: "det"; hours: number; extraGp?: number; extraSc?: number }
+    | { kind: "dungeon"; dungeonId: string; hours: number }
+    | { kind: "stronghold"; strongholdId: string; tier: string; clears: number; hours: number }
     | { kind: "chest"; chestId: string; prob: number }
     | { kind: "monster"; monsterId: string; prob: number }
     | { kind: "fishingSpecial"; prob: number };
 
+  const directDungeons = new Set<string>();
+  const strongholdGroups = new Map<string, Map<string, number>>();
+  const strongholdItems = new Map<string, Set<string>>();
   const chestGroups = new Map<string, number[]>();
-  const monsterDropGroups = new Map<string, number[]>();
+  const monsterDropGroups = new Map<string, Map<string, number>>();
   const fishingSpecialProbs: number[] = [];
 
   const evaluateSourceOption = (
@@ -947,18 +982,17 @@ export function estimateItemsAndEconomy(params: {
       };
     }
     if (s.kind === "dungeon") {
-      return { kind: "det", hours: getDungeon(s.sourceId).seconds / 3600, dungeonCreditId: s.sourceId };
+      return { kind: "dungeon", hours: getDungeon(s.sourceId).seconds / 3600, dungeonId: s.sourceId };
     }
     if (s.kind === "stronghold") {
-      const sh = snapshot.strongholds?.[s.sourceId];
-      let clearSec = 360;
-      if (sh && sh.monsterIds.length > 0) {
-        clearSec = 0;
-        for (const mid of sh.monsterIds) {
-          clearSec += getMonster(mid)?.secondsPerKill ?? 12;
-        }
-      }
-      return { kind: "det", hours: (clearSec / 3600) / Math.max(0.01, s.probability) };
+      // Snapshot sources identify the single shared reward roll for each tier by name.
+      const tier = /^Stronghold \((Standard|Augmented|Superior)\):/.exec(s.sourceName)?.[1] ?? "Superior";
+      const roster = snapshot.strongholds?.[s.sourceId]?.monsterIds;
+      const seconds = tier === "Superior"
+        ? getSuperiorClear(s.sourceId).seconds
+        : roster?.length ? roster.reduce((t, mid) => t + (getMonster(mid)?.secondsPerKill ?? 12), 0) : 360;
+      const clears = 1 / Math.max(0.001, s.probability);
+      return { kind: "stronghold", strongholdId: s.sourceId, tier, clears, hours: seconds * clears / 3600 };
     }
     if (s.kind === "upgrade") {
       let inpH = 0;
@@ -990,6 +1024,7 @@ export function estimateItemsAndEconomy(params: {
     if (pick.kind === "det") {
       return pick.hours + (pick.extraGp ?? 0) / prelimGpRate + (pick.extraSc ?? 0) / safeScRate;
     }
+    if (pick.kind === "dungeon" || pick.kind === "stronghold") return pick.hours;
     if (pick.kind === "chest") {
       const cu = resolveContainerUnit(pick.chestId, new Set());
       return (1 / pick.prob) * cu.hoursPerOpen;
@@ -1026,6 +1061,7 @@ export function estimateItemsAndEconomy(params: {
           .filter((m) => !m.isBoss && !m.dungeonId && !m.strongholdId)
           .sort((a, b) => b.combatLevel - a.combatLevel)
           .slice(0, 5);
+        let bestMonsterId: string | undefined;
         let bestMonsterSec = 3.5;
         let maxMonsterCb = 200;
         let bestScore = 0;
@@ -1035,6 +1071,7 @@ export function estimateItemsAndEconomy(params: {
           const sc = m.combatLevel / Math.max(1, mf.secondsPerKill);
           if (sc > bestScore) {
             bestScore = sc;
+            bestMonsterId = m.id;
             bestMonsterSec = mf.secondsPerKill;
             maxMonsterCb = m.combatLevel;
           }
@@ -1043,7 +1080,9 @@ export function estimateItemsAndEconomy(params: {
         const overlapCombatHours = Math.max(remainingMonstersHours, estimatedTotalCombatHours ?? remainingMonstersHours);
         const estExistingCombatKills = overlapCombatHours * (3600 / bestMonsterSec);
         const pMiss = Math.exp(-estExistingCombatKills / Math.max(1, expectedKillsNeeded));
-        deterministicHours += pMiss * expectedKillsNeeded * (bestMonsterSec / 3600);
+        const residualKills = pMiss * expectedKillsNeeded;
+        deterministicHours += residualKills * (bestMonsterSec / 3600);
+        if (bestMonsterId) creditMonster(bestMonsterId, residualKills);
       } else {
         const isGatheringRare = item.id === "melvorD:Circlet_of_Rhaelyx";
         const isArtisanRare = item.id === "melvorD:Jewel_of_Rhaelyx";
@@ -1116,32 +1155,52 @@ export function estimateItemsAndEconomy(params: {
       deterministicHours += bestPick.hours;
       if (bestPick.extraGp) grossGpNeeded += bestPick.extraGp;
       if (bestPick.extraSc) scNeeded += bestPick.extraSc;
-      if (bestPick.dungeonCreditId) {
-        dungeonClearsCredited[bestPick.dungeonCreditId] = (dungeonClearsCredited[bestPick.dungeonCreditId] ?? 0) + 1;
-        addDungeonClearKills(grindCredit.killsByMonster, snapshot, bestPick.dungeonCreditId, 1);
-        const clear = getDungeon(bestPick.dungeonCreditId);
-        grindCredit.earnedXp.attack += clear.xpPerClear.attack;
-        grindCredit.earnedXp.strength += clear.xpPerClear.strength;
-        grindCredit.earnedXp.defence += clear.xpPerClear.defence;
-        grindCredit.earnedXp.hitpoints += clear.xpPerClear.hitpoints;
-        grindCredit.earnedXp.ranged += clear.xpPerClear.ranged;
-        grindCredit.earnedXp.magic += clear.xpPerClear.magic;
-        grindCredit.earnedXp.prayer += clear.xpPerClear.prayer;
-        grindCredit.earnedXp.slayer += clear.xpPerClear.slayer;
-        grindCredit.foodHpUsed += clear.foodHpPerClear;
-        grindCredit.prayerPointsUsed += clear.prayerPointsPerClear;
-        grindCredit.runesUsed += clear.runesPerClear;
+    } else if (bestPick.kind === "dungeon") {
+      directDungeons.add(bestPick.dungeonId);
+    } else if (bestPick.kind === "stronghold") {
+      const { strongholdId, tier, clears } = bestPick;
+      const tiers = strongholdGroups.get(strongholdId) ?? new Map<string, number>();
+      const previous = tiers.get(tier) ?? 0;
+      if (clears > previous) {
+        deterministicHours += bestPick.hours * (clears - previous) / clears;
+        tiers.set(tier, clears);
       }
+      strongholdGroups.set(strongholdId, tiers);
+      const items = strongholdItems.get(strongholdId) ?? new Set<string>();
+      items.add(item.id);
+      strongholdItems.set(strongholdId, items);
     } else if (bestPick.kind === "chest") {
       const list = chestGroups.get(bestPick.chestId) ?? [];
       list.push(bestPick.prob);
       chestGroups.set(bestPick.chestId, list);
     } else if (bestPick.kind === "monster") {
-      const list = monsterDropGroups.get(bestPick.monsterId) ?? [];
-      list.push(bestPick.prob);
+      const list = monsterDropGroups.get(bestPick.monsterId) ?? new Map<string, number>();
+      list.set(item.id, bestPick.prob);
       monsterDropGroups.set(bestPick.monsterId, list);
     } else {
       fishingSpecialProbs.push(bestPick.prob);
+    }
+  }
+
+  for (const [id, tiers] of strongholdGroups) {
+    strongholdClearsCredited[id] = tiers.get("Superior") ?? 0;
+    const required = snapshot.strongholds?.[id]?.tierRequiredItems;
+    const selected = strongholdItems.get(id);
+    strongholdPrerequisiteClearsCredited[id] = required
+      ? [required.standard, required.augmented, required.superior].filter((ids) => {
+          const missing = ids.filter((itemId) => !snapshot.items[itemId]?.discovered);
+          return missing.length > 0 && missing.every((itemId) => selected?.has(itemId));
+        }).length
+      : 0;
+    for (const [tier, clears] of tiers) {
+      const roster = snapshot.strongholds?.[id]?.monsterIds ?? [];
+      if (tier === "Superior") {
+        const clear = getSuperiorClear(id);
+        for (const mid of roster) addKills(grindCredit.killsByMonster, mid, clears);
+        addCredit(grindCredit, clear.xpPerClear, clears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
+      } else {
+        for (const mid of roster) creditMonster(mid, clears);
+      }
     }
   }
 
@@ -1152,44 +1211,22 @@ export function estimateItemsAndEconomy(params: {
     const cc = computeCouponCollectorOpens(probs);
     const cu = resolveContainerUnit(chestId, new Set());
     if (cu.dungeonId) {
-      const clear = getDungeon(cu.dungeonId);
-      const mult = cc.expectedOpens / lootDoubleFactor;
-      dungeonClearsCredited[cu.dungeonId] = (dungeonClearsCredited[cu.dungeonId] ?? 0) + mult;
-      addDungeonClearKills(grindCredit.killsByMonster, snapshot, cu.dungeonId, mult);
-      grindCredit.earnedXp.attack += clear.xpPerClear.attack * mult;
-      grindCredit.earnedXp.strength += clear.xpPerClear.strength * mult;
-      grindCredit.earnedXp.defence += clear.xpPerClear.defence * mult;
-      grindCredit.earnedXp.hitpoints += clear.xpPerClear.hitpoints * mult;
-      grindCredit.earnedXp.ranged += clear.xpPerClear.ranged * mult;
-      grindCredit.earnedXp.magic += clear.xpPerClear.magic * mult;
-      grindCredit.earnedXp.prayer += clear.xpPerClear.prayer * mult;
-      grindCredit.earnedXp.slayer += clear.xpPerClear.slayer * mult;
-      grindCredit.foodHpUsed += clear.foodHpPerClear * mult;
-      grindCredit.prayerPointsUsed += clear.prayerPointsPerClear * mult;
-      grindCredit.runesUsed += clear.runesPerClear * mult;
-    } else if (cu.monsterId) {
-      const mf = getMonster(cu.monsterId);
-      if (mf) {
-        const killH = mf.secondsPerKill / 3600;
-        const mult = cc.expectedOpens / lootDoubleFactor;
-        const monSnap = snapshot.monsters[cu.monsterId];
-        addKills(grindCredit.killsByMonster, cu.monsterId, mult);
-        if (monSnap?.slayerAreaId) {
-          slayerAreaKillsCredited[monSnap.slayerAreaId] =
-            (slayerAreaKillsCredited[monSnap.slayerAreaId] ?? 0) + mult;
-        }
-        grindCredit.earnedXp.attack += mf.xpPerKill.attack * mult;
-        grindCredit.earnedXp.strength += mf.xpPerKill.strength * mult;
-        grindCredit.earnedXp.defence += mf.xpPerKill.defence * mult;
-        grindCredit.earnedXp.hitpoints += mf.xpPerKill.hitpoints * mult;
-        grindCredit.earnedXp.ranged += mf.xpPerKill.ranged * mult;
-        grindCredit.earnedXp.magic += mf.xpPerKill.magic * mult;
-        grindCredit.earnedXp.prayer += mf.xpPerKill.prayer * mult;
-        grindCredit.earnedXp.slayer += mf.xpPerKill.slayer * mult;
-        grindCredit.foodHpUsed += mf.foodHpPerHour * killH * mult;
-        grindCredit.prayerPointsUsed += mf.prayerPointsPerHour * killH * mult;
-        grindCredit.runesUsed += mf.runesPerHour * killH * mult;
-      }
+      // The first chest run also grants every direct reward, even with doubled loot.
+      directDungeons.delete(cu.dungeonId);
+      const hoursPerClear = getDungeon(cu.dungeonId).seconds / 3600;
+      const clears = Math.max(1, cc.expectedOpens / lootDoubleFactor);
+      creditDungeon(cu.dungeonId, clears);
+      rngParts.push({
+        expectedHours: clears * hoursPerClear,
+        p50Hours: Math.max(1, cc.p50Opens / lootDoubleFactor) * hoursPerClear,
+        p90Hours: Math.max(1, cc.p90Opens / lootDoubleFactor) * hoursPerClear,
+      });
+      continue;
+    }
+    if (cu.monster) {
+      // Acquiring the container for its contents already discovers the container itself.
+      monsterDropGroups.get(cu.monster.id)?.delete(chestId);
+      creditMonster(cu.monster.id, cc.expectedOpens * cu.monster.killsPerOpen);
     }
     rngParts.push({
       expectedHours: cc.expectedOpens * cu.hoursPerOpen,
@@ -1198,30 +1235,18 @@ export function estimateItemsAndEconomy(params: {
     });
   }
 
+  for (const id of directDungeons) {
+    deterministicHours += getDungeon(id).seconds / 3600;
+    creditDungeon(id, 1);
+  }
+
   // 4. Coupon-collector batches for monster rare drops.
-  for (const [monsterId, probs] of monsterDropGroups.entries()) {
-    const cc = computeCouponCollectorOpens(probs);
+  for (const [monsterId, drops] of monsterDropGroups) {
+    if (drops.size === 0) continue;
+    const cc = computeCouponCollectorOpens([...drops.values()]);
     const mf = getMonster(monsterId);
     const killHours = (mf?.secondsPerKill ?? 15) / 3600;
-    const monSnap = snapshot.monsters[monsterId];
-    if (monSnap?.slayerAreaId) {
-      slayerAreaKillsCredited[monSnap.slayerAreaId] =
-        (slayerAreaKillsCredited[monSnap.slayerAreaId] ?? 0) + cc.expectedOpens;
-    }
-    addKills(grindCredit.killsByMonster, monsterId, cc.expectedOpens);
-    if (mf) {
-      grindCredit.earnedXp.attack += mf.xpPerKill.attack * cc.expectedOpens;
-      grindCredit.earnedXp.strength += mf.xpPerKill.strength * cc.expectedOpens;
-      grindCredit.earnedXp.defence += mf.xpPerKill.defence * cc.expectedOpens;
-      grindCredit.earnedXp.hitpoints += mf.xpPerKill.hitpoints * cc.expectedOpens;
-      grindCredit.earnedXp.ranged += mf.xpPerKill.ranged * cc.expectedOpens;
-      grindCredit.earnedXp.magic += mf.xpPerKill.magic * cc.expectedOpens;
-      grindCredit.earnedXp.prayer += mf.xpPerKill.prayer * cc.expectedOpens;
-      grindCredit.earnedXp.slayer += mf.xpPerKill.slayer * cc.expectedOpens;
-      grindCredit.foodHpUsed += mf.foodHpPerHour * killHours * cc.expectedOpens;
-      grindCredit.prayerPointsUsed += mf.prayerPointsPerHour * killHours * cc.expectedOpens;
-      grindCredit.runesUsed += mf.runesPerHour * killHours * cc.expectedOpens;
-    }
+    creditMonster(monsterId, cc.expectedOpens, mf);
     rngParts.push({
       expectedHours: cc.expectedOpens * killHours,
       p50Hours: cc.p50Opens * killHours,
@@ -1258,6 +1283,20 @@ export function estimateItemsAndEconomy(params: {
   const netScToFarm = Math.max(0, scNeeded - Math.max(0, snapshot.slayerCoins ?? 0));
   const activeScFarmHours = netScToFarm / safeScRate;
   deterministicHours += activeScFarmHours;
+  const slayerTaskKills: Record<string, number> = {};
+  if (activeScFarmHours > 0) {
+    const taskMix = params.slayerKillsPerHour ??
+      estimateSlayerCoinsPerHour(snapshot, mods, snapshot.skills["melvorD:Slayer"]?.level ?? 1).killsPerHour;
+    for (const [id, rate] of Object.entries(taskMix)) {
+      const kills = rate * activeScFarmHours;
+      const monster = snapshot.monsters[id]!;
+      const fight = evaluateBestMonsterFight({
+        snapshot, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true,
+      });
+      slayerTaskKills[id] = kills;
+      creditMonster(id, kills, fight);
+    }
+  }
 
   const rngSum = sumRngHours(rngParts);
   return {
@@ -1274,7 +1313,10 @@ export function estimateItemsAndEconomy(params: {
       activeScFarmHours,
     },
     grindCredit,
+    slayerTaskKills,
     dungeonClearsCredited,
+    strongholdClearsCredited,
+    strongholdPrerequisiteClearsCredited,
     slayerAreaKillsCredited,
   };
 }
