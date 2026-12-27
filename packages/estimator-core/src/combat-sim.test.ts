@@ -831,7 +831,7 @@ describe("combat-sim", () => {
     expect(evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods }).coinEvents.playerDrPct).toBe(0);
   });
 
-  it("does not count a melee-vs-ranged necklace against a random enemy's lethal Magic hit", () => {
+  it("uses fractional Magic resistance for a random enemy's worst hit despite the Sapphire necklace", () => {
     const snapshot = makeCombatSnapshot();
     const mods = emptySimModifiers();
     const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
@@ -842,9 +842,22 @@ describe("combat-sim", () => {
     snapshot.combat.autoEatThresholdPct = 40;
     const monster = { ...snapshot.monsters["melvorF:Aeris"]!, attackType: "random" as const };
     const fight = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods, maxHpOverride: 1150 });
-    // 600 × 1.1 × (1 − floor(41 × 0.75) / 100) = 462, just above the 460 threshold.
-    expect(fight.enemyMaxHitAfterDr).toBe(462);
-    expect(fight.isIdleSafe).toBe(false);
+    // Magic leaves 41% × 0.75 = 30.75% DR. Only the final hit is floored.
+    expect(fight.enemyMaxHitAfterDr).toBe(415);
+    expect(fight.isIdleSafe).toBe(true); // Auto-eat at 460 HP.
+
+    const lowerHp = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods, maxHpOverride: 1035 });
+    expect(lowerHp.isIdleSafe).toBe(false); // Auto-eat at 414 HP.
+  });
+
+  it("does not apply the player's reversed damage triangle to a Magic enemy attacking melee", () => {
+    const snapshot = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = { ...base, damageReductionPct: 0 };
+    const monster = { ...snapshot.monsters["melvorF:Aeris"]!, attackType: "magic" as const };
+    const fight = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods });
+    expect(fight.enemyMaxHitAfterDr).toBe(600);
   });
 
   it("evaluates enemy specials, Dragonbreath defense, and exact Melvor damage-to-XP ratios", () => {

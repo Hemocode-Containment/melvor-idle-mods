@@ -1526,26 +1526,18 @@ export function evaluateDetailedMonsterFight(params: {
   const passiveItem = loadout.slots["melvorD:Passive"];
   const amuletMatch = amulet && STYLE_MATCHUP_NECKLACES[amulet.id];
   const passiveMatch = passiveItem && STYLE_MATCHUP_NECKLACES[passiveItem.id];
-  let incomingFactor = -1;
-  let totalDr = 0;
-  const considerStyle = (enemyStyle: CombatStyle) => {
+  const resistanceAgainst = (enemyStyle: CombatStyle) => {
     const dr = loadout.damageReductionPct +
       (amuletMatch?.style === loadout.style && amuletMatch.target === enemyStyle ? 1 : 0) +
       (passiveMatch?.style === loadout.style && passiveMatch.target === enemyStyle ? 1 : 0);
-    const effectiveDr = Math.max(0, Math.min(drCap, Math.floor(dr * resolveTriangleDr(snapshot, loadout.style, enemyStyle))));
-    const factor = resolveTriangleDamage(snapshot, enemyStyle, loadout.style) * (1 - effectiveDr / 100);
-    if (factor > incomingFactor) {
-      incomingFactor = factor;
-      totalDr = effectiveDr;
-    }
+    return dr * resolveTriangleDr(snapshot, loadout.style, enemyStyle);
   };
-  if (monster.attackType === "random") {
-    considerStyle("melee");
-    considerStyle("ranged");
-    considerStyle("magic");
-  } else {
-    considerStyle(monster.attackType);
-  }
+  const matchupDr = monster.attackType === "random"
+    ? Math.min(resistanceAgainst("melee"), resistanceAgainst("ranged"), resistanceAgainst("magic"))
+    : resistanceAgainst(monster.attackType);
+  // Only Player applies the triangle to outgoing damage. Enemy hits use fractional player resistance.
+  const totalDr = Math.max(0, Math.min(drCap, matchupDr));
+  const incomingFactor = 1 - totalDr / 100;
   // Dragonbreath reduction applies ONLY to Dragonbreath specials (up to 100% immunity with DFS + modifiers).
   const dbFactor = Math.max(0, 1 - loadout.dragonBreathReductionPct / 100);
 
@@ -1579,10 +1571,7 @@ export function evaluateDetailedMonsterFight(params: {
 
   const mSpecs = monster.specialAttacks;
   let specSkipRatio = monster.specialSummary?.playerSkipRatio ?? 0;
-  let peakRawHitAfterDb =
-    monster.specialSummary?.hasDragonbreath
-      ? (monster.specialSummary?.peakRawHit ?? monster.maxHit) * dbFactor
-      : (monster.specialSummary?.peakRawHit ?? monster.maxHit);
+  let enemyMaxHitAfterDr: number;
   let enemyTurnHealHp = monster.maxHitpoints * (monster.specialSummary?.healPerTurnPct ?? 0);
   let expectedEnemyDmgPerTurn: number;
   let enemyHitsPerTurn = monsterHitChance;
@@ -1596,8 +1585,9 @@ export function evaluateDetailedMonsterFight(params: {
     let weightedSpecDmg = 0;
     let weightedSpecHits = 0;
     let weightedSpecFirstHits = 0;
-    peakRawHitAfterDb = monster.maxHit;
-    let anyStun = false;
+    // A stun can precede any strike, regardless of the order of the special attack list.
+    const stunMult = mSpecs.some((sp) => sp.chance > 0 && sp.stunChance > 0) ? 1.3 : 1;
+    enemyMaxHitAfterDr = Math.floor(monster.maxHit * stunMult * incomingFactor);
     for (const sp of mSpecs) {
       const prob = Math.min(sp.chance / 100, Math.max(0, 1 - totalChance));
       if (prob <= 0) continue;
@@ -1605,7 +1595,6 @@ export function evaluateDetailedMonsterFight(params: {
       const specDb = sp.isDragonbreath ? dbFactor : 1;
       const stunP = sp.stunChance / 100;
       if (stunP > 0) {
-        anyStun = true;
         skipSum += prob * stunP * Math.max(1, sp.stunTurns) * 0.65;
       }
       if (sp.healPct > 0) healHpSum += prob * monster.maxHitpoints * (sp.healPct / 100);
@@ -1634,12 +1623,10 @@ export function evaluateDetailedMonsterFight(params: {
           hitMax = monster.maxHit * (d.maxPct / 100);
           hitAvg = d.roll ? monster.maxHit * ((d.minPct + d.maxPct) / 200) : hitMax;
         }
-        if (i < 2) turnPeak += hitMax * specDb;
+        if (i < 2) turnPeak += Math.floor(hitMax * stunMult * specDb * incomingFactor);
         specAvgDmg += hitAvg * specDb;
       }
-      // Worst-case +30% damage multiplier while stunned for idle safety.
-      const stunMult = anyStun ? 1.3 : 1;
-      peakRawHitAfterDb = Math.max(peakRawHitAfterDb, Math.ceil(turnPeak * stunMult));
+      enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, turnPeak);
       const expectedActualDmg = prob * effHitP * specAvgDmg * incomingFactor;
       weightedSpecDmg += prob * effHitP * specAvgDmg;
       if (sp.lifestealPct > 0) {
@@ -1655,6 +1642,7 @@ export function evaluateDetailedMonsterFight(params: {
   } else {
     const enemySpecMult = monster.specialSummary?.expectedDamageMultiplier ?? 1;
     const specDb = monster.specialSummary?.hasDragonbreath ? dbFactor : 1;
+    enemyMaxHitAfterDr = Math.floor((monster.specialSummary?.peakRawHit ?? monster.maxHit) * specDb * incomingFactor);
     expectedEnemyDmgPerTurn = monster.maxHit * 0.5 * enemySpecMult * monsterHitChance * specDb;
   }
 
@@ -1680,7 +1668,6 @@ export function evaluateDetailedMonsterFight(params: {
   const activeCombatSec = monster.maxHitpoints / netDps;
   const secondsPerKill = activeCombatSec + respawnSec;
 
-  const enemyMaxHitAfterDr = Math.ceil(peakRawHitAfterDb * incomingFactor);
   const autoEatThresholdHp = (maxHp * Math.min(100, autoEatPct)) / 100;
   const isIdleSafe = autoEatPct > 0 && enemyMaxHitAfterDr <= autoEatThresholdHp;
 

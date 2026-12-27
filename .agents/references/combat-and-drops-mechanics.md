@@ -9,10 +9,10 @@ Read this file when simulating combat TTK, idle-safety thresholds, Slayer/Dungeo
   - If target has `protection !== 0`: `100 - protection`%.
   - Else if `accuracy < targetEvasion`: `(0.5 * accuracy / targetEvasion) * 100`%.
   - Else: `(1 - 0.5 * targetEvasion / accuracy) * 100`%.
-- **Combat Triangle (`applyTriangleToDamage`)**: scales damage by `combatTriangle.damageModifier[attackerType][targetType]` (Normal vs Hardcore triangle multipliers).
+- **Combat Triangle (`Player.applyTriangleToDamage`, `Player.modifyResistance`)**: only player attacks use `damageModifier[playerType][enemyType]`. For enemy attacks, multiply player resistance by `reductionModifier[playerType][enemyType]`, clamp to the damage type's cap, and keep fractional resistance until `Character.modifyAttackDamage` rounds each final hit down.
 - **Idle-Safe Auto-Eat Threshold (`Player`)**:
   - `autoEatThreshold = maxHitpoints * Math.min(100, autoEatThreshold%) / 100` (`20%` / `30%` / `40%` for Auto-Eat I / II / III).
-  - Sustained idle safety requires `enemyMaxHit * (1 - DR / 100) <= autoEatThreshold` (accounting for enemy stun/sleep/freeze damage multipliers and bleed/burn DoT).
+  - Sustained idle safety requires `floor(enemyMaxHit * (1 - DR / 100)) <= autoEatThreshold` (accounting for enemy stun/sleep/freeze damage multipliers and bleed/burn DoT).
   - Gatekeeper clears (`Into_the_Mist`, `Impending_Darkness`, initial God Dungeon unlocks) can be flagged as manual/active clears when below idle-safe DR.
 
 ## Slayer, Dungeons & Strongholds
