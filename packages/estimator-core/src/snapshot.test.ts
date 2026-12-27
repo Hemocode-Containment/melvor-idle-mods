@@ -6,6 +6,29 @@ import {
 } from "./snapshot.ts";
 
 describe("snapshot", () => {
+  it("asks the live game for realm-scoped skill modifiers", () => {
+    class ModifierQuery {
+      constructor(public scope: { realm?: unknown }) {}
+    }
+    const skill = {
+      id: "melvorD:Mining",
+      namespace: "melvorD",
+      name: "Mining",
+      level: 99,
+      xp: 13_034_431,
+      modQuery: new ModifierQuery({}),
+      actions: { allObjects: [] },
+    };
+    const snap = captureCompletionSnapshot({
+      defaultRealm: { id: "melvorD:Melvor" },
+      skills: { allObjects: [skill] },
+      modifiers: {
+        getValue: (id: string, query: ModifierQuery) => (id === "melvorD:flatSkillInterval" && query.scope.realm ? -200 : 0),
+      },
+    } as unknown as Game);
+    expect(snap.skills["melvorD:Mining"]?.flatIntervalModMs).toBe(-200);
+  });
+
   it("extracts Base Game skills, items, monsters, pets, and flags while ignoring expansion entries", () => {
     const mockMap = (entries: Array<[string, number]>) => ({
       getCompValue: (ns: string) =>

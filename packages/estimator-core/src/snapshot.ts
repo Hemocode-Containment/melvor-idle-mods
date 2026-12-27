@@ -239,7 +239,18 @@ function querySkillMod(gameObj: Game, key: string, skill: AnySkill): number {
     const mods = gameObj.modifiers as unknown as {
       getValue?: (id: string, query: unknown) => number;
     };
-    const q = (skill as unknown as { modQuery?: unknown }).modQuery;
+    // A class instance in game, a plain object in the web adapter (despite the typed class).
+    let q: object | undefined = "modQuery" in skill && typeof skill.modQuery === "object" && skill.modQuery !== null
+      ? skill.modQuery
+      : undefined;
+    // The live game's skill query names no realm, which hides realm-scoped mastery pool and Astrology
+    // bonuses. The web adapter's plain query already names one.
+    const realm = "defaultRealm" in gameObj ? gameObj.defaultRealm : undefined;
+    if (realm && q && q.constructor !== Object) {
+      // Same class the game builds action queries with: `new ModifierQuery({ skill, realm })`.
+      const Query = q.constructor as new (scope: { skill: AnySkill; realm: unknown }) => object;
+      q = new Query({ skill, realm });
+    }
     if (typeof mods?.getValue === "function" && q !== undefined) {
       return num(mods.getValue(key, q));
     }
