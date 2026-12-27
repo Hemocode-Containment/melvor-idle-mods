@@ -17,7 +17,7 @@ The Vite configuration in `packages/web/vite.config.ts` uses `base: "./"`, bundl
 
 Automated verification and deployment are split across two workflows:
 
-- `.github/workflows/ci.yml` runs on pushes, pull requests, and merge groups, executing `npm ci`, `npm run typecheck`, `npm test`, `npm run build:web`, and a bundle audit verifying `dist/index.html`, a content-hashed minified catalog (`dist/assets/catalog-*.json`), no unhashed `dist/catalog.json`, and zero `node:*` imports.
+- `.github/workflows/ci.yml` runs on pushes, pull requests, and merge groups. After `npm ci`, it runs `npm run ci` to type-check, run tests, build and audit the web app, and build the separate checkpoint capture bundle. The checkpoint bundle is not deployed to Pages.
 - `.github/workflows/pages.yml` runs on pushes to `main` and manual `workflow_dispatch`, builds and audits `packages/web/dist`, and deploys it through `actions/deploy-pages`.
 - Enable **Settings -> Pages -> Build and deployment -> Source: GitHub Actions** once in the repository settings so the `deploy` job can publish.
 

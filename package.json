@@ -14,7 +14,8 @@
     "test:watch": "vitest",
     "build:web": "npm run -w @melvor-idle-mods/web build",
     "audit:web": "node packages/web/scripts/audit-bundle.mjs",
-    "ci": "npm run typecheck && npm test && npm run build:web && npm run audit:web"
+    "checkpoint:replay": "node packages/web/scripts/replay-checkpoint.mjs",
+    "ci": "npm run typecheck && npm test && npm run build:web && npm run audit:web && npm run -w @melvor-idle-mods/web build:checkpoints"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

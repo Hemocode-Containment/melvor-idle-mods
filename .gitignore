@@ -1,6 +1,7 @@
 node_modules/
 dist/
 dist-catalog-capture/
+packages/web/dist-checkpoints/
 .shared-ci/
 coverage/
 .DS_Store

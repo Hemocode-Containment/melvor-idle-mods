@@ -11,6 +11,10 @@ Store static Melvor Idle v1.3.1 game mechanics, item/skill rules, and progressio
 3. **Wiki-to-reference capture**: Whenever a task requires looking up Melvor Idle v1.3.1 facts from the wiki that are missing locally, query the wiki as needed and record the concise, verified facts under `.agents/references/`.
 4. **Granularity & normalization**: Keep reference files small and single-purpose. If a file grows large or spans multiple distinct mechanics, break it out and normalize it into narrower topic files, and keep [INDEX.md](.agents/references/INDEX.md) updated as the canonical lookup map.
 
+## Simulation Accuracy
+
+Fix every bug or gap in the simulation as soon as you find it, even when it is unrelated to the current task. Do not defer it or only report it. Keep an unrelated fix in its own commit.
+
 ## Testing Standards
 
 1. Every unit test and hook must finish in under 1 minute (`testTimeout: 60_000` and `hookTimeout: 60_000` in [vitest.config.ts](vitest.config.ts)).
