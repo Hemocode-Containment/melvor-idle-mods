@@ -229,7 +229,7 @@ const VIRTUAL_LOADOUT_CACHE = new WeakMap<CompletionSnapshot, Map<string, Virtua
 const BEST_FIGHT_CACHE = new WeakMap<CompletionSnapshot, Map<string, DetailedMonsterFightResult>>();
 const DUNGEON_CLEAR_CACHE = new WeakMap<CompletionSnapshot, Map<string, DungeonClearResult>>();
 
-function emptyPassive(): PassiveCombatModifiers {
+export function emptyPassive(): PassiveCombatModifiers {
   return {
     accuracyPct: 0,
     meleeAccuracyPct: 0,
@@ -2485,7 +2485,14 @@ export function estimateSlayerCoinsPerHour(
     const scPerKill =
       ((m.maxHitpoints / numberMultiplier) * unlockedCat.currencyPercent) / 10 +
       flatStyleSc * m.combatLevel;
-    totalScHr += kph * scPerKill * scMult;
+    // Effects that pay Slayer Coins during the fight take global currency bonuses, not the task-reward one.
+    const normHp = m.maxHitpoints / numberMultiplier;
+    const effectSc =
+      (fight.coinEvents.lifestealHealing * (passive.slayerCoinLifestealPct ?? 0)) / 100 +
+      (fight.style === "magic" ? (normHp * (passive.slayerCoinMagicTaskDamagePct ?? 0)) / 100 : 0) +
+      fight.coinEvents.hits * (passive.slayerCoinPerTaskHitPerResistance ?? 0) * m.damageReductionPct;
+    const effectMult = 1 + (snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct) / 100;
+    totalScHr += kph * (scPerKill * scMult + effectSc * effectMult);
     totalSlayerXpHr += kph * fight.xpPerKill.slayer;
     totalCombatXpHr += kph * (fight.xpPerKill.attack + fight.xpPerKill.strength + fight.xpPerKill.defence + fight.xpPerKill.ranged + fight.xpPerKill.magic);
     totalHpXpHr += kph * fight.xpPerKill.hitpoints;

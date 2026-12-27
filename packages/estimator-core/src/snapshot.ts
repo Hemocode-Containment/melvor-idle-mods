@@ -274,21 +274,23 @@ function baseIntervalForLive(act: Record<string, unknown>, fallbackSkillBase = 0
   return Math.max(0, own > 0 ? own : fallbackSkillBase);
 }
 
+/** A currency query also scoped to Normal damage (all base-game monsters), for resistance-based payouts. */
+function normalResistanceQuery(gameObj: Game, currency: unknown, currencyQuery: object): object {
+  const queryClass = currencyQuery.constructor;
+  if (queryClass === Object || !("damageTypes" in gameObj)) return { ...currencyQuery, damageTypeId: "melvorD:Normal" };
+  const damageTypes = gameObj.damageTypes as { getObjectByID?: (id: string) => unknown };
+  // Same class the game builds its own scoped queries with.
+  const Query = queryClass as new (scope: { currency: unknown; damageType: unknown }) => object;
+  return new Query({ currency, damageType: damageTypes.getObjectByID?.("melvorD:Normal") });
+}
+
 /** Live combat GP modifiers, beyond the global GP% share. */
 function readCombatGpBonuses(gameObj: Game): CombatGpBonuses {
   const gp = gameObj.gp as unknown as { modQuery?: unknown } | undefined;
   const mods = gameObj.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
   const currencyQuery = gp?.modQuery;
   if (!currencyQuery || typeof mods?.getValue !== "function") return {};
-  // Resistance-based payouts are also scoped by damage type; base-game monsters use Normal damage.
-  let resistanceQuery: unknown = { ...(currencyQuery as object), damageTypeId: "melvorD:Normal" };
-  const queryClass = (currencyQuery as object).constructor;
-  if (queryClass !== Object && "damageTypes" in gameObj) {
-    const damageTypes = gameObj.damageTypes as { getObjectByID?: (id: string) => unknown };
-    // Same class the game builds its own scoped queries with.
-    const Query = queryClass as new (scope: { currency: unknown; damageType: unknown }) => object;
-    resistanceQuery = new Query({ currency: gp, damageType: damageTypes.getObjectByID?.("melvorD:Normal") });
-  }
+  const resistanceQuery = normalResistanceQuery(gameObj, gp, currencyQuery as object);
   const read = (id: string, q: unknown = currencyQuery): number => num(safeCall(() => mods.getValue!(id, q), 0), 0);
   return {
     combatGainPct: read("melvorD:currencyGainFromCombat"),
@@ -3426,7 +3428,18 @@ function computePassiveCombatModifiers(
     ? gVal("melvorD:damageDealtToMonstersInArea", slayerAreaQuery)
     : readModifierNumber(gameObj.modifiers, "damageDealtToMonstersInArea");
 
+  const scResistanceQuery = scQuery
+    ? normalResistanceQuery(gameObj, gameObj.slayerCoins, scQuery as object)
+    : undefined;
+
   return {
+    ...(scQuery
+      ? {
+          slayerCoinLifestealPct: gVal("melvorD:currencyGainFromLifesteal", scQuery),
+          slayerCoinMagicTaskDamagePct: gVal("melvorD:currencyGainPerMagicDamageDealtOnSlayerTask", scQuery),
+          slayerCoinPerTaskHitPerResistance: gVal("melvorD:flatCurrencyGainOnHitOnSlayerTask", scResistanceQuery),
+        }
+      : {}),
     accuracyPct: sub("melvorD:accuracyRating", "accuracyRating"),
     meleeAccuracyPct: sub("melvorD:meleeAccuracyRating", "meleeAccuracyRating"),
     rangedAccuracyPct: sub("melvorD:rangedAccuracyRating", "rangedAccuracyRating"),

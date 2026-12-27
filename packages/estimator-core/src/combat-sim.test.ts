@@ -11,7 +11,7 @@ import {
   simulateCombatCompletion,
 } from "./combat-sim.ts";
 import { xpForLevel, xpRemaining } from "./rates.ts";
-import { monsterCoinGp } from "./combat-sim.ts";
+import { emptyPassive, monsterCoinGp } from "./combat-sim.ts";
 import type { CombatGpBonuses } from "./types.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import { captureCompletionSnapshot } from "./snapshot.ts";
@@ -549,6 +549,22 @@ describe("combat-sim", () => {
     expect(gp({ slayerDropGainPct: 50 }, "kills", 1)).toBe(250);
     expect(gp({}, "kills", 0, "melvorF:Dragon|melvorF:GolbinThief")).toBeCloseTo(200 * (1 + 1 / 6));
   });
+  it("adds Slayer Coins paid by damage on a task to the task coin rate", () => {
+    const rate = (slayerCoinMagicTaskDamagePct: number, slayerCoinPerTaskHitPerResistance = 0) => {
+      const snap = makeCombatSnapshot();
+      snap.monsters["melvorF:Aeris"] = { ...snap.monsters["melvorF:Aeris"]!, damageReductionPct: 10 };
+      snap.combatCatalog!.slayerCategories = [
+        { id: "melvorF:SlayerEasy", name: "Easy", levelReq: 1, currencyPercent: 10, monsterIds: ["melvorF:Aeris"] },
+      ];
+      snap.globalModifiers = { ...snap.globalModifiers, currencyGainPct: 0 };
+      snap.combat.passiveModifiers = { ...emptyPassive(), slayerCoinMagicTaskDamagePct, slayerCoinPerTaskHitPerResistance };
+      return estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99).slayerCoinsPerHour;
+    };
+    expect(rate(0, 1)).toBeGreaterThan(rate(0));
+    // Magic-only: the best fight here is melee, so the Magic effect adds nothing.
+    expect(rate(40)).toBe(rate(0));
+  });
+
   it("picks best owned per-style loadouts even when active set wears skilling gear, and enforces 1H swap for Mirror Shield / Dragonfire Shield", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();

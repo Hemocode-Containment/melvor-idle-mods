@@ -384,6 +384,12 @@ export interface PassiveCombatModifiers {
   flatSlayerTaskCurrencyMelee: number;
   flatSlayerTaskCurrencyRanged: number;
   flatSlayerTaskCurrencyMagic: number;
+  /** Slayer Coins paid as a percentage of lifesteal healing. */
+  slayerCoinLifestealPct?: number;
+  /** Slayer Coins paid as a percentage of Magic damage on a task. */
+  slayerCoinMagicTaskDamagePct?: number;
+  /** Slayer Coins per task hit, per 1% of the monster's damage reduction. */
+  slayerCoinPerTaskHitPerResistance?: number;
   slayerAreaNegation: number;
   hasSlayerBypass: boolean;
   damageDealtToBossesPct?: number;
