@@ -264,6 +264,8 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
   for (const [shopId, count] of Object.entries(purchases)) {
     if (!count) continue;
     const entry = (catalog.data.shopCatalog ?? []).find((s) => s.id === shopId);
+    // Modifiers of purchases that grant items are those items' own: they apply only when equipped.
+    if (entry?.containsItemIds?.length) continue;
     addEffects(out, `shop:${shopId}`, entry?.modifiers, count);
   }
 

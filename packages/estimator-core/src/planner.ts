@@ -432,10 +432,12 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
 
   const thievingCurrencyGpByActionId = new Map<string, number>();
   for (const act of snapshot.skills["melvorD:Thieving"]?.masteryActions ?? []) {
-    thievingCurrencyGpByActionId.set(
-      act.id,
-      act.maxCurrencyGp !== undefined ? act.maxCurrencyGp * 0.5 : thievingGpFallbackGp(act.levelReq)
-    );
+    // What a GP% bonus multiplies: the roll (raised by any minimum-roll bonus) plus flat GP.
+    const rolledGp =
+      act.maxCurrencyGp !== undefined
+        ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
+        : thievingGpFallbackGp(act.levelReq);
+    thievingCurrencyGpByActionId.set(act.id, rolledGp + (act.thievingFlatGp ?? 0));
   }
 
   const surplusActionMeta = new Map<
@@ -584,7 +586,7 @@ function computePassiveDoublingCredits(params: {
       if (step.actionsCount <= 0) continue;
       if (mods.thievingGpGainPct > 0) {
         const baseNpcGp = idx.thievingCurrencyGpByActionId.get(step.actionId) ?? 500;
-        passiveGpEarned += step.actionsCount * baseNpcGp * thievDbl * (mods.thievingGpGainPct / 100);
+        passiveGpEarned += step.actionsCount * baseNpcGp * (mods.thievingGpGainPct / 100);
       }
       const npcProfile = idx.thievingByNpcName.get(step.actionName);
       if (!npcProfile) continue;
@@ -1405,7 +1407,18 @@ export function createCompletionPlanJob(
 
   const gpEco = baseline.reuseContext.gpEconomy;
   const scEco = baseline.reuseContext.scEconomy;
+  const ownedGp = estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "owned" });
   const economySummary: EconomyEstimateSummary = {
+    ...(ownedGp.activeGpPerHour > 0
+      ? {
+          currentGpMethod: {
+            name: ownedGp.bestMethodName,
+            gpPerHour: ownedGp.activeGpPerHour,
+            setup: ownedGp.bestMethodSetup,
+          },
+        }
+      : {}),
+    ...(gpEco.townHallAdvice ? { townHallAdvice: gpEco.townHallAdvice } : {}),
     currentGp: snapshot.gp,
     totalGpNeeded: gpEco.totalGpNeeded,
     gpDeficit: gpEco.netGpToFarm,

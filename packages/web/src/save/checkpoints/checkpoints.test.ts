@@ -190,6 +190,8 @@ describe("real save checkpoints", () => {
       ).toEqual({ "melvorD:Hitpoints": 10 });
       expect(bankEntries).toEqual([]);
       expect(snapshot.combat.passiveSlotUnlocked).toBe(false);
+      expect(economy?.townHallAdvice?.status).toBe("locked");
+      expect(economy?.townHallAdvice?.builtHalls).toBe(0);
       expect(bankAdvice.nextShopSlot.hoursEstimate).toBeGreaterThan(0);
     } else if (id === "economy") {
       expect(
@@ -204,6 +206,10 @@ describe("real save checkpoints", () => {
       expect(snapshot.items["melvorD:Lobster"]).toMatchObject({ bankQty: 500, discovered: true });
       expect(snapshot.townshipPopulation).toBe(126_035);
       expect(snapshot.townHallCount).toBe(0);
+      const townHall = economy?.townHallAdvice;
+      expect(townHall?.builtHalls).toBe(0);
+      expect(townHall?.gpPerHourPerHall).toBeGreaterThan(0);
+      expect(["build", "save", "covered"]).toContain(townHall?.status);
     } else {
       expect(
         Object.fromEntries(

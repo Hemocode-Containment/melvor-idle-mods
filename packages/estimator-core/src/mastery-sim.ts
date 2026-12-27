@@ -387,7 +387,7 @@ export function computeItemUnitHours(
   gpPerHourOverride?: number
 ): Map<string, number> {
   const map = new Map<string, number>();
-  const gpPerHour = Math.max(1, gpPerHourOverride ?? GP_PER_HOUR * (1 + snapshot.globalModifiers.currencyGainPct / 100));
+  const gpPerHour = Math.max(1, gpPerHourOverride ?? GP_PER_HOUR);
   const farmYield = 1 + Math.max(0, mods.farmingYieldBonusPct) / 100;
   const setMin = (id: string, h: number): void => {
     if (!Number.isFinite(h) || h <= 0) return;

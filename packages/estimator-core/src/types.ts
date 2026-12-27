@@ -94,6 +94,10 @@ export interface MasteryActionSnapshot {
   /** Live Thieving max currency GP & expected loot GP per pickpocket. */
   maxCurrencyGp?: number;
   expectedLootGp?: number;
+  /** Live Thieving-only GP% (on top of global GP%), flat GP and minimum-roll % for this NPC. */
+  thievingGpGainPct?: number;
+  thievingFlatGp?: number;
+  thievingMinGpPct?: number;
   /** Mining rock gives gems. */
   giveGems?: boolean;
   /** Cooking food base healing (unscaled). */
@@ -692,6 +696,8 @@ export interface CompletionSnapshot {
   unlockedSummoningSynergies?: string[];
   /** Sorted `familiarA|familiarB` key of the synergy equipped right now (already baked into live modifiers). */
   activeSummoningSynergyKey?: string;
+  /** The Leprechaun familiar is in the active equipment set. */
+  leprechaunEquipped?: boolean;
   activePotions?: Record<string, { itemId: string; charges: number }>;
   fishingSecretAreaUnlocked?: boolean;
   townshipTasksCompleted: number;
@@ -858,7 +864,19 @@ export interface CombatEstimateSummary {
   upkeepHours: number;
 }
 
+export interface TownHallAdvice {
+  status: "build" | "save" | "covered" | "locked" | "complete" | "unknown";
+  builtHalls: number;
+  maxHalls: number;
+  hallCostGp: number;
+  gpPerHourPerHall?: number;
+  paybackHours?: number; // hallCostGp / gpPerHourPerHall
+  earningHours: number; // estimatedActiveRunHours * 0.55
+}
+
 export interface EconomyEstimateSummary {
+  currentGpMethod?: { name: string; gpPerHour: number; setup: string[] };
+  townHallAdvice?: TownHallAdvice;
   currentGp: number;
   totalGpNeeded: number;
   gpDeficit: number;

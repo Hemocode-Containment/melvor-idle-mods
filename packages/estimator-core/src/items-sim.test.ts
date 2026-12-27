@@ -265,13 +265,18 @@ describe("items-sim", () => {
   it("derives dynamic GP/hr from progression methods and Township passive Town Halls", () => {
     const early = makeSnapshot({}, { gp: 1_000_000 });
     early.skills = { "melvorD:Mining": makeSkill("melvorD:Mining", "Mining", 40, 40_000) };
-    const earlyGp = estimateDynamicGpEconomy({ snapshot: early, mods: emptySimModifiers() });
+    const earlyGp = estimateDynamicGpEconomy({
+      snapshot: early,
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+    });
 
     const late = makeSnapshot({}, { gp: 1_000_000, townshipGpPerHour: 2_500_000 });
     const lateGp = estimateDynamicGpEconomy({
       snapshot: late,
       mods: emptySimModifiers(),
       estimatedActiveRunHours: 100,
+      progressionMode: "milestone",
     });
 
     expect(lateGp.activeGpPerHour).toBeGreaterThan(earlyGp.activeGpPerHour);
@@ -546,5 +551,200 @@ describe("items-sim", () => {
     });
     expect(economy.bestMethodName).toContain("Fishing (Uncooked Fish)");
     expect(economy.bestMethodName).not.toContain("Pig+Octopus");
+  });
+
+  const npc = (name: string, levelReq: number, maxCurrencyGp: number) => ({
+    id: `melvorD:${name}`,
+    name,
+    levelReq,
+    masteryLevel: 1,
+    masteryXp: 0,
+    baseIntervalMs: 3000,
+    baseXp: 10,
+    perception: 100,
+    maxCurrencyGp,
+    inputs: [],
+    productQty: 1,
+  });
+
+  it("limits owned Thieving advice to NPCs the save can reach now", () => {
+    const snap = makeSnapshot({});
+    snap.skills = {
+      "melvorD:Thieving": {
+        ...makeSkill("melvorD:Thieving", "Thieving", 77, 1_500_000),
+        masteryActions: [npc("Near", 75, 500), npc("Far", 85, 50_000)],
+      },
+    };
+    const owned = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
+    const milestone = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+    });
+    expect(owned.bestMethodName).toBe("Thieving (Near)");
+    expect(milestone.bestMethodName).toBe("Thieving (Far)");
+  });
+
+  it("requires Summoning levels for both familiars before advising a synergy", () => {
+    const familiar = (name: string, levelReq: number) => ({
+      ...npc(name, levelReq, 0),
+      id: `melvorF:${name}`,
+      productId: `melvorF:${name}`,
+      productQty: 25,
+    });
+    const snap = makeSnapshot({});
+    snap.skills = {
+      "melvorD:Thieving": {
+        ...makeSkill("melvorD:Thieving", "Thieving", 99, 13_034_431),
+        masteryActions: [{ ...npc("Knight", 75, 1200), expectedLootGp: 1000 }],
+      },
+      "melvorD:Summoning": {
+        ...makeSkill("melvorD:Summoning", "Summoning", 80, 2_000_000),
+        masteryActions: [familiar("Leprechaun", 80), familiar("Monkey", 40)],
+      },
+    };
+    snap.unlockedSummoningSynergies = ["melvorF:Leprechaun|melvorF:Monkey"];
+    const met = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
+    expect(met.bestMethodName).toBe("Thieving (Knight, Leprechaun+Monkey)");
+    expect(met.bestMethodSetup).toEqual(["Craft and equip Leprechaun and Monkey tablets"]);
+
+    snap.skills["melvorD:Summoning"]!.level = 79;
+    const short = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
+    expect(short.bestMethodName).toBe("Thieving (Knight)");
+    expect(short.bestMethodSetup).toEqual([]);
+  });
+
+  it("keeps global GP and doubling off the Leprechaun+Monkey auto-sale", () => {
+    const rate = (expectedLootGp: number, boosted: boolean) => {
+      const snap = makeSnapshot({});
+      snap.skills = {
+        "melvorD:Thieving": {
+          ...makeSkill("melvorD:Thieving", "Thieving", 99, 13_034_431),
+          doublingPct: boosted ? 100 : 0,
+          masteryActions: [{ ...npc("Knight", 75, 1200), expectedLootGp }],
+        },
+      };
+      snap.globalModifiers.currencyGainPct = boosted ? 50 : 0;
+      snap.unlockedSummoningSynergies = ["melvorF:Leprechaun|melvorF:Monkey"];
+      const eco = estimateDynamicGpEconomy({
+        snapshot: snap,
+        mods: emptySimModifiers(),
+        progressionMode: "milestone",
+      });
+      expect(eco.bestMethodName).toContain("Leprechaun+Monkey");
+      return eco.activeGpPerHour;
+    };
+    // Extra loot value only reaches GP through the sale.
+    expect(rate(2000, true) - rate(1000, true)).toBeCloseTo(rate(2000, false) - rate(1000, false), 3);
+  });
+
+  it("keeps global GP off item sales and item doubling off pickpocketed GP", () => {
+    const rate = (skillId: string, snap: CompletionSnapshot, gainPct: number, doublingPct: number) => {
+      snap.globalModifiers.currencyGainPct = gainPct;
+      snap.skills[skillId]!.doublingPct = doublingPct;
+      return estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() }).activeGpPerHour;
+    };
+    const fishing = makeSnapshot({ "melvorD:Fish": { ...makeItem("melvorD:Fish"), sellsForGp: 100 } });
+    fishing.skills = {
+      "melvorD:Fishing": {
+        ...makeSkill("melvorD:Fishing", "Fishing", 99, 13_034_431),
+        masteryActions: [{ ...npc("Fish", 1, 0), productId: "melvorD:Fish" }],
+      },
+    };
+    expect(rate("melvorD:Fishing", fishing, 50, 0)).toBeCloseTo(rate("melvorD:Fishing", fishing, 0, 0));
+
+    const thieving = makeSnapshot({});
+    thieving.skills = {
+      "melvorD:Thieving": {
+        ...makeSkill("melvorD:Thieving", "Thieving", 99, 13_034_431),
+        masteryActions: [npc("Man", 1, 1000)],
+      },
+    };
+    const plain = rate("melvorD:Thieving", thieving, 0, 0);
+    expect(rate("melvorD:Thieving", thieving, 0, 100)).toBeCloseTo(plain);
+    expect(rate("melvorD:Thieving", thieving, 50, 0)).toBeCloseTo(plain * 1.5);
+  });
+
+  it("applies an NPC's flat, minimum-roll and percentage Thieving GP bonuses", () => {
+    const rate = (bonuses: { thievingFlatGp?: number; thievingMinGpPct?: number; thievingGpGainPct?: number }) => {
+      const snap = makeSnapshot({});
+      snap.skills = {
+        "melvorD:Thieving": {
+          ...makeSkill("melvorD:Thieving", "Thieving", 99, 13_034_431),
+          masteryActions: [{ ...npc("Man", 1, 1000), ...bonuses }],
+        },
+      };
+      return estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() }).activeGpPerHour;
+    };
+    // Mean 500 unaided; (600 rolled + 100 flat) * 1.5 with all three.
+    expect(rate({ thievingMinGpPct: 20, thievingFlatGp: 100, thievingGpGainPct: 50 })).toBeCloseTo(rate({}) * 2.1);
+  });
+
+  it("values Leprechaun+Devil by its expected GP and item outcomes", () => {
+    const snap = makeSnapshot({});
+    snap.skills = {
+      "melvorD:Thieving": {
+        ...makeSkill("melvorD:Thieving", "Thieving", 99, 13_034_431),
+        masteryActions: [{ ...npc("Knight", 75, 1000), expectedLootGp: 1000 }],
+      },
+    };
+    const run = () =>
+      estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers(), progressionMode: "milestone" });
+    const plain = run();
+    snap.unlockedSummoningSynergies = ["melvorF:Devil|melvorF:Leprechaun"];
+    const devil = run();
+    expect(devil.bestMethodName).toContain("Leprechaun+Devil");
+    // (500 + 50) * 1.35 + 1000 * 1.9, less 180 GP of tablet shards, against 500 + 1000 unaided
+    // and 0.00008 h of tablet crafting per success.
+    const hours = 1500 / plain.activeGpPerHour;
+    expect(devil.activeGpPerHour).toBeCloseTo((550 * 1.35 + 1900 - 180) / (hours + 0.00008), 0);
+  });
+
+  it("invents no owned GP method when the save has no mastery actions", () => {
+    const eco = estimateDynamicGpEconomy({ snapshot: makeSnapshot({}), mods: emptySimModifiers() });
+    expect(eco.activeGpPerHour).toBe(0);
+    expect(eco.bestMethodName).toBe("");
+  });
+
+  it("classifies Town Hall advice with the Cape projection's payback test", () => {
+    const advise = (overrides: Partial<CompletionSnapshot>, totalGpNeeded = 300_000_000) => {
+      const snap = makeSnapshot({}, overrides);
+      snap.skills["melvorD:Township"] = makeSkill("melvorD:Township", "Township", 99, 13_034_431);
+      snap.townshipCatalog = { townHallMaxUpgrades: 8, townHallGpCost: 100_000_000, incompleteTasksCount: 0 };
+      return estimateDynamicGpEconomy({
+        snapshot: snap,
+        mods: emptySimModifiers(),
+        totalGpNeeded,
+        estimatedActiveRunHours: 600,
+        progressionMode: "milestone",
+      }).townHallAdvice!;
+    };
+    const build = advise({ townshipPopulation: 350_000 });
+    expect(build.status).toBe("build");
+    expect(build.gpPerHourPerHall).toBeCloseTo(525_000);
+    expect(build.paybackHours).toBeCloseTo(190.5, 1);
+    const save = advise({ townshipPopulation: 40_000 });
+    expect(save.status).toBe("save");
+    expect(save.gpPerHourPerHall).toBeCloseTo(60_000);
+    expect(save.paybackHours).toBeCloseTo(1666.7, 1);
+    expect(advise({ townshipPopulation: 39_999 }).status).toBe("locked");
+    expect(advise({ townshipPopulation: 350_000, townHallCount: 8 }).status).toBe("complete");
+    expect(advise({ townshipPopulation: 350_000 }, 0).status).toBe("covered");
+    const unknown = advise({});
+    expect(unknown.status).toBe("unknown");
+    expect(unknown.gpPerHourPerHall).toBeUndefined();
+    // A live rate with no built hall would only yield the invented fallback.
+    expect(advise({ townshipGpPerHour: 1_000 }).status).toBe("unknown");
+  });
+
+  it("does not apply global GP modifiers to Township tax income", () => {
+    const snap = makeSnapshot({}, { townshipGpPerHour: 1_000_000 });
+    snap.globalModifiers.currencyGainPct = 50;
+    const eco = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      progressionMode: "milestone",
+    });
+    expect(eco.townshipPassiveGpPerHour).toBe(1_000_000);
   });
 });

@@ -24,6 +24,7 @@ export type {
   NavTarget,
   SkillMasteryPlan,
   SimulationFidelity,
+  TownHallAdvice,
   UnlockRecommendation,
   UnlockRoadmapStep,
 } from "./types.ts";
