@@ -3443,6 +3443,7 @@ function computePassiveCombatModifiers(
   return {
     ...(scQuery
       ? {
+          slayerCoinGainPct: gVal("melvorD:currencyGain", scQuery),
           slayerCoinLifestealPct: gVal("melvorD:currencyGainFromLifesteal", scQuery),
           slayerCoinMagicTaskDamagePct: gVal("melvorD:currencyGainPerMagicDamageDealtOnSlayerTask", scQuery),
           slayerCoinPerTaskHitPerResistance: gVal("melvorD:flatCurrencyGainOnHitOnSlayerTask", scResistanceQuery),

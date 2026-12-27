@@ -18,7 +18,7 @@ Read this file when simulating combat TTK, idle-safety thresholds, Slayer/Dungeo
 ## Slayer, Dungeons & Strongholds
 
 - **Slayer Area XP**: `enemy.maxHitpoints / 10 / 2` per kill in Slayer Areas; Slayer Task adds `enemy.maxHitpoints / 10` per kill.
-- **Slayer Task Currency (`rewardSlayerTaskCurrency`)**: `(enemy.maxHitpoints / 10 * category.percent) / 10 + styleLevelBonus * combatLevel`, multiplied by `currencyGainFromSlayerTasks`.
+- **Slayer Task Currency (`rewardSlayerTaskCurrency`)**: `(enemy.maxHitpoints / 10 * category.percent) / 10 + styleLevelBonus * combatLevel`. The **enemy's** attack type selects the flat bonus. The task-specific `currencyGainFromSlayerTasks` adds to the currency's general gain percentage. `addCurrency` rounds the modified amount down per kill.
 - **Dungeons (`increaseDungeonProgress`)**:
   - Clearing all monsters rolls `lootDoublingChance` (`2x` dungeon chest/rewards) and awards `oneTimeReward` (e.g., `Fire_Cape` / `Infernal_Cape` / God Dungeon upgrades) on first clear.
   - `Into_the_Mist` (`melvorF:Into_the_Mist`) has `fixedPetClears: true` (`weight: 5`, guaranteed `Pablo` on 5th clear) and disables `autoRestartDungeon`.

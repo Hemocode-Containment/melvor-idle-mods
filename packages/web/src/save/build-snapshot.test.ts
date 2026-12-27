@@ -345,6 +345,17 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(buildSnapshotFromSave(createSyntheticParsedSave({ equipment: [golbin] }), catalog).combatGp?.perHit).toBeGreaterThan(0);
   });
 
+  it("keeps equipped Slayer Coin gain separate from GP and task-only bonuses", () => {
+    const equipment = [
+      { slot: "melvorD:Helmet", item: "melvorF:Slayer_Helmet_Basic" },
+      { slot: "melvorD:Boots", item: "melvorF:Boots_Of_Stealth" },
+    ];
+    const snap = buildSnapshotFromSave(createSyntheticParsedSave({ equipment }), catalog);
+    expect(snap.globalModifiers.currencyGainPct).toBe(5);
+    expect(snap.combat.passiveModifiers?.slayerCoinGainPct).toBe(2);
+    expect(snap.combat.passiveModifiers?.slayerTaskCurrencyPct).toBe(0);
+  });
+
   it.each([
     ["melvorD:Bronze_Throwing_Knife", 2000],
     ["melvorF:Bronze_Javelin", 2200],

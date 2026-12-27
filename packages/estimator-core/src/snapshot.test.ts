@@ -887,6 +887,7 @@ describe("snapshot", () => {
         getValue: (id: string, q: unknown) => {
           if (id === "melvorD:flatResistance" && q === normalDmgQuery) return 12;
           if (id === "melvorD:currencyGain" && q === gpQuery) return 15;
+          if (id === "melvorD:currencyGain" && q === scQuery) return 8;
           if (id === "melvorD:currencyGain" && q === netQuery) return 35;
           if (id === "melvorD:currencyGain" && q === climbQuery) return 12;
           if (id === "melvorD:flatCurrencyGain" && q === gpQuery) return 2;
@@ -1059,6 +1060,7 @@ describe("snapshot", () => {
     expect(snap.combat.passiveSlotUnlocked).toBe(true);
     expect(snap.combat.prayerPoints).toBe(12_345);
     expect(snap.combat.passiveModifiers?.damageReductionPct).toBe(7);
+    expect(snap.combat.passiveModifiers?.slayerCoinGainPct).toBe(8);
     expect(snap.combat.passiveModifiers?.slayerTaskCurrencyPct).toBe(25);
     expect(snap.activeSummoningSynergyKey).toBe("melvorF:Leprechaun|melvorF:Monkey");
     expect(snap.skills["melvorD:Woodcutting"]?.intervalModPct).toBe(-12);

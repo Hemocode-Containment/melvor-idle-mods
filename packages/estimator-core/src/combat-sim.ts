@@ -2451,7 +2451,9 @@ export function estimateSlayerCoinsPerHour(
 } {
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
   const passive = snapshot.combat.passiveModifiers ?? emptyPassive();
-  const scMult = 1 + (passive.slayerTaskCurrencyPct + mods.slayerCoinGainPct + snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct) / 100;
+  const gainPct = (passive.slayerCoinGainPct ?? 0) + mods.slayerCoinGainPct;
+  const effectMult = Math.max(0, 1 + gainPct / 100);
+  const taskMult = Math.max(0, 1 + (gainPct + passive.slayerTaskCurrencyPct) / 100);
   const cats = snapshot.combatCatalog?.slayerCategories ?? [];
   const unlockedCat = [...cats]
     .filter((c) => c.levelReq <= slayerLevel && c.monsterIds.length > 0)
@@ -2468,7 +2470,7 @@ export function estimateSlayerCoinsPerHour(
     }
     const baseHpSec = 6_000 / (1 + mods.combatDpsBoostPct / 100);
     return {
-      slayerCoinsPerHour: 45_000 * scMult * (1 + mods.slayerAreaDamagePct / 100),
+      slayerCoinsPerHour: 45_000 * taskMult * (1 + mods.slayerAreaDamagePct / 100),
       slayerXpPerHour: baseHpSec * 6 * (1 + mods.globalSkillXpPct / 100),
       combatXpPerHour: baseHpSec * 4 * 6,
       hpXpPerHour: baseHpSec * 1.33 * 6,
@@ -2508,24 +2510,26 @@ export function estimateSlayerCoinsPerHour(
     const kph = 3600 / fight.secondsPerKill;
     fightsPerHour.push({ monster: m, count: kph, fight, onTask: true });
     count += 1;
-    // Key flat Slayer Coin bonuses off the PLAYER'S combat style (`fight.style`), not the monster's style.
-    const flatStyleSc =
-      fight.style === "melee"
-        ? passive.flatSlayerTaskCurrencyMelee
-        : fight.style === "ranged"
-          ? passive.flatSlayerTaskCurrencyRanged
-          : passive.flatSlayerTaskCurrencyMagic;
+    // rewardSlayerTaskCurrency checks the enemy's style, unlike the player's Magic damage bonus.
+    const baseReward = ((m.maxHitpoints / numberMultiplier) * unlockedCat.currencyPercent) / 10;
+    const taskReward = (flatPerLevel: number) =>
+      Math.floor((baseReward + flatPerLevel * m.combatLevel) * taskMult);
     const scPerKill =
-      ((m.maxHitpoints / numberMultiplier) * unlockedCat.currencyPercent) / 10 +
-      flatStyleSc * m.combatLevel;
-    // Effects that pay Slayer Coins during the fight take global currency bonuses, not the task-reward one.
-    const { damage, hits, lifestealHealing } = fight.coinEvents;
-    const effectSc =
-      (lifestealHealing * (passive.slayerCoinLifestealPct ?? 0)) / 100 +
-      (fight.style === "magic" ? (damage * (passive.slayerCoinMagicTaskDamagePct ?? 0)) / 100 : 0) +
-      hits * (passive.slayerCoinPerTaskHitPerResistance ?? 0) * m.damageReductionPct;
-    const effectMult = 1 + (snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct) / 100;
-    totalScHr += kph * (scPerKill * scMult + effectSc * effectMult);
+      m.attackType === "melee" ? taskReward(passive.flatSlayerTaskCurrencyMelee) :
+      m.attackType === "ranged" ? taskReward(passive.flatSlayerTaskCurrencyRanged) :
+      m.attackType === "magic" ? taskReward(passive.flatSlayerTaskCurrencyMagic) :
+      (taskReward(passive.flatSlayerTaskCurrencyMelee) + taskReward(passive.flatSlayerTaskCurrencyRanged) +
+        taskReward(passive.flatSlayerTaskCurrencyMagic)) / 3;
+    // The game rounds each award separately. Approximate variable rolls by the mean per eligible hit.
+    const { damage, hits, lifestealHealing, lifestealHits } = fight.coinEvents;
+    const healingSc = lifestealHits > 0 && passive.slayerCoinLifestealPct
+      ? lifestealHits * Math.floor((lifestealHealing / lifestealHits) * passive.slayerCoinLifestealPct / 100 * effectMult)
+      : 0;
+    const magicSc = fight.style === "magic" && hits > 0 && passive.slayerCoinMagicTaskDamagePct
+      ? hits * Math.floor((damage / hits) * passive.slayerCoinMagicTaskDamagePct / 100 * effectMult)
+      : 0;
+    const hitSc = hits * Math.floor((passive.slayerCoinPerTaskHitPerResistance ?? 0) * m.damageReductionPct * effectMult);
+    totalScHr += kph * (scPerKill + healingSc + magicSc + hitSc);
     totalSlayerXpHr += kph * fight.xpPerKill.slayer;
     totalCombatXpHr += kph * (fight.xpPerKill.attack + fight.xpPerKill.strength + fight.xpPerKill.defence + fight.xpPerKill.ranged + fight.xpPerKill.magic);
     totalHpXpHr += kph * fight.xpPerKill.hitpoints;
@@ -2534,7 +2538,7 @@ export function estimateSlayerCoinsPerHour(
 
   if (count === 0) {
     return {
-      slayerCoinsPerHour: 50_000 * scMult,
+      slayerCoinsPerHour: 50_000 * taskMult,
       slayerXpPerHour: 60_000,
       combatXpPerHour: 240_000,
       hpXpPerHour: 80_000,

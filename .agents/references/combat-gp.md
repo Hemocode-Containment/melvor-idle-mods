@@ -72,4 +72,8 @@ These share the modifier names above but only ever pay Slayer Coins (checked by 
 
 `Spectre` is tier 5, so its partner needs mark level 6 (61 marks). `Spectre` needs mark level 4 (31 marks) with tier 3 `Cyclops`, or level 2 (6 marks) with tier 1 `Golbin Thief`. Both tablets must be equipped. These TotH synergies can pay on base-game monsters but do not count toward base-game completion. Source: [wiki game data](https://wiki.melvoridle.com/index.php?title=Module:GameData/data&action=raw), Spectre recipe and the two `summonIDs` pairs.
 
+`addCurrency` queries `currencyGain` for the currency being paid. Slayer Coin gain applies to both the task reward and the effects above. GP gain applies to neither. Only the task reward receives `currencyGainFromSlayerTasks`.
+
+The game rounds each payment down separately. The estimate uses mean damage per hit and mean healing per lifesteal hit before rounding, rather than replaying individual damage rolls.
+
 Sources: wiki `Monsters`, `Combat/Boosts`, `Burn`, `Module:GameData/data`, `data2`, `data3` (every combat currency modifier in them is listed above). Payout order and triggers come from the live v1.3.1 client (`dropEnemyCurrency`, `addCurrency`, `onHit`, `onBeingHit`, `rewardCurrencyForDamage`, `rewardCurrencyForKill`, `increaseDungeonProgress`).

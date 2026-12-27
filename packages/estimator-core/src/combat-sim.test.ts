@@ -669,6 +669,60 @@ describe("combat-sim", () => {
     expect(treaders.flatAttackIntervalMs).toBe(0);
   });
 
+  it.each([
+    { active: 0, projected: 0, task: 20 },
+    { active: 0, projected: 50, task: 20 },
+    { active: 25, projected: 25, task: 0 },
+  ])("floors each Slayer Coin effect separately with $active% live, $projected% projected and $task% task gain", ({ active, projected, task }) => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.attackType = "melee";
+    // Only the special heals, so ordinary hits must not dilute its payout.
+    snap.combatCatalog!.equipment["melvorF:Cloudburst_Staff"]!.specialAttacks = [
+      coinSpecial({ chance: 50, attackCount: 1, lifestealPct: 20 }),
+    ];
+    snap.combat.passiveModifiers = {
+      ...emptyPassive(),
+      slayerCoinGainPct: active,
+      slayerTaskCurrencyPct: task,
+      slayerCoinLifestealPct: 50,
+      slayerCoinMagicTaskDamagePct: 40,
+      slayerCoinPerTaskHitPerResistance: 1,
+    };
+    const mods = emptySimModifiers();
+    mods.slayerCoinGainPct = projected;
+    const rate = estimateSlayerCoinsPerHour(snap, mods, 99);
+    const { fight, count } = rate.fightsPerHour[0]!;
+    const { hits, damage, lifestealHits, lifestealHealing } = fight.coinEvents;
+    expect(fight.style).toBe("magic");
+    expect(lifestealHits).toBeGreaterThan(0);
+    expect(lifestealHits).toBeLessThan(hits);
+
+    const gain = 1 + (active + projected) / 100;
+    const startingHp = monster.maxHitpoints / (snap.numberMultiplier ?? 10);
+    const reward = Math.floor(startingHp * (1 + (active + projected + task) / 100));
+    const healingCoins = lifestealHits * Math.floor((lifestealHealing / lifestealHits) * 0.5 * gain);
+    const damageCoins = hits * Math.floor((damage / hits) * 0.4 * gain);
+    const hitCoins = hits * Math.floor(monster.damageReductionPct * gain);
+    expect(healingCoins).toBeGreaterThan(0);
+    expect(damageCoins).toBeGreaterThan(0);
+    expect(rate.slayerCoinsPerHour / count).toBeCloseTo(reward + healingCoins + damageCoins + hitCoins);
+  });
+
+  it("does not pool sub-coin lifesteal payments across hits", () => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.attackType = "melee";
+    snap.combat.passiveModifiers = { ...emptyPassive(), lifestealPct: 2, slayerCoinLifestealPct: 50 };
+    const rate = estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+    const { fight, count } = rate.fightsPerHour[0]!;
+    const { lifestealHits, lifestealHealing } = fight.coinEvents;
+    expect(lifestealHits).toBeGreaterThan(1);
+    expect(lifestealHealing * 0.5).toBeGreaterThanOrEqual(1);
+    expect((lifestealHealing / lifestealHits) * 0.5).toBeLessThan(1);
+    expect(rate.slayerCoinsPerHour / count).toBeCloseTo(Math.floor(monster.maxHitpoints / (snap.numberMultiplier ?? 10)));
+  });
+
   it("pays resistance-based Slayer Coins but no magic damage bonus on melee tasks", () => {
     const rate = (slayerCoinMagicTaskDamagePct: number, slayerCoinPerTaskHitPerResistance = 0) => {
       const snap = makeCombatSnapshot();
@@ -704,18 +758,35 @@ describe("combat-sim", () => {
     const boosted = rate(40);
     const { fight, count } = boosted.fightsPerHour[0]!;
     const startingHp = hp / (snap.numberMultiplier ?? 10);
-    const { damage, summonDamage } = fight.coinEvents;
+    const { damage, hits, summonDamage } = fight.coinEvents;
     expect(fight.style).toBe("magic");
     if (healPerTurnPct) {
       expect(damage).toBeGreaterThan(startingHp);
     } else {
       // The model prorates a partial attack cycle rather than charging a full overkill hit.
-      expect(fight.coinEvents.hits).toBeLessThan(1);
+      expect(hits).toBeLessThan(1);
       expect(damage).toBeLessThan(startingHp);
       expect(damage + summonDamage).toBeCloseTo(startingHp);
     }
-    expect(base.slayerCoinsPerHour / count).toBeCloseTo(startingHp * 1.25);
-    expect((boosted.slayerCoinsPerHour - base.slayerCoinsPerHour) / count).toBeCloseTo(damage * 0.4);
+    expect(base.slayerCoinsPerHour / count).toBeCloseTo(Math.floor(startingHp * 1.25));
+    expect((boosted.slayerCoinsPerHour - base.slayerCoinsPerHour) / count).toBeCloseTo(hits * Math.floor((damage / hits) * 0.4));
+  });
+
+  it("uses live Slayer Coin gain rather than GP gain for task rewards and combat payouts", () => {
+    const snap = makeCombatSnapshot();
+    const rate = (slayerCoinGainPct: number, gpGainPct: number) => {
+      snap.globalModifiers = { ...snap.globalModifiers, currencyGainPct: gpGainPct };
+      snap.combat.passiveModifiers = { ...emptyPassive(), slayerCoinGainPct, slayerCoinPerTaskHitPerResistance: 1 };
+      return estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+    };
+
+    const base = rate(0, 0);
+    expect(rate(0, 75).slayerCoinsPerHour).toBeCloseTo(base.slayerCoinsPerHour);
+    const boosted = rate(30, 75);
+    const { monster, fight, count } = boosted.fightsPerHour[0]!;
+    const reward = Math.floor((monster.maxHitpoints / (snap.numberMultiplier ?? 10)) * 1.3);
+    const hitCoins = fight.coinEvents.hits * Math.floor(monster.damageReductionPct * 1.3);
+    expect(boosted.slayerCoinsPerHour / count).toBeCloseTo(reward + hitCoins);
   });
 
   it("picks best owned per-style loadouts even when active set wears skilling gear, and enforces 1H swap for Mirror Shield / Dragonfire Shield", () => {
@@ -899,6 +970,27 @@ describe("combat-sim", () => {
     }
     return snap;
   }
+
+  it.each([
+    ["melee", 1],
+    ["ranged", 2],
+    ["magic", 6],
+    ["random", 3],
+  ] as const)("uses the %s enemy's style for the flat Slayer task reward", (attackType, bonus) => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.attackType = attackType;
+    snap.combat.passiveModifiers = {
+      ...emptyPassive(),
+      flatSlayerTaskCurrencyMelee: 1,
+      flatSlayerTaskCurrencyRanged: 2,
+      flatSlayerTaskCurrencyMagic: 6,
+    };
+    const rate = estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+    expect(rate.slayerCoinsPerHour / rate.fightsPerHour[0]!.count).toBeCloseTo(
+      monster.maxHitpoints / (snap.numberMultiplier ?? 10) + bonus * monster.combatLevel
+    );
+  });
 
   it("credits the eligible Slayer task mix when only Hitpoints remains", () => {
     const snap = makeHpTrainingSnapshot();
