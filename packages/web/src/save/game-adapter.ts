@@ -12,12 +12,12 @@ import type { ParsedSaveFile } from "./decode.ts";
 import {
   collectActiveModifiers,
   createModifierTable,
+  DEFAULT_REALM_ID,
   type ModifierQuery,
   type ModifierTableLike,
 } from "./modifiers.ts";
 
-const DEFAULT_REALM = { id: "melvorD:Melvor", name: "Melvor Realm" };
-const DEFAULT_REALM_ID = "melvorD:Melvor";
+const DEFAULT_REALM = { id: DEFAULT_REALM_ID, name: "Melvor Realm" };
 
 function virtualLevelForXp(xp: number): number {
   let lo = 1;
@@ -144,6 +144,27 @@ function buildVirtualAction(template: SkillActionStaticTemplate, realm: { id: st
   };
 }
 
+// Polarity of modifiers in the base obstacle catalog, from v1.3.1 melvorDemo definitions.
+// Other modifiers require their own game-provided polarity; their numeric sign is not sufficient.
+const obstacleModifierInverted: Record<string, boolean> = Object.fromEntries([
+  "ammoPreservationChance", "autoEatEfficiency", "basePrimaryProductQuantity",
+  "combatLootDoublingChance", "currencyGain", "damageDealtToAllMonsters",
+  "damageDealtToMonstersInArea", "damageDealtToSlayerTasks", "flatBasePrimaryProductQuantity",
+  "flatMaxHitpoints", "flatMiningNodeHP", "flatResistance", "flatSlayerAreaEffectNegation",
+  "foodHealingValue", "globalItemDoublingChance", "magicAccuracyRating", "magicMaxHit",
+  "masteryXP", "meleeAccuracyRating", "meleeEvasion", "meleeMaxHit",
+  "noMiningNodeDamageChance", "prayerPointPreservationChance", "rangedAccuracyRating",
+  "rangedMaxHit", "runePreservationChance", "skillItemDoublingChance",
+  "skillPreservationChance", "skillXP", "slayerTaskLength", "successfulCookChance",
+  "summoningChargePreservationChance", "thievingStealth",
+].map((id) => [`melvorD:${id}`, false]));
+Object.assign(obstacleModifierInverted, {
+  "melvorD:skillInterval": true,
+  "melvorD:flatSkillInterval": true,
+  "melvorD:flatMonsterRespawnInterval": true,
+  "melvorD:flatPrayerPointCost": true,
+});
+
 function buildVirtualSkills(
   parsed: ParsedSaveFile,
   catalog: CapeCatalogV2,
@@ -158,7 +179,7 @@ function buildVirtualSkills(
     const virtualLevel = virtualLevelForXp(xp);
     const level = Math.min(99, Math.max(1, virtualLevel));
     const parsedMastery = parsedSkill?.mastery?.actionMastery ?? {};
-    const poolXp = parsedSkill?.mastery?.masteryPool?.[realm.id] ?? parsedSkill?.mastery?.masteryPool?.[DEFAULT_REALM_ID] ?? 0;
+    const poolXp = parsedSkill?.mastery?.masteryPool?.[realm.id] ?? 0;
 
     const actions = template.actions.map((action) => buildVirtualAction(action, realm));
     const actionMastery = new Map<unknown, { xp: number; level: number }>();
@@ -172,12 +193,12 @@ function buildVirtualSkills(
 
     const unlockedActions = template.realmActionLevels.filter((req) => req <= virtualLevel).length;
     const totalActions = template.realmTotalMasteryActions ?? template.actions.length;
-    const savedMasteryCount = Object.keys(parsedMastery).length;
+    const melvorMastery = Object.entries(parsedMastery).filter(([id]) => !id.startsWith("melvorItA:"));
     const currentMasteryLevels =
-      Object.values(parsedMastery).reduce(
-        (sum, masteryXp) => sum + Math.min(99, Math.max(1, xpToLevel(masteryXp))),
+      melvorMastery.reduce(
+        (sum, [, masteryXp]) => sum + Math.min(99, Math.max(1, xpToLevel(masteryXp))),
         0
-      ) + Math.max(0, totalActions - savedMasteryCount);
+      ) + Math.max(0, totalActions - melvorMastery.length);
     const basePoolCap = template.baseMasteryPoolCap ?? Math.max(1, template.actions.length * 500_000);
 
     const categories = template.categories
@@ -190,6 +211,15 @@ function buildVirtualSkills(
         }
       : undefined;
 
+    const getCurrencyModifierQuery = (currency: { modQuery: ModifierQuery }, action: unknown): ModifierQuery => {
+      const actionId = asRecord(action)?.id;
+      return {
+        ...currency.modQuery,
+        skillId: template.id,
+        realmId: realm.id,
+        ...(typeof actionId === "string" ? { actionId } : {}),
+      };
+    };
     const virtualSkill: Record<string, unknown> = {
       id: template.id,
       namespace: template.id.split(":")[0],
@@ -207,15 +237,7 @@ function buildVirtualSkills(
         ? { masteryModifiedInterval: template.masteryModifiedIntervalMs }
         : {}),
       modQuery: { skillId: template.id, realmId: realm.id } satisfies ModifierQuery,
-      getCurrencyModifierQuery: (currency: { modQuery: ModifierQuery }, action: unknown): ModifierQuery => {
-        const actionId = asRecord(action)?.id;
-        return {
-          ...currency.modQuery,
-          skillId: template.id,
-          realmId: realm.id,
-          ...(typeof actionId === "string" ? { actionId } : {}),
-        };
-      },
+      getCurrencyModifierQuery,
       modifyInterval: (baseIntervalMs: number, action: unknown) => {
         const actionRecord = asRecord(action);
         const actionId = actionRecord?.id;
@@ -248,6 +270,20 @@ function buildVirtualSkills(
         })),
       ...(categories ? { categories } : {}),
     };
+    if (template.id === "melvorD:Agility") {
+      virtualSkill.getCurrencyModifier = (currency: { modQuery: ModifierQuery }, obstacle: { id: string }) => {
+        const query = getCurrencyModifierQuery(currency, obstacle);
+        const gain = modifiers.getValue("melvorD:currencyGain", query);
+        const traps = modifiers.getValue("melvorD:currencyGainFromNegativeObstacles", query);
+        if (!traps) return gain;
+        const effects = catalog.allAgilityObstacleModifiers?.[obstacle.id]
+          ?? catalog.data.agilityObstacles.find((o) => o.base.id === obstacle.id)?.base.modifiers;
+        return effects?.some((effect) => {
+          const inverted = obstacleModifierInverted[effect.modifierId];
+          return inverted !== undefined && inverted !== (effect.value < 0);
+        }) ? gain + traps : gain;
+      };
+    }
     const ctor = function SkillCtor(): void {};
     Object.defineProperty(ctor, "baseInterval", { value: template.baseIntervalMs });
     Object.defineProperty(virtualSkill, "constructor", { value: ctor, configurable: true });
@@ -1171,8 +1207,7 @@ export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatal
         obstacleBuildCount?: Record<string, number>;
       }
     | undefined;
-  const courses = agilitySpecific?.courses ?? {};
-  const course = courses[parsed.realm] ?? courses[DEFAULT_REALM_ID] ?? Object.values(courses)[0];
+  const course = agilitySpecific?.courses?.[realm.id];
   const builtObstacles = new Map<unknown, { id: string }>();
   const obstacleOrder = new Map((catalog.allAgilityObstacleOrder ?? []).map((id, index) => [id, index]));
   const builtObstacleIds = Object.values(course?.builtObstacles ?? {}).sort(

@@ -71,6 +71,72 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     );
   });
 
+  it("uses only Melvor's Agility course and mastery when the Abyss is selected", () => {
+    const abyss = "melvorItA:Abyssal";
+    const melvor = "melvorD:Melvor";
+    const cap = catalog.skillTemplates.find((s) => s.id === "melvorD:Agility")!.baseMasteryPoolCap!;
+    const capture = (withMelvor: boolean) => {
+      const save = createSyntheticParsedSave({
+        activeNamespaces: ["melvorD", "melvorF", "melvorTotH", "melvorAoD", "melvorItA"],
+        skills: {
+          "melvorD:Agility": {
+            xp: 13_100_000,
+            unlocked: true,
+            mastery: {
+              actionMastery: { "melvorItA:Tier_1_1": 1_000_000 },
+              masteryPool: { [abyss]: withMelvor ? 0 : cap / 4, ...(withMelvor ? { [melvor]: cap / 4 } : {}) },
+            },
+            skillSpecific: {
+              courses: {
+                [abyss]: { builtObstacles: { 0: "melvorItA:Tier_1_1" }, builtPillars: { 0: "melvorItA:WrathObelisk" } },
+                ...(withMelvor ? {
+                  [melvor]: { builtObstacles: { 0: "melvorF:CargoNet" }, builtPillars: { 0: "melvorF:PillarofGenerosity" } },
+                } : {}),
+              },
+            },
+          },
+        },
+      });
+      save.realm = abyss;
+      return buildSnapshotFromSave(save, catalog);
+    };
+
+    const both = capture(true);
+    const abyssOnly = capture(false);
+    expect(both.agilityBuiltObstacleIds).toEqual(["melvorF:CargoNet"]);
+    expect(both.agilityBuiltPillarId).toBe("melvorF:PillarofGenerosity");
+    expect(abyssOnly.agilityBuiltObstacleIds).toEqual([]);
+    expect(abyssOnly.agilityBuiltPillarId).toBeUndefined();
+    // Cargo Net and the Pillar of Generosity add 3% and 10% global GP respectively.
+    expect(both.globalModifiers.currencyGainPct - abyssOnly.globalModifiers.currencyGainPct).toBe(13);
+
+    const skill = both.skills["melvorD:Agility"]!;
+    const empty = abyssOnly.skills["melvorD:Agility"]!;
+    expect(skill.realmCurrentMasteryLevels).toBe(skill.realmTotalMasteryActions);
+    expect(skill.masteryPoolXp).toBe(cap / 4);
+    expect(empty.masteryPoolXp).toBe(0);
+    expect(skill.masteryXpModPct - empty.masteryXpModPct).toBe(5);
+    const cargo = skill.masteryActions.find((a) => a.id === "melvorF:CargoNet")!;
+    const emptyCargo = empty.masteryActions.find((a) => a.id === "melvorF:CargoNet")!;
+    expect(cargo.agilityGpGainPct! - emptyCargo.agilityGpGainPct!).toBe(10);
+    expect(both.agilityCatalog?.obstacles.find((o) => o.id === "melvorF:CargoNet")?.gpReward).toBe(6);
+  });
+
+  it("applies Traps Potion GP only to Agility obstacles with a penalty", () => {
+    const capture = (charges: number) => buildSnapshotFromSave(createSyntheticParsedSave({
+      potionsActive: { "melvorD:Agility": { item: "melvorTotH:Traps_Potion_IV", charges } },
+    }), catalog).skills["melvorD:Agility"]!.masteryActions;
+    const active = capture(10);
+    const depleted = capture(0);
+    const bonus = (id: string) =>
+      active.find((a) => a.id === id)!.agilityGpGainPct! - depleted.find((a) => a.id === id)!.agilityGpGainPct!;
+
+    expect(bonus("melvorF:PitJump")).toBe(50); // Reduced skill XP.
+    expect(bonus("melvorF:CliffBalance")).toBe(50); // Increased prayer cost.
+    expect(bonus("melvorF:CaveMaze")).toBe(0); // Reduced prayer cost.
+    expect(bonus("melvorF:MonkeyBars")).toBe(0); // Reduced skill interval.
+  });
+
   it("ignores depleted active potions with 0 charges", () => {
     const depletedSave = createSyntheticParsedSave({
       potionsActive: {

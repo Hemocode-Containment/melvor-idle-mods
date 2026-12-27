@@ -294,13 +294,20 @@ function readAgilityGpBonuses(
 ): Pick<MasteryActionSnapshot, "agilityGpGainPct" | "agilityFlatGp"> {
   const gp = gameObj?.gp as unknown as { modQuery?: unknown } | undefined;
   const mods = gameObj?.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
-  const agility = skill as unknown as { getCurrencyModifierQuery?: (currency: unknown, action: unknown) => unknown };
-  if (!gp?.modQuery || typeof mods?.getValue !== "function" || !agility.getCurrencyModifierQuery) return {};
-  const query = agility.getCurrencyModifierQuery(gp, action);
+  const agility = skill as unknown as {
+    getCurrencyModifierQuery?: (currency: unknown, action: unknown) => unknown;
+    getCurrencyModifier?: (currency: unknown, action: unknown) => number;
+  };
+  if (!gp?.modQuery || typeof mods?.getValue !== "function") return {};
+  const query = agility.getCurrencyModifierQuery?.(gp, action);
   const read = (id: string, q: unknown): number => num(safeCall(() => mods.getValue!(id, q), 0), 0);
+  const native = safeCall(() => agility.getCurrencyModifier?.(gp, action), undefined);
+  if (native === undefined && !query) return {};
+  // The native total includes obstacle-specific bonuses as well as the separately modeled global GP.
+  const total = native ?? read("melvorD:currencyGain", query);
   return {
-    agilityGpGainPct: read("melvorD:currencyGain", query) - read("melvorD:currencyGain", gp.modQuery),
-    agilityFlatGp: read("melvorD:flatCurrencyGain", query),
+    agilityGpGainPct: total - read("melvorD:currencyGain", gp.modQuery),
+    agilityFlatGp: read("melvorD:flatCurrencyGain", query ?? gp.modQuery),
   };
 }
 

@@ -372,6 +372,18 @@ describe("items-sim", () => {
       // Rope Swing has the longer base interval but earns 4625 GP every 400 ms.
       expect(projected.activeGpPerHour).toBeCloseTo(41_625_000);
     });
+
+    it("adds flat GP after applying the combined percentage and rounding each reward down", () => {
+      const snapshot = course(0);
+      const action = snapshot.skills["melvorD:Agility"]!.masteryActions[0]!;
+      action.agilityGpGainPct = 50;
+      action.agilityFlatGp = 10;
+      snapshot.globalModifiers.currencyGainPct = 50;
+      const rate = () => estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "owned" });
+      expect(rate().activeGpPerHour).toBeCloseTo((4625 * 2 + 10) * 3_600_000 / 1450);
+      snapshot.globalModifiers.currencyGainPct = 0;
+      expect(rate().activeGpPerHour).toBeCloseTo((6937 + 10) * 3_600_000 / 1450);
+    });
   });
 
   it("simulates live Dragon Javelin, Fishing, Agility, and Township Town Hall GP rates", () => {
