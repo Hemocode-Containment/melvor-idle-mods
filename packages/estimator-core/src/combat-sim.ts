@@ -2506,11 +2506,11 @@ export function estimateSlayerCoinsPerHour(
       ((m.maxHitpoints / numberMultiplier) * unlockedCat.currencyPercent) / 10 +
       flatStyleSc * m.combatLevel;
     // Effects that pay Slayer Coins during the fight take global currency bonuses, not the task-reward one.
-    const normHp = m.maxHitpoints / numberMultiplier;
+    const { damage, hits, lifestealHealing } = fight.coinEvents;
     const effectSc =
-      (fight.coinEvents.lifestealHealing * (passive.slayerCoinLifestealPct ?? 0)) / 100 +
-      (fight.style === "magic" ? (normHp * (passive.slayerCoinMagicTaskDamagePct ?? 0)) / 100 : 0) +
-      fight.coinEvents.hits * (passive.slayerCoinPerTaskHitPerResistance ?? 0) * m.damageReductionPct;
+      (lifestealHealing * (passive.slayerCoinLifestealPct ?? 0)) / 100 +
+      (fight.style === "magic" ? (damage * (passive.slayerCoinMagicTaskDamagePct ?? 0)) / 100 : 0) +
+      hits * (passive.slayerCoinPerTaskHitPerResistance ?? 0) * m.damageReductionPct;
     const effectMult = 1 + (snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct) / 100;
     totalScHr += kph * (scPerKill * scMult + effectSc * effectMult);
     totalSlayerXpHr += kph * fight.xpPerKill.slayer;

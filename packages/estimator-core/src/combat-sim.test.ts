@@ -574,7 +574,7 @@ describe("combat-sim", () => {
     expect(sword.maxHit).toBe(plainSword.maxHit);
   });
 
-  it("adds Slayer Coins paid by damage on a task to the task coin rate", () => {
+  it("pays resistance-based Slayer Coins but no magic damage bonus on melee tasks", () => {
     const rate = (slayerCoinMagicTaskDamagePct: number, slayerCoinPerTaskHitPerResistance = 0) => {
       const snap = makeCombatSnapshot();
       snap.monsters["melvorF:Aeris"] = { ...snap.monsters["melvorF:Aeris"]!, damageReductionPct: 10 };
@@ -585,9 +585,42 @@ describe("combat-sim", () => {
       snap.combat.passiveModifiers = { ...emptyPassive(), slayerCoinMagicTaskDamagePct, slayerCoinPerTaskHitPerResistance };
       return estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99).slayerCoinsPerHour;
     };
-    expect(rate(0, 1)).toBeGreaterThan(rate(0));
-    // Magic-only: the best fight here is melee, so the Magic effect adds nothing.
-    expect(rate(40)).toBe(rate(0));
+    const base = rate(0);
+    expect(rate(0, 1)).toBeGreaterThan(base);
+    expect(rate(40)).toBe(base);
+  });
+
+  it.each([
+    { scenario: "a healing target", hp: 4500, healPerTurnPct: 0.01 },
+    { scenario: "a short fight with a summon", hp: 10, healPerTurnPct: 0 },
+  ])("pays magic task bonuses on player damage but task rewards on starting HP against $scenario", ({ hp, healPerTurnPct }) => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.attackType = "melee";
+    monster.maxHitpoints = hp;
+    monster.specialSummary = { ...snap.monsters["melvorF:Aeris"]!.specialSummary!, healPerTurnPct, playerSkipRatio: 0 };
+    if (!healPerTurnPct) snap.skills["melvorD:Summoning"] = makeSkill("melvorD:Summoning", "Summoning", 90, 5_400_000);
+
+    const rate = (slayerCoinMagicTaskDamagePct: number) => {
+      snap.combat.passiveModifiers = { ...emptyPassive(), slayerTaskCurrencyPct: 25, slayerCoinMagicTaskDamagePct };
+      return estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+    };
+    const base = rate(0);
+    const boosted = rate(40);
+    const { fight, count } = boosted.fightsPerHour[0]!;
+    const startingHp = hp / (snap.numberMultiplier ?? 10);
+    const { damage, summonDamage } = fight.coinEvents;
+    expect(fight.style).toBe("magic");
+    if (healPerTurnPct) {
+      expect(damage).toBeGreaterThan(startingHp);
+    } else {
+      // The model prorates a partial attack cycle rather than charging a full overkill hit.
+      expect(fight.coinEvents.hits).toBeLessThan(1);
+      expect(damage).toBeLessThan(startingHp);
+      expect(damage + summonDamage).toBeCloseTo(startingHp);
+    }
+    expect(base.slayerCoinsPerHour / count).toBeCloseTo(startingHp * 1.25);
+    expect((boosted.slayerCoinsPerHour - base.slayerCoinsPerHour) / count).toBeCloseTo(damage * 0.4);
   });
 
   it("picks best owned per-style loadouts even when active set wears skilling gear, and enforces 1H swap for Mirror Shield / Dragonfire Shield", () => {
