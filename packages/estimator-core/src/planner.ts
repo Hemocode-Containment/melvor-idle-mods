@@ -8,7 +8,7 @@ import {
   evaluateDetailedDungeonClear,
   simulateCombatCompletion,
 } from "./combat-sim.ts";
-import type { CombatCompletionSimulation, CombatGrindCredit, DetailedMonsterFightResult } from "./combat-sim.ts";
+import type { CombatCompletionSimulation, CombatGrindCredit, DetailedMonsterFightResult, ScheduledFight } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
@@ -295,7 +295,7 @@ interface MonsterLogFights {
 
 interface SlayerRates {
   slayerCoinsPerHour: number;
-  killsPerHour: Record<string, number>;
+  fightsPerHour: ScheduledFight[];
 }
 
 function remainingMonsterFights(snapshot: CompletionSnapshot, mods: SimModifiers, allowManualClears: boolean): MonsterLogFights {
@@ -342,6 +342,7 @@ function planCombatWithMonsterLog(
       const hours = fight.secondsPerKill / 3600;
       monstersHours += count * hours;
       addKills(grindCredit.killsByMonster, id, count);
+      grindCredit.fights.push({ monster: snapshot.monsters[id]!, count, fight });
       addGrindCredit(
         grindCredit,
         fight.xpPerKill,
@@ -364,6 +365,7 @@ function planCombatWithMonsterLog(
     const hours = fight.secondsPerKill / 3600;
     monstersHours += count * hours;
     addKills(grindCredit.killsByMonster, id, count);
+    grindCredit.fights.push({ monster: snapshot.monsters[id]!, count, fight });
     addGrindCredit(
       grindCredit, fight.xpPerKill, count,
       fight.foodHpPerHour * hours, fight.prayerPointsPerHour * hours, fight.runesPerHour * hours
@@ -927,7 +929,7 @@ export function evaluateRemainingCompletion(
       masteryRemainingBySkill,
       passiveGpEarned: preliminaryPassiveGp,
       slayerCoinsPerHour: slayerRates.slayerCoinsPerHour,
-      slayerKillsPerHour: slayerRates.killsPerHour,
+      slayerFightsPerHour: slayerRates.fightsPerHour,
       remainingMonstersHours: monsterLog.hours,
     });
     preliminaryItemsRng = itemsRes.itemsRng;
@@ -1005,15 +1007,15 @@ export function evaluateRemainingCompletion(
   const extraPct = mods.currencyGainPct + mods.combatGpGainPct;
   const passiveGpEarned = credits.passiveGpEarned +
     monsterCoinGp({
-      snapshot, mods, extraPct,
+      snapshot, extraPct,
       kills: combatGrindCredit.killsByMonster,
-      dungeonKills: combatGrindCredit.dungeonKillsByMonster,
+      fights: combatGrindCredit.fights,
       onTask: slayerTaskKills,
     }) +
     monsterCoinGp({
-      snapshot, mods, extraPct,
+      snapshot, extraPct,
       kills: combatSim.killsByMonster,
-      trainingFights: combatSim.trainingFights,
+      fights: combatSim.trainingFights,
       onTask: combatSim.onTaskKillsByMonster,
     });
   const finalGpEconomy = passiveGpEarned === preliminaryPassiveGp

@@ -1,4 +1,5 @@
 import {
+  addClearFights,
   addDungeonClearKills,
   addKills,
   mergeKills,
@@ -10,7 +11,7 @@ import {
   evaluateDetailedDungeonClear,
   evaluateDetailedMonsterFight,
 } from "./combat-sim.ts";
-import type { CombatGrindCredit } from "./combat-sim.ts";
+import type { CombatGrindCredit, ScheduledFight } from "./combat-sim.ts";
 import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
 import { effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
@@ -66,19 +67,16 @@ export function addCredit(
   credit.runesUsed += runesPerClear * count;
 }
 
-const STRONGHOLD_CLEAR_CACHE = new WeakMap<
-  CompletionSnapshot,
-  Map<
-    string,
-    {
-      seconds: number;
-      xpPerClear: CombatGrindCredit["earnedXp"];
-      foodHpPerClear: number;
-      prayerPointsPerClear: number;
-      runesPerClear: number;
-    }
-  >
->();
+interface StrongholdClear {
+  seconds: number;
+  xpPerClear: CombatGrindCredit["earnedXp"];
+  foodHpPerClear: number;
+  prayerPointsPerClear: number;
+  runesPerClear: number;
+  fights: ScheduledFight[];
+}
+
+const STRONGHOLD_CLEAR_CACHE = new WeakMap<CompletionSnapshot, Map<string, StrongholdClear>>();
 
 /**
  * Evaluates a single Superior Stronghold clear using grouped monster counts and the boss loadout.
@@ -88,13 +86,7 @@ export function evaluateStrongholdClear(params: {
   strongholdId: string;
   mods: SimModifiers;
   allowManualClears: boolean;
-}): {
-  seconds: number;
-  xpPerClear: CombatGrindCredit["earnedXp"];
-  foodHpPerClear: number;
-  prayerPointsPerClear: number;
-  runesPerClear: number;
-} {
+}): StrongholdClear {
   const { snapshot, strongholdId, mods, allowManualClears } = params;
   let shCache = STRONGHOLD_CLEAR_CACHE.get(snapshot);
   if (!shCache) {
@@ -115,10 +107,12 @@ export function evaluateStrongholdClear(params: {
     prayer: 0,
     slayer: 0,
   };
+  const fights: ScheduledFight[] = [];
   if (!sh || sh.monsterIds.length === 0) {
     return {
       seconds: 600,
       xpPerClear: emptyXp,
+      fights,
       foodHpPerClear: 0,
       prayerPointsPerClear: 0,
       runesPerClear: 0,
@@ -214,6 +208,7 @@ export function evaluateStrongholdClear(params: {
       maxHpOverride: Math.max(snapshot.combat.maxHitpoints, 950),
       allowManualClears,
     });
+    fights.push({ monster: m, count, fight });
     const adjSec = fight.secondsPerKill * supMult;
     seconds += adjSec * count;
     emptyXp.attack += fight.xpPerKill.attack * count;
@@ -231,6 +226,7 @@ export function evaluateStrongholdClear(params: {
 
   const res = {
     seconds: Math.max(60, seconds),
+    fights,
     xpPerClear: emptyXp,
     foodHpPerClear,
     prayerPointsPerClear,
@@ -473,7 +469,7 @@ export function simulateCombatPets(params: {
   if (cachedCombat) {
     if (grindCredit) {
       mergeKills(grindCredit.killsByMonster, cachedCombat.credit.killsByMonster);
-      mergeKills(grindCredit.dungeonKillsByMonster, cachedCombat.credit.dungeonKillsByMonster);
+      grindCredit.fights.push(...cachedCombat.credit.fights);
     }
     addCredit(
       grindCredit,
@@ -502,6 +498,7 @@ export function simulateCombatPets(params: {
         ? evaluateStrongholdClear({ snapshot, strongholdId: shId, mods, allowManualClears: allowManualBossClears })
         : {
             seconds: 600,
+            fights: [],
             xpPerClear: { attack: 0, strength: 0, defence: 0, hitpoints: 0, ranged: 0, magic: 0, prayer: 0, slayer: 0 },
             foodHpPerClear: 0,
             prayerPointsPerClear: 0,
@@ -519,6 +516,7 @@ export function simulateCombatPets(params: {
       const pMiss = Math.pow(1 - 1 / weight, credited);
       const expectedClears = prereqClears + q.expected * pMiss;
       for (const mid of sh?.monsterIds ?? []) addKills(localCombatCredit.killsByMonster, mid, expectedClears);
+      addClearFights(localCombatCredit, clear, expectedClears);
       addCredit(localCombatCredit, clear.xpPerClear, expectedClears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
       const strongholdPart = {
         expectedHours: expectedClears * hoursPerClear,
@@ -555,7 +553,7 @@ export function simulateCombatPets(params: {
           const uncreditedClears = Math.max(0, remClears - creditedClears);
           dungeonPetClears[pet.sourceId] = uncreditedClears;
           addCredit(localCombatCredit, clear.xpPerClear, uncreditedClears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
-          addDungeonClearKills(localCombatCredit, snapshot, pet.sourceId, uncreditedClears);
+          addDungeonClearKills(localCombatCredit, clear, uncreditedClears);
           const fixedDungeonPart = {
             expectedHours: uncreditedClears * hoursPerAttempt,
             p50Hours: uncreditedClears * hoursPerAttempt,
@@ -574,7 +572,7 @@ export function simulateCombatPets(params: {
           const residualExp = q.expected * pMiss;
           dungeonPetClears[pet.sourceId] = residualExp;
           addCredit(localCombatCredit, clear.xpPerClear, residualExp, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
-          addDungeonClearKills(localCombatCredit, snapshot, pet.sourceId, residualExp);
+          addDungeonClearKills(localCombatCredit, clear, residualExp);
           const dungeonPart = {
             expectedHours: residualExp * hoursPerAttempt,
             p50Hours: Math.max(0, q.p50 - creditedClears) * hoursPerAttempt,
@@ -606,6 +604,7 @@ export function simulateCombatPets(params: {
           });
           hoursPerAttempt = fight.secondsPerKill / 3600;
           addKills(localCombatCredit.killsByMonster, m.id, remKills);
+          if (remKills > 0) localCombatCredit.fights.push({ monster: m, count: remKills, fight });
           addCredit(
             localCombatCredit,
             fight.xpPerKill,
@@ -641,7 +640,7 @@ export function simulateCombatPets(params: {
           : [];
         if (areaMonsters.length > 0) {
           let fastest: ReturnType<typeof evaluateBestMonsterFight> | undefined;
-          let fastestId = "";
+          let fastestMonster = areaMonsters[0]!;
           for (const am of areaMonsters) {
             const f = evaluateBestMonsterFight({
               snapshot,
@@ -652,12 +651,13 @@ export function simulateCombatPets(params: {
             });
             if (!fastest || f.secondsPerKill < fastest.secondsPerKill) {
               fastest = f;
-              fastestId = am.id;
+              fastestMonster = am;
             }
           }
           if (fastest) {
             const h = fastest.secondsPerKill / 3600;
-            addKills(localCombatCredit.killsByMonster, fastestId, residualExp);
+            addKills(localCombatCredit.killsByMonster, fastestMonster.id, residualExp);
+            if (residualExp > 0) localCombatCredit.fights.push({ monster: fastestMonster, count: residualExp, fight: fastest });
             addCredit(
               localCombatCredit,
               fastest.xpPerKill,
@@ -689,7 +689,7 @@ export function simulateCombatPets(params: {
   combatCache.set(combatKey, { rng: combatRng, credit: localCombatCredit, rows, dungeonPetClears });
   if (grindCredit) {
     mergeKills(grindCredit.killsByMonster, localCombatCredit.killsByMonster);
-    mergeKills(grindCredit.dungeonKillsByMonster, localCombatCredit.dungeonKillsByMonster);
+    grindCredit.fights.push(...localCombatCredit.fights);
   }
   addCredit(
     grindCredit,

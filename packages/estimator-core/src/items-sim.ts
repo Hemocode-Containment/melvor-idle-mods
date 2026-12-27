@@ -1,4 +1,5 @@
 import {
+  addClearFights,
   addDungeonClearKills,
   addKills,
   emptyCombatGrindCredit,
@@ -6,7 +7,7 @@ import {
   evaluateBestMonsterFight,
   evaluateDetailedDungeonClear,
 } from "./combat-sim.ts";
-import type { CombatGrindCredit } from "./combat-sim.ts";
+import type { CombatGrindCredit, ScheduledFight } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
 import { addCredit, evaluateStrongholdClear } from "./pets-sim.ts";
 import { effectiveActionIntervalMs } from "./mastery-sim.ts";
@@ -579,7 +580,7 @@ export function estimateItemsAndEconomy(params: {
   masteryRemainingBySkill: Record<string, number>;
   passiveGpEarned: number;
   slayerCoinsPerHour: number;
-  slayerKillsPerHour?: Record<string, number>;
+  slayerFightsPerHour?: ScheduledFight[];
   remainingMonstersHours: number;
   estimatedTotalCombatHours?: number;
 }): ItemsAndEconomyResult {
@@ -661,11 +662,12 @@ export function estimateItemsAndEconomy(params: {
     return hit;
   };
 
-  const creditMonster = (id: string, kills: number, fight = getMonster(id)) => {
+  const creditMonster = (id: string, kills: number, fight = getMonster(id), onTask = false, monster = snapshot.monsters[id]) => {
     addKills(grindCredit.killsByMonster, id, kills);
-    const areaId = snapshot.monsters[id]?.slayerAreaId;
+    const areaId = monster?.slayerAreaId;
     if (areaId) addKills(slayerAreaKillsCredited, areaId, kills);
-    if (!fight) return;
+    if (!fight || !monster || kills <= 0) return;
+    grindCredit.fights.push({ monster, count: kills, fight, onTask });
     const hours = fight.secondsPerKill / 3600;
     addCredit(grindCredit, fight.xpPerKill, kills, fight.foodHpPerHour * hours,
       fight.prayerPointsPerHour * hours, fight.runesPerHour * hours);
@@ -674,7 +676,7 @@ export function estimateItemsAndEconomy(params: {
   const creditDungeon = (id: string, clears: number) => {
     const clear = getDungeon(id);
     dungeonClearsCredited[id] = clears;
-    addDungeonClearKills(grindCredit, snapshot, id, clears);
+    addDungeonClearKills(grindCredit, clear, clears);
     addCredit(grindCredit, clear.xpPerClear, clears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
   };
 
@@ -1197,6 +1199,7 @@ export function estimateItemsAndEconomy(params: {
       if (tier === "Superior") {
         const clear = getSuperiorClear(id);
         for (const mid of roster) addKills(grindCredit.killsByMonster, mid, clears);
+        addClearFights(grindCredit, clear, clears);
         addCredit(grindCredit, clear.xpPerClear, clears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
       } else {
         for (const mid of roster) creditMonster(mid, clears);
@@ -1285,16 +1288,12 @@ export function estimateItemsAndEconomy(params: {
   deterministicHours += activeScFarmHours;
   const slayerTaskKills: Record<string, number> = {};
   if (activeScFarmHours > 0) {
-    const taskMix = params.slayerKillsPerHour ??
-      estimateSlayerCoinsPerHour(snapshot, mods, snapshot.skills["melvorD:Slayer"]?.level ?? 1).killsPerHour;
-    for (const [id, rate] of Object.entries(taskMix)) {
-      const kills = rate * activeScFarmHours;
-      const monster = snapshot.monsters[id]!;
-      const fight = evaluateBestMonsterFight({
-        snapshot, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true,
-      });
-      slayerTaskKills[id] = kills;
-      creditMonster(id, kills, fight);
+    const taskMix = params.slayerFightsPerHour ??
+      estimateSlayerCoinsPerHour(snapshot, mods, snapshot.skills["melvorD:Slayer"]?.level ?? 1).fightsPerHour;
+    for (const sample of taskMix) {
+      const kills = sample.count * activeScFarmHours;
+      addKills(slayerTaskKills, sample.monster.id, kills);
+      creditMonster(sample.monster.id, kills, sample.fight, true, sample.monster);
     }
   }
 
