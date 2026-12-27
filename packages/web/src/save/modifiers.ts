@@ -175,6 +175,40 @@ export function resolveEquippedWeapon(
   return quiver?.occupiesSlots?.includes("melvorD:Weapon") ? quiver : undefined;
 }
 
+export function getActiveSummoningSynergy(
+  parsed: ParsedSaveFile,
+  catalog: CapeCatalogV2
+): { key: string; familiarIds: string[]; modifiers: ModEffectSpec[] } | undefined {
+  const setIndex = parsed.combat.player.equipmentSet ?? 0;
+  const equipmentSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
+  const marks = [...catalog.summoningTemplates, ...(catalog.activeOnlySummoning?.marks ?? [])];
+  const familiarIds = (equipmentSet?.equipment ?? [])
+    .filter((slot) => slot.equipped && slot.item && (slot.slot === "melvorD:Summon1" || slot.slot === "melvorD:Summon2"))
+    .map((slot) => marks.find((mark) => mark.productItemId === slot.item)?.id)
+    .filter((id): id is string => Boolean(id))
+    .sort();
+  if (familiarIds.length !== 2) return undefined;
+
+  const summonSpecific = parsed.skills["melvorD:Summoning"]?.skillSpecific as
+    | { marksUnlocked?: Record<string, number> }
+    | undefined;
+  const marksUnlocked = summonSpecific?.marksUnlocked ?? {};
+  const markLevels = catalog.data.skillCatalog?.summoningMarkLevels ?? [1, 6, 16, 31, 46, 61];
+  const markLevelFor = (id: string): number => {
+    const index = markLevels.findIndex((required) => (marksUnlocked[id] ?? 0) < required);
+    return index === -1 ? markLevels.length : index;
+  };
+  const [a, b] = familiarIds as [string, string];
+  const tierA = marks.find((mark) => mark.id === a)?.tier;
+  const tierB = marks.find((mark) => mark.id === b)?.tier;
+  if (tierA === undefined || tierB === undefined || tierA >= markLevelFor(b) || tierB >= markLevelFor(a)) return undefined;
+
+  const key = familiarIds.join("|");
+  const modifiers = (catalog.data.synergyCatalog ?? []).find((synergy) => synergy.key === key)?.modifiers
+    ?? catalog.activeOnlySummoning?.modifiers[key];
+  return modifiers === undefined ? undefined : { key, familiarIds, modifiers };
+}
+
 export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCatalogV2): ActiveModifier[] {
   const out: ActiveModifier[] = [];
   const allItems = catalog.allItemModifiers ?? {};
@@ -403,36 +437,8 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
     });
   }
 
-  // Active summoning synergy from equipped familiars (only when mark levels unlock the synergy).
-  const familiarSlots = (equipmentSet?.equipment ?? []).filter(
-    (slot) => slot.equipped && slot.item && (slot.slot === "melvorD:Summon1" || slot.slot === "melvorD:Summon2")
-  );
-  const familiarIds = familiarSlots
-    .map((slot) => catalog.summoningTemplates.find((m) => m.productItemId === slot.item)?.id)
-    .filter((id): id is string => Boolean(id))
-    .sort();
-  if (familiarIds.length === 2) {
-    const summonSpecific = parsed.skills["melvorD:Summoning"]?.skillSpecific as
-      | { marksUnlocked?: Record<string, number> }
-      | undefined;
-    const marksUnlocked = summonSpecific?.marksUnlocked ?? {};
-    const markLevels = catalog.data.skillCatalog?.summoningMarkLevels ?? [1, 6, 16, 31, 46, 61];
-    const markLevelFor = (markId: string): number => {
-      const count = marksUnlocked[markId] ?? 0;
-      const idx = markLevels.findIndex((required) => count < required);
-      return idx === -1 ? markLevels.length : idx;
-    };
-    const tierById = new Map(catalog.summoningTemplates.map((m) => [m.id, m.tier]));
-    const [famA, famB] = familiarIds as [string, string];
-    const unlocked =
-      (tierById.get(famA) ?? 0) < markLevelFor(famB) &&
-      (tierById.get(famB) ?? 0) < markLevelFor(famA);
-    if (unlocked) {
-      const key = familiarIds.join("|");
-      const synergy = (catalog.data.synergyCatalog ?? []).find((s) => s.key === key);
-      addEffects(out, `synergy:${key}`, synergy?.modifiers);
-    }
-  }
+  const synergy = getActiveSummoningSynergy(parsed, catalog);
+  if (synergy) addEffects(out, `synergy:${synergy.key}`, synergy.modifiers);
 
   return out;
 }

@@ -321,6 +321,11 @@ export interface CapeCatalogV2 {
   prayerModifiers: Record<string, ModEffectSpec[]>;
   astrologyTemplates: AstrologyConstellationStatic[];
   summoningTemplates: SummoningMarkStatic[];
+  // Expansion familiars can affect a base-game fight without counting toward completion.
+  activeOnlySummoning?: {
+    marks: Array<Pick<SummoningMarkStatic, "id" | "tier" | "productItemId">>;
+    modifiers: Record<string, ModEffectSpec[]>;
+  };
   gamemodes: GamemodeStatic[];
   normalCombatTriangleSet: Record<string, CombatTriangleStatic>;
   normalResistanceCapPct: number;
@@ -701,18 +706,32 @@ function buildAllAgilityObstacleOrder(liveGame: LiveRecord): string[] {
   });
 }
 
-function buildSynergyOrder(liveGame: LiveRecord): string[] {
-  return asArray(asRecord(asRecord(liveGame.summoning)?.synergies)).flatMap((raw) => {
+export function buildSummoningSynergies(liveGame: LiveRecord): Pick<CapeCatalogV2, "synergyOrder" | "activeOnlySummoning"> {
+  const synergyOrder: string[] = [];
+  const activeOnlySummoning: NonNullable<CapeCatalogV2["activeOnlySummoning"]> = { marks: [], modifiers: {} };
+  for (const raw of asArray(asRecord(liveGame.summoning)?.synergies)) {
     const synergy = asRecord(raw);
-    const id = typeof synergy?.id === "string" ? synergy.id : undefined;
-    const summons = asArray(synergy?.summons).flatMap((s) => {
-      const summonId = asRecord(s)?.id;
-      return typeof summonId === "string" ? [summonId] : [];
-    });
-    if (summons.length >= 2) return [[summons[0]!, summons[1]!].sort().join("|")];
-    if (id) return [id];
-    return [];
-  });
+    const [a, b] = asArray(synergy?.summons);
+    const idA = getPathId(a);
+    const idB = getPathId(b);
+    if (!idA || !idB) {
+      if (typeof synergy?.id === "string") synergyOrder.push(synergy.id);
+      continue;
+    }
+    const key = [idA, idB].sort().join("|");
+    synergyOrder.push(key);
+    if (key !== "melvorF:Cyclops|melvorTotH:Spectre" && key !== "melvorF:GolbinThief|melvorTotH:Spectre") continue;
+
+    if (!activeOnlySummoning.marks.length) {
+      const spectre = asRecord(idA === "melvorTotH:Spectre" ? a : b);
+      const tier = readNum(spectre?.tier);
+      const productItemId = getPathId(spectre?.product);
+      if (tier === undefined || !productItemId) continue;
+      activeOnlySummoning.marks.push({ id: "melvorTotH:Spectre", tier, productItemId });
+    }
+    activeOnlySummoning.modifiers[key] = mapModEffects(synergy?.modifiers);
+  }
+  return { synergyOrder, activeOnlySummoning };
 }
 
 function buildWoodcuttingRandomProducts(liveGame: LiveRecord): WoodcuttingRandomProductStatic[] {
@@ -1004,7 +1023,7 @@ export function buildCapeCatalog(nowIso: string = new Date().toISOString()): Cap
       ) ?? 70,
     attackStyles: buildAttackStyles(liveRecord),
     allAgilityObstacleOrder: buildAllAgilityObstacleOrder(liveRecord),
-    synergyOrder: buildSynergyOrder(liveRecord),
+    ...buildSummoningSynergies(liveRecord),
     fishingAreas: buildFishingAreas(liveRecord),
     woodcuttingRandomProducts: buildWoodcuttingRandomProducts(liveRecord),
     townshipBuildings: buildTownshipBuildings(liveRecord),

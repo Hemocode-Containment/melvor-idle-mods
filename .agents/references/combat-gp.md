@@ -46,7 +46,7 @@ Monster drops also add `+X GP from Monster drops` (`flatCurrencyGainFromMonsterD
 | `currencyGainOnRegenBasedOnHPGained` | % of HP regenerated | `Golbin Thief + Unicorn` | |
 | `currencyGainOnMonsterKillBasedOnEvasion` | % of monster evasion per kill | `Golbin Thief + Occultist` | |
 | `flatCurrencyGainOnMonsterKillBasedOnCombatLevel` | × combat level per kill | none | Abyssal synergy |
-| `currencyGainBasedOnSummonDamage` | % of summon damage | none | `Golbin Thief + Spectre` |
+| `currencyGainBasedOnSummonDamage` | % of summon damage | none | TotH `Golbin Thief + Spectre` (1,000%) |
 
 `Golbin Thief + Dragon` adds `+200%` drop GP while the monster burns. The `Dragon` applies `Burn` (2.5 s) on 10% of attacks, so the model uses about 8% uptime.
 
@@ -64,10 +64,12 @@ These share the modifier names above but only ever pay Slayer Coins (checked by 
 | --- | --- | --- | --- |
 | `currencyGainFromLifesteal` | % of healing | `Wolf + Cyclops`, `Slayer_Harvest_Scroll` | Abyssal |
 | `currencyGainPerMagicDamageDealtOnSlayerTask` | % of damage on task | `Witch + Cyclops` | |
-| `flatCurrencyGainOnHitOnSlayerTask` | per hit on task, × monster DR | none | TotH `Cyclops + Spectre` |
+| `flatCurrencyGainOnHitOnSlayerTask` | 1 SC per point of the monster's Normal equipment resistance per hit on task | none | TotH `Cyclops + Spectre` |
 | `currencyGainPerDamageDealt` | % of damage | none | TotH `Cyclops + Lightning Spirit` / `Siren` (conditional) |
 | `currencyGainPerPoisonDamage` | % of poison damage | none | TotH `Cyclops + Spider`, AoD `SlayerRelic1` |
 
 `Slayer_Harvest_Scroll` applies only while dealing Normal damage, which all base-game combat does.
+
+`Spectre` is tier 5, so its partner needs mark level 6 (61 marks). `Spectre` needs mark level 4 (31 marks) with tier 3 `Cyclops`, or level 2 (6 marks) with tier 1 `Golbin Thief`. Both tablets must be equipped. These TotH synergies can pay on base-game monsters but do not count toward base-game completion. Source: [wiki game data](https://wiki.melvoridle.com/index.php?title=Module:GameData/data&action=raw), Spectre recipe and the two `summonIDs` pairs.
 
 Sources: wiki `Monsters`, `Combat/Boosts`, `Burn`, `Module:GameData/data`, `data2`, `data3` (every combat currency modifier in them is listed above). Payout order and triggers come from the live v1.3.1 client (`dropEnemyCurrency`, `addCurrency`, `onHit`, `onBeingHit`, `rewardCurrencyForDamage`, `rewardCurrencyForKill`, `increaseDungeonProgress`).

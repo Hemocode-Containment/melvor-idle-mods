@@ -12,6 +12,7 @@ import type { ParsedSaveFile } from "./decode.ts";
 import {
   collectActiveModifiers,
   createModifierTable,
+  getActiveSummoningSynergy,
   DEFAULT_REALM_ID,
   resolveEquippedWeapon,
   type ModifierQuery,
@@ -1048,39 +1049,10 @@ function buildCombatPlayer(
       ? { aurora: { id: auraId, stats: { modifiers: toRawModifiers(auraTemplate?.modifiers) } } }
       : {}),
   };
-  const familiarIds = activeSlots
-    .filter((slot) => slot.equipped && slot.item && (slot.slot === "melvorD:Summon1" || slot.slot === "melvorD:Summon2"))
-    .map((slot) => catalog.summoningTemplates.find((m) => m.productItemId === slot.item)?.id)
-    .filter((id): id is string => Boolean(id))
-    .sort();
-  let activeSummoningSynergy: Record<string, unknown> | undefined;
-  if (familiarIds.length === 2) {
-    const summonSpecific = parsed.skills["melvorD:Summoning"]?.skillSpecific as
-      | { marksUnlocked?: Record<string, number> }
-      | undefined;
-    const marksUnlocked = summonSpecific?.marksUnlocked ?? {};
-    const markLevels = catalog.data.skillCatalog?.summoningMarkLevels ?? [1, 6, 16, 31, 46, 61];
-    const markLevelFor = (markId: string): number => {
-      const count = marksUnlocked[markId] ?? 0;
-      const idx = markLevels.findIndex((required) => count < required);
-      return idx === -1 ? markLevels.length : idx;
-    };
-    const tierById = new Map(catalog.summoningTemplates.map((m) => [m.id, m.tier]));
-    const [famA, famB] = familiarIds as [string, string];
-    const synergyUnlocked =
-      (tierById.get(famA) ?? 0) < markLevelFor(famB) &&
-      (tierById.get(famB) ?? 0) < markLevelFor(famA);
-    if (synergyUnlocked) {
-      const key = familiarIds.join("|");
-      const synergy = (catalog.data.synergyCatalog ?? []).find((s) => s.key === key);
-      if (synergy) {
-        activeSummoningSynergy = {
-          summons: familiarIds.map((id) => ({ id })),
-          modifiers: toRawModifiers(synergy.modifiers),
-        };
-      }
-    }
-  }
+  const synergy = getActiveSummoningSynergy(parsed, catalog);
+  const activeSummoningSynergy = synergy
+    ? { summons: synergy.familiarIds.map((id) => ({ id })), modifiers: toRawModifiers(synergy.modifiers) }
+    : undefined;
 
   const passiveSlotUnlocked = (parsed.combat.event.dungeonCompletions["melvorF:Into_the_Mist"] ?? 0) > 0;
 

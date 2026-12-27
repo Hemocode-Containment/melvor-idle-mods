@@ -3,10 +3,10 @@ import { resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
-import type { CapeCatalogV2 } from "./catalog-capture.ts";
+import { buildSummoningSynergies, type CapeCatalogV2 } from "./catalog-capture.ts";
 import { decodeSave } from "./decode.ts";
 import { buildSnapshotFromSave } from "./game-adapter.ts";
-import { collectActiveModifiers } from "./modifiers.ts";
+import { collectActiveModifiers, createModifierTable } from "./modifiers.ts";
 import { createSyntheticParsedSave } from "./test-fixtures.ts";
 
 const CATALOG_PATH = resolve(process.cwd(), "packages/web/static/catalog.json.gz.b64");
@@ -70,6 +70,120 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(buildSnapshotFromSave(unlockedSynergySave, catalog).activeSummoningSynergyKey).toBe(
       "melvorF:Crow|melvorF:Monkey"
     );
+  });
+
+  it("captures expansion synergy metadata without changing base-game summoning templates", () => {
+    const spectre = { id: "melvorTotH:Spectre", tier: 5, product: { id: "melvorTotH:Summoning_Familiar_Spectre" } };
+    const capture = buildSummoningSynergies({
+      summoning: {
+        synergies: [
+          {
+            summons: [{ id: "melvorF:GolbinThief" }, spectre],
+            modifiers: [{ modifier: { id: "melvorD:currencyGainBasedOnSummonDamage" }, value: 1000, currency: { id: "melvorD:GP" } }],
+          },
+          {
+            summons: [{ id: "melvorF:Cyclops" }, spectre],
+            modifiers: [{ modifier: { id: "melvorD:flatCurrencyGainOnHitOnSlayerTask" }, value: 1, currency: { id: "melvorD:SlayerCoins" }, damageType: { id: "melvorD:Normal" } }],
+          },
+          { summons: [{ id: "melvorF:Wolf" }, spectre], modifiers: [] },
+        ],
+      },
+    });
+    expect(capture.activeOnlySummoning).toEqual(catalog.activeOnlySummoning);
+    expect(capture.synergyOrder).toContain("melvorF:Wolf|melvorTotH:Spectre");
+    expect(catalog.summoningTemplates.some((mark) => mark.id === spectre.id)).toBe(false);
+  });
+
+  it.each([
+    {
+      familiar: "Cyclops",
+      spectreMarks: 31,
+      modifier: "melvorD:flatCurrencyGainOnHitOnSlayerTask",
+      currencyId: "melvorD:SlayerCoins",
+      damageTypeId: "melvorD:Normal",
+      payout: 1,
+    },
+    {
+      familiar: "GolbinThief",
+      spectreMarks: 6,
+      modifier: "melvorD:currencyGainBasedOnSummonDamage",
+      currencyId: "melvorD:GP",
+      damageTypeId: undefined,
+      payout: 1000,
+    },
+  ])("captures the unlocked $familiar–Spectre effect without expanding base completion", ({
+    familiar, spectreMarks, modifier, currencyId, damageTypeId, payout,
+  }) => {
+    const familiarItem = familiar === "GolbinThief" ? "Golbin_Thief" : familiar;
+    const key = `melvorF:${familiar}|melvorTotH:Spectre`;
+    const save = (baseMarks: number, otherMarks: number) => createSyntheticParsedSave({
+      activeNamespaces: ["melvorD", "melvorF", "melvorTotH"],
+      equipment: [
+        { slot: "melvorD:Summon1", item: `melvorF:Summoning_Familiar_${familiarItem}` },
+        { slot: "melvorD:Summon2", item: "melvorTotH:Summoning_Familiar_Spectre" },
+      ],
+      skills: {
+        "melvorD:Summoning": {
+          xp: 1_000_000,
+          unlocked: true,
+          skillSpecific: { marksUnlocked: { [`melvorF:${familiar}`]: baseMarks, "melvorTotH:Spectre": otherMarks } },
+        },
+      },
+    });
+
+    const unlocked = save(61, spectreMarks);
+    const snapshot = buildSnapshotFromSave(unlocked, catalog);
+    const baseline = buildSnapshotFromSave(save(60, spectreMarks), catalog);
+    const active = collectActiveModifiers(unlocked, catalog);
+    const table = createModifierTable(active);
+    expect(active.filter((entry) => entry.source === `synergy:${key}`)).toHaveLength(1);
+    expect(table.getValue(modifier, { currencyId, damageTypeId })).toBe(payout);
+    expect(table.getValue(modifier, { currencyId: "melvorItA:AbyssalPieces", damageTypeId })).toBe(0);
+    if (damageTypeId) expect(table.getValue(modifier, { currencyId, damageTypeId: "melvorItA:Abyssal" })).toBe(0);
+    expect(snapshot.activeSummoningSynergyKey).toBe(key);
+    if (familiar === "Cyclops") {
+      expect(snapshot.combat.passiveModifiers?.slayerCoinPerTaskHitPerResistance).toBe(1);
+      expect(snapshot.combatGp?.perTaskHitPerResistance).toBe(0);
+    } else {
+      expect(snapshot.combatGp?.summonDamagePct).toBe(1000);
+      expect(snapshot.combat.passiveModifiers?.slayerCoinPerTaskHitPerResistance).toBe(0);
+    }
+    expect(snapshot.summoningMarks).toEqual(baseline.summoningMarks?.map((mark) =>
+      mark.id === `melvorF:${familiar}` ? { ...mark, count: 61 } : mark
+    ));
+    expect(snapshot.synergyCatalog).toEqual(baseline.synergyCatalog);
+    expect(snapshot.unlockedSummoningSynergies).toEqual(baseline.unlockedSummoningSynergies);
+    expect(snapshot.summoningMarks?.some((mark) => mark.id === "melvorTotH:Spectre")).toBe(false);
+    expect(snapshot.synergyCatalog?.some((entry) => entry.key === key)).toBe(false);
+    expect(snapshot.unlockedSummoningSynergies?.includes(key)).toBe(false);
+
+    for (const locked of [save(60, spectreMarks), save(61, spectreMarks - 1)]) {
+      const lockedSnapshot = buildSnapshotFromSave(locked, catalog);
+      expect(lockedSnapshot.activeSummoningSynergyKey).toBeUndefined();
+      expect(collectActiveModifiers(locked, catalog).some((entry) => entry.source === `synergy:${key}`)).toBe(false);
+      expect(lockedSnapshot.combat.passiveModifiers?.slayerCoinPerTaskHitPerResistance).toBe(0);
+      expect(lockedSnapshot.combatGp?.summonDamagePct).toBe(0);
+    }
+  });
+
+  it("only activates Spectre synergy in the active equipment set", () => {
+    const save = createSyntheticParsedSave({
+      equipment: [
+        { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Cyclops" },
+        { slot: "melvorD:Summon2", item: "melvorTotH:Summoning_Familiar_Spectre" },
+      ],
+      skills: {
+        "melvorD:Summoning": {
+          xp: 1_000_000,
+          unlocked: true,
+          skillSpecific: { marksUnlocked: { "melvorF:Cyclops": 61, "melvorTotH:Spectre": 31 } },
+        },
+      },
+    });
+    const sets = save.combat.player.equipmentSets;
+    sets.push({ ...sets[0]!, equipment: [] });
+    save.combat.player.equipmentSet = 1;
+    expect(buildSnapshotFromSave(save, catalog).combat.passiveModifiers?.slayerCoinPerTaskHitPerResistance).toBe(0);
   });
 
   it("uses only Melvor's Agility course and mastery when the Abyss is selected", () => {
