@@ -6,6 +6,61 @@ import {
 } from "./snapshot.ts";
 
 describe("snapshot", () => {
+  it("asks the live game for realm-scoped skill modifiers", () => {
+    class ModifierQuery {
+      constructor(public scope: { realm?: unknown }) {}
+    }
+    const skill = {
+      id: "melvorD:Mining",
+      namespace: "melvorD",
+      name: "Mining",
+      level: 99,
+      xp: 13_034_431,
+      modQuery: new ModifierQuery({}),
+      actions: { allObjects: [] },
+    };
+    const snap = captureCompletionSnapshot({
+      defaultRealm: { id: "melvorD:Melvor" },
+      skills: { allObjects: [skill] },
+      modifiers: {
+        getValue: (id: string, query: ModifierQuery) => (id === "melvorD:flatSkillInterval" && query.scope.realm ? -200 : 0),
+      },
+    } as unknown as Game);
+    expect(snap.skills["melvorD:Mining"]?.flatIntervalModMs).toBe(-200);
+  });
+
+  it("keeps native Agility obstacle bonuses separate from global GP and falls back to scoped modifiers", () => {
+    const obstacle = { id: "melvorF:PitJump", namespace: "melvorF", name: "Pit Jump", level: 30 };
+    const gp = { id: "melvorD:GP", modQuery: {} };
+    const skill = {
+      id: "melvorD:Agility",
+      namespace: "melvorD",
+      name: "Agility",
+      level: 99,
+      hasMastery: true,
+      actions: { allObjects: [obstacle] },
+      actionMastery: new Map(),
+      getCurrencyModifierQuery: () => obstacle,
+    };
+    const capture = (getCurrencyModifier?: (currency: unknown, action: unknown) => number) =>
+      captureCompletionSnapshot({
+        defaultRealm: { id: "melvorD:Melvor" },
+        gp,
+        skills: { allObjects: [{ ...skill, getCurrencyModifier }] },
+        modifiers: {
+          getValue: (id: string, query: unknown) => {
+            if (id === "melvorD:currencyGain") return query === obstacle ? 15 : 10;
+            return id === "melvorD:flatCurrencyGain" && query === obstacle ? 7 : 0;
+          },
+        },
+      } as unknown as Game).skills[skill.id]?.masteryActions[0];
+
+    expect(capture((currency, action) => currency === gp && action === obstacle ? 65 : 0)).toMatchObject({
+      agilityGpGainPct: 55, agilityFlatGp: 7,
+    });
+    expect(capture()).toMatchObject({ agilityGpGainPct: 5, agilityFlatGp: 7 });
+  });
+
   it("extracts Base Game skills, items, monsters, pets, and flags while ignoring expansion entries", () => {
     const mockMap = (entries: Array<[string, number]>) => ({
       getCompValue: (ns: string) =>

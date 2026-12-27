@@ -1,4 +1,4 @@
-import type { RngRangeHours, SkillSnapshot } from "./types.ts";
+import type { CompletionSnapshot, RngRangeHours, SkillSnapshot } from "./types.ts";
 
 export const TICK_INTERVAL_MS = 50;
 export const MIN_ACTION_INTERVAL_MS = 250;
@@ -35,16 +35,64 @@ export function thievingGpFallbackGp(levelReq: number): number {
   return 220 + levelReq * 26;
 }
 
-/**
- * Mean pickpocketed GP per success before GP%: a uniform 1..max roll (its low end raised by any
- * minimum-roll bonus) plus flat GP. An NPC with loot data but no currency drop rolls nothing.
- */
-export function thievingGpPerSuccess(act: SkillSnapshot["masteryActions"][number]): number {
-  const rolledGp =
-    act.maxCurrencyGp !== undefined
-      ? act.maxCurrencyGp * 0.5 * (1 + (act.thievingMinGpPct ?? 0) / 100)
-      : act.expectedLootGp !== undefined ? 0 : thievingGpFallbackGp(act.levelReq);
-  return rolledGp + (act.thievingFlatGp ?? 0);
+/** Thieving adds its own flat GP before Skill.modifyCurrencyReward applies GP% and general flat GP. */
+export function thievingGpPerSuccess(
+  act: SkillSnapshot["masteryActions"][number],
+  extraPct: number,
+  familiarGp = 0
+): number {
+  const mult = 1 + (extraPct + (act.thievingGpGainPct ?? 0)) / 100;
+  const before = (act.thievingFlatGp ?? 0) + familiarGp;
+  const after = act.thievingFlatRewardGp ?? 0;
+  const max = act.maxCurrencyGp;
+  if (max === undefined) {
+    if (act.expectedLootGp !== undefined) return 0;
+    return Math.max(0, Math.floor((thievingGpFallbackGp(act.levelReq) + before) * mult) + after);
+  }
+  if (max === 0) return 0;
+  const min = Math.max(1, Math.floor((max * (act.thievingMinGpPct ?? 0)) / 100));
+  return meanGpReward(min, max, before, mult, after);
+}
+
+/** Both skills and combat floor each integer roll before adding the general flat reward. */
+function meanGpReward(min: number, max: number, before: number, mult: number, after: number): number {
+  if (Number.isInteger(mult) && mult >= 0 && (min + before) * mult + after >= 0) {
+    return ((min + max) / 2 + before) * mult + after;
+  }
+  let total = 0;
+  for (let roll = min; roll <= max; roll++) {
+    total += Math.max(0, Math.floor((roll + before) * mult) + after);
+  }
+  return total / (max - min + 1);
+}
+
+/** A zero monster roll skips addCurrency entirely unless the monster-specific bonus raises it. */
+export function meanMonsterDropGp(
+  { min, max }: { min: number; max: number },
+  pct: number,
+  flatPerDrop = 0,
+  flatPerReward = 0
+): number {
+  const first = Math.max(min, 1 - Math.ceil(flatPerDrop));
+  if (first > max) return 0;
+  const paid = meanGpReward(first, max, flatPerDrop, 1 + pct / 100, flatPerReward);
+  return first === min ? paid : paid * (max - first + 1) / (max - min + 1);
+}
+
+/** GP from `kills` of each monster; `extraPct` is GP% beyond the save's live global and combat bonuses. */
+export function monsterCoinGp(
+  snapshot: CompletionSnapshot,
+  kills: Record<string, number>,
+  extraPct: number
+): number {
+  const { dropGainPct = 0, flatPerDrop = 0, flatPerReward = 0 } = snapshot.combatGp ?? {};
+  const pct = snapshot.globalModifiers.currencyGainPct + dropGainPct + extraPct;
+  let total = 0;
+  for (const [monsterId, count] of Object.entries(kills)) {
+    const drop = snapshot.monsters[monsterId]?.gpDrop;
+    if (drop) total += count * meanMonsterDropGp(drop, pct, flatPerDrop, flatPerReward);
+  }
+  return total;
 }
 
 /**

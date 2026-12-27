@@ -3,6 +3,9 @@ import type { ModEffectSpec } from "@melvor-idle-mods/estimator-core";
 import type { CapeCatalogV2 } from "./catalog-capture.ts";
 import type { ParsedSaveFile } from "./decode.ts";
 
+// The estimator models Melvor even when the player saved with the Abyss selected.
+export const DEFAULT_REALM_ID = "melvorD:Melvor";
+
 export interface ModifierQuery {
   skillId?: string;
   currencyId?: string;
@@ -233,8 +236,7 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
   const agilitySpecific = parsed.skills["melvorD:Agility"]?.skillSpecific as
     | { courses?: Record<string, { builtObstacles?: Record<string, string>; builtPillars?: Record<string, string> }> }
     | undefined;
-  const courses = agilitySpecific?.courses ?? {};
-  const course = courses[parsed.realm] ?? courses["melvorD:Melvor"] ?? Object.values(courses)[0];
+  const course = agilitySpecific?.courses?.[DEFAULT_REALM_ID];
   for (const obstacleId of Object.values(course?.builtObstacles ?? {})) {
     const allMods = catalog.allAgilityObstacleModifiers?.[obstacleId];
     if (allMods) {
@@ -303,7 +305,7 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
     const pool = parsedSkill?.mastery?.masteryPool;
     if (!pool) continue;
     const cap = skill.baseMasteryPoolCap ?? Math.max(1, skill.actions.length * 500_000);
-    const poolXp = pool[parsed.realm] ?? pool["melvorD:Melvor"] ?? 0;
+    const poolXp = pool[DEFAULT_REALM_ID] ?? 0;
     const percent = (poolXp / cap) * 100;
     for (const bonus of skill.poolBonuses) {
       if (percent >= bonus.percent) addEffects(out, `pool:${skill.id}:${bonus.percent}`, bonus.modifiers);

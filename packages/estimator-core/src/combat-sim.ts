@@ -137,6 +137,8 @@ export interface CombatCompletionSimulation {
   remainingXpBySkill: Record<string, number>;
   /** Estimated Slayer Coins earned per hour on best unlocked Slayer Tasks. */
   slayerCoinsPerHour: number;
+  /** Kills made while training the residual combat levels, for coin drops. */
+  killsByMonster: Record<string, number>;
   /** Total upkeep hours (Cooking/Fishing food + RC/AltMagic runes + Prayer bones/urns) needed for combat. */
   upkeepHours: number;
   /** Best simulated loadouts per style in `milestone` and `owned` modes. */
@@ -2157,6 +2159,29 @@ export interface CombatGrindCredit {
   foodHpUsed: number;
   prayerPointsUsed: number;
   runesUsed: number;
+  /** Kills scheduled outside dungeons, for coin drops. */
+  killsByMonster: Record<string, number>;
+}
+
+/** Adds `count` kills of one monster to a kill tally. */
+export function addKills(kills: Record<string, number>, monsterId: string, count: number): void {
+  if (count > 0) kills[monsterId] = (kills[monsterId] ?? 0) + count;
+}
+
+/** Adds the one coin-paying kill of each dungeon clear: its last monster. */
+export function addDungeonClearKills(
+  kills: Record<string, number>,
+  snapshot: CompletionSnapshot,
+  dungeonId: string,
+  clears: number
+): void {
+  const last = snapshot.dungeons[dungeonId]?.monsterIds.at(-1);
+  if (last) addKills(kills, last, clears);
+}
+
+/** Adds every tally in `from` to `into`. */
+export function mergeKills(into: Record<string, number>, from: Record<string, number>): void {
+  for (const [monsterId, count] of Object.entries(from)) addKills(into, monsterId, count);
 }
 
 export function emptyCombatGrindCredit(): CombatGrindCredit {
@@ -2174,6 +2199,7 @@ export function emptyCombatGrindCredit(): CombatGrindCredit {
     foodHpUsed: 0,
     prayerPointsUsed: 0,
     runesUsed: 0,
+    killsByMonster: {},
   };
 }
 
@@ -2228,7 +2254,15 @@ export function estimateSlayerCoinsPerHour(
   snapshot: CompletionSnapshot,
   mods: SimModifiers,
   slayerLevel: number
-): { slayerCoinsPerHour: number; slayerXpPerHour: number; combatXpPerHour: number; hpXpPerHour: number; prayerXpPerHour: number } {
+): {
+  slayerCoinsPerHour: number;
+  slayerXpPerHour: number;
+  combatXpPerHour: number;
+  hpXpPerHour: number;
+  prayerXpPerHour: number;
+  /** Average kills per hour of each task monster. */
+  killsPerHour: Record<string, number>;
+} {
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
   const passive = snapshot.combat.passiveModifiers ?? emptyPassive();
   const scMult = 1 + (passive.slayerTaskCurrencyPct + mods.slayerCoinGainPct + snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct) / 100;
@@ -2253,6 +2287,7 @@ export function estimateSlayerCoinsPerHour(
       combatXpPerHour: baseHpSec * 4 * 6,
       hpXpPerHour: baseHpSec * 1.33 * 6,
       prayerXpPerHour: baseHpSec * 0.5 * 6,
+      killsPerHour: {},
     };
   }
 
@@ -2262,6 +2297,7 @@ export function estimateSlayerCoinsPerHour(
   let totalHpXpHr = 0;
   let totalPrayXpHr = 0;
   let count = 0;
+  const taskKillsPerHour: Record<string, number> = {};
 
   const hasBypass = passive.hasSlayerBypass || mods.hasSlayerBypass || snapshot.combat.hasSlayerBypass;
   for (const mid of unlockedCat.monsterIds) {
@@ -2284,6 +2320,7 @@ export function estimateSlayerCoinsPerHour(
       onSlayerTask: true,
     });
     const kph = 3600 / fight.secondsPerKill;
+    taskKillsPerHour[mid] = kph;
     // Key flat Slayer Coin bonuses off the PLAYER'S combat style (`fight.style`), not the monster's style.
     const flatStyleSc =
       fight.style === "melee"
@@ -2309,10 +2346,12 @@ export function estimateSlayerCoinsPerHour(
       combatXpPerHour: 240_000,
       hpXpPerHour: 80_000,
       prayerXpPerHour: 60_000,
+      killsPerHour: {},
     };
   }
 
   return {
+    killsPerHour: Object.fromEntries(Object.entries(taskKillsPerHour).map(([mid, kph]) => [mid, kph / count])),
     slayerCoinsPerHour: totalScHr / count,
     slayerXpPerHour: totalSlayerXpHr / count,
     combatXpPerHour: totalCombatXpHr / count,
@@ -2388,6 +2427,8 @@ export function simulateCombatCompletion(params: {
   const remSlayer = remAfterCredit("melvorD:Slayer", grindCredit.earnedXp.slayer);
   const remPray = remAfterCredit("melvorD:Prayer", grindCredit.earnedXp.prayer);
 
+  const killsByMonster: Record<string, number> = {};
+
   const simulateStyleBrackets = (
     skillId: string,
     remXp: number,
@@ -2401,9 +2442,11 @@ export function simulateCombatCompletion(params: {
     prayerPtsUsed: number;
     runesUsed: number;
     segments: CombatXpSegment[];
+    kills: Record<string, number>;
   } => {
+    const kills: Record<string, number> = {};
     if (remXp <= 0) {
-      return { hours: 0, hpXpEarned: 0, prayerXpEarned: 0, foodHpUsed: 0, prayerPtsUsed: 0, runesUsed: 0, segments: [] };
+      return { hours: 0, hpXpEarned: 0, prayerXpEarned: 0, foodHpUsed: 0, prayerPtsUsed: 0, runesUsed: 0, segments: [], kills };
     }
     const sk = snapshot.skills[skillId];
     const startXp = Math.max(0, (sk?.xp ?? 0) + (xpRemaining(sk?.xp ?? 0, BASE_GAME_SKILL_CAP) - remXp));
@@ -2473,6 +2516,7 @@ export function simulateCombatCompletion(params: {
         foodHr = fight.foodHpPerHour;
         prayPtsHr = fight.prayerPointsPerHour;
         runesHr = fight.runesPerHour;
+        addKills(kills, target.id, (segXp / styleXpPerHour) * killsPerHour);
       } else {
         // Fallback when mock snapshot has no monsters populated: model standard evasion vs player accuracy.
         const rawAvg = (loadout.minHit + loadout.maxHit) / 2;
@@ -2511,7 +2555,7 @@ export function simulateCombatCompletion(params: {
       cursorXp = segEnd;
     }
 
-    return { hours, hpXpEarned, prayerXpEarned, foodHpUsed, prayerPtsUsed, runesUsed, segments };
+    return { hours, hpXpEarned, prayerXpEarned, foodHpUsed, prayerPtsUsed, runesUsed, segments, kills };
   };
 
   const atkRes = simulateStyleBrackets("melvorD:Attack", remAtk, "melee", "Attack");
@@ -2526,6 +2570,7 @@ export function simulateCombatCompletion(params: {
 
   // Bracket Slayer 1->99 across unlocked slayerCategories instead of staying frozen at current Slayer tier.
   let totalSlayerHoursNeeded = 0;
+  const slayerTierKills: Record<string, number> = {};
   if (remSlayer > 0) {
     const cats = [...(snapshot.combatCatalog?.slayerCategories ?? [])]
       .filter((c) => c.monsterIds.length > 0)
@@ -2543,6 +2588,9 @@ export function simulateCombatCompletion(params: {
       const tierRates = estimateSlayerCoinsPerHour(snapshot, mods, slBounds[i]!);
       const tierXpHr = Math.max(5_000, tierRates.slayerXpPerHour * xpMult("melvorD:Slayer"));
       totalSlayerHoursNeeded += segXp / tierXpHr;
+      for (const [mid, perHour] of Object.entries(tierRates.killsPerHour)) {
+        addKills(slayerTierKills, mid, perHour * (segXp / tierXpHr));
+      }
       slCursor = segEnd;
     }
     if (slBounds.length < 2) {
@@ -2551,6 +2599,10 @@ export function simulateCombatCompletion(params: {
     }
   }
   const residualSlayerHours = Math.max(0, totalSlayerHoursNeeded - mainCombatHours * 0.75);
+  // Only the Slayer hours not overlapped by style training add kills of their own.
+  for (const [mid, count] of Object.entries(slayerTierKills)) {
+    addKills(killsByMonster, mid, count * (residualSlayerHours / totalSlayerHoursNeeded));
+  }
 
   // Hitpoints gains 1.33x per 4x combat style XP concurrently with Attack/Strength/Defence/Ranged/Magic + residual Slayer.
   const concurrentHpXp =
@@ -2561,14 +2613,32 @@ export function simulateCombatCompletion(params: {
     magRes.hpXpEarned +
     residualSlayerHours * slayerRates.hpXpPerHour;
   const leftoverHpXp = Math.max(0, remHp - concurrentHpXp * xpMult("melvorD:Hitpoints"));
-  const bestSimHpRate = Math.max(
-    slayerRates.hpXpPerHour,
-    ...[atkRes, strRes, defRes, rngRes, magRes].map((r) => (r.hours > 0 ? r.hpXpEarned / r.hours : 0))
-  );
+  // The best HP rate is either one hour of tasks or a style's entire bracket mix.
+  // Keep the matching sample of kills so only the extra HP hours repeat that mix.
+  const styleResults = [atkRes, strRes, defRes, rngRes, magRes];
+  let bestSimHpRate = slayerRates.hpXpPerHour;
+  let hpSampleKills = slayerRates.killsPerHour;
+  let hpSampleHours = 1;
+  for (const style of styleResults) {
+    if (style.hours <= 0) continue;
+    mergeKills(killsByMonster, style.kills);
+    const hpRate = style.hpXpEarned / style.hours;
+    if (hpRate > bestSimHpRate) {
+      bestSimHpRate = hpRate;
+      hpSampleKills = style.kills;
+      hpSampleHours = style.hours;
+    }
+  }
   const residualHpHours =
     leftoverHpXp > 0
       ? leftoverHpXp / Math.max(10_000, (bestSimHpRate > 0 ? bestSimHpRate : 65_000) * xpMult("melvorD:Hitpoints"))
       : 0;
+  if (residualHpHours > 0) {
+    const scale = residualHpHours / hpSampleHours;
+    for (const [mid, count] of Object.entries(hpSampleKills)) {
+      addKills(killsByMonster, mid, count * scale);
+    }
+  }
 
   // Prayer gains XP concurrently from active combat prayers + residual combat/Altar if combat finishes early.
   const concurrentPrayerXp =
@@ -2589,7 +2659,7 @@ export function simulateCombatCompletion(params: {
   );
   const bestStylePrayerRate = Math.max(
     slayerRates.prayerXpPerHour,
-    ...[atkRes, strRes, defRes, rngRes, magRes].map((r) => (r.hours > 0 ? r.prayerXpEarned / r.hours : 0))
+    ...styleResults.map((r) => (r.hours > 0 ? r.prayerXpEarned / r.hours : 0))
   );
   const residualPrayerHours =
     leftoverPrayerXp > 0
@@ -2859,6 +2929,7 @@ export function simulateCombatCompletion(params: {
     xpSegments,
     remainingXpBySkill,
     slayerCoinsPerHour: slayerRates.slayerCoinsPerHour,
+    killsByMonster,
     upkeepHours: foodPrepHours + runePrepHours + prayPrepHours,
     ownedLoadouts,
     milestoneLoadouts,

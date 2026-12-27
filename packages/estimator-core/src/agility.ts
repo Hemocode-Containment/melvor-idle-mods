@@ -33,10 +33,11 @@ export function agilityCourseRate(snapshot: CompletionSnapshot, mods: SimModifie
           skill.flatIntervalModMs + (mods.skillFlatIntervalMs[skill.id] ?? 0),
           halveSkillInterval
         );
+    // Skill.modifyCurrencyReward rounds the percentage-adjusted GP down before adding flat GP.
     const reward = goal.kind === "xp"
       ? Math.max(1, modifyXp(obstacle.baseXp, goal.xpPct, halveSkillXp))
-      : (obstacle.gpReward + (action?.agilityFlatGp ?? 0)) *
-        Math.max(0.25, 1 + (gpPct + (action?.agilityGpGainPct ?? 0)) / 100);
+      : Math.max(0, Math.floor(obstacle.gpReward * (1 + (gpPct + (action?.agilityGpGainPct ?? 0)) / 100))
+          + (action?.agilityFlatGp ?? 0));
     if (best) {
       const prev = best.get(obstacle.category);
       if (!prev || reward / ms > prev.reward / prev.ms) best.set(obstacle.category, { reward, ms });

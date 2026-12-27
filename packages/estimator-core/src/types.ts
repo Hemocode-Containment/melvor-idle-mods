@@ -94,9 +94,12 @@ export interface MasteryActionSnapshot {
   /** Live Thieving max currency GP & expected loot GP per pickpocket. */
   maxCurrencyGp?: number;
   expectedLootGp?: number;
-  /** Live Thieving-only GP% (on top of global GP%), flat GP and minimum-roll % for this NPC. */
+  /** Thieving-only GP% for this NPC, on top of global GP%. */
   thievingGpGainPct?: number;
+  /** Flat Thieving GP added to the roll before percentage bonuses. */
   thievingFlatGp?: number;
+  /** Flat currency reward added after percentage bonuses and rounding. */
+  thievingFlatRewardGp?: number;
   thievingMinGpPct?: number;
   /** Agility obstacle GP bonuses from live modifiers, excluding the global GP% share. */
   agilityGpGainPct?: number;
@@ -253,6 +256,8 @@ export interface MonsterSnapshot {
   minHit?: number;
   passives?: ModEffectSpec[];
   specialAttacks?: SpecialAttackSpec[];
+  /** Coin range per kill; absent when the monster is only fought where no coins drop. */
+  gpDrop?: { min: number; max: number };
   dropItems: Array<{ itemId: string; probability: number; quantity: number }>;
 }
 
@@ -699,6 +704,8 @@ export interface CompletionSnapshot {
   unlockedSummoningSynergies?: string[];
   /** Sorted `familiarA|familiarB` key of the synergy equipped right now (already baked into live modifiers). */
   activeSummoningSynergyKey?: string;
+  /** Live bonuses to monster coin drops, excluding the global GP% share. */
+  combatGp?: { dropGainPct: number; flatPerDrop: number; flatPerReward: number };
   /** The Leprechaun familiar is in the active equipment set. */
   leprechaunEquipped?: boolean;
   activePotions?: Record<string, { itemId: string; charges: number }>;

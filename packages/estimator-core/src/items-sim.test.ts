@@ -150,6 +150,150 @@ function makeSnapshot(items: Record<string, BaseItemSnapshot>, overrides: Partia
 }
 
 describe("items-sim", () => {
+  const estimate = (snapshot: CompletionSnapshot, extra: Partial<Parameters<typeof estimateItemsAndEconomy>[0]> = {}) =>
+    estimateItemsAndEconomy({
+      snapshot,
+      mods: emptySimModifiers(),
+      allowManualBossClears: true,
+      masteryRemainingBySkill: {},
+      passiveGpEarned: 0,
+      slayerCoinsPerHour: 50_000,
+      remainingMonstersHours: 0,
+      ...extra,
+    });
+
+  it("converts a monster container's expected opens to kills using drop chance, quantity and loot doubling", () => {
+    const chest = "test:Chest";
+    const reward = "test:Reward";
+    const snap = makeSnapshot({
+      [chest]: makeItem(chest, [
+        { kind: "monster", sourceId: "melvorD:Golbin", sourceName: "Golbin", probability: 0.1, quantity: 2 },
+      ]),
+      [reward]: makeItem(reward, [
+        { kind: "chest", sourceId: chest, sourceName: "Chest", probability: 0.05, quantity: 1 },
+      ]),
+    });
+    snap.monsters["melvorD:Golbin"]!.slayerAreaId = "test:Area";
+    snap.globalModifiers.combatLootDoublingPct = 100;
+    const result = estimate(snap);
+    // 20 opens / (0.1 * 2 * 2) = 50 kills; discovering the chest costs no extra hunt.
+    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBeCloseTo(50);
+    expect(result.slayerAreaKillsCredited["test:Area"]).toBeCloseTo(50);
+    expect(result.grindCredit.earnedXp.hitpoints).toBeGreaterThan(0);
+  });
+
+  it("does not credit a monster when a skill source wins the chest route", () => {
+    const chest = "test:Chest";
+    const reward = "test:Reward";
+    const snap = makeSnapshot({
+      [chest]: makeItem(chest, [
+        { kind: "monster", sourceId: "melvorD:Golbin", sourceName: "Golbin", probability: 0.0001, quantity: 1 },
+        { kind: "skill", sourceId: "melvorD:Smithing", sourceName: "Smithing", probability: 1, quantity: 1 },
+      ]),
+      [reward]: makeItem(reward, [
+        { kind: "chest", sourceId: chest, sourceName: "Chest", probability: 0.1, quantity: 1 },
+      ]),
+    });
+    expect(estimate(snap).grindCredit.killsByMonster["melvorD:Golbin"]).toBeUndefined();
+  });
+
+  it("credits only the remaining Signet hunt after combat overlap", () => {
+    const snap = makeSnapshot({ "melvorD:Signet_Ring_Half_B": makeItem("melvorD:Signet_Ring_Half_B") });
+    snap.monsters["melvorD:Golbin"]!.combatLevel = 200;
+    const alone = estimate(snap);
+    const overlapped = estimate(snap, { remainingMonstersHours: 1 });
+    expect(alone.grindCredit.killsByMonster["melvorD:Golbin"]).toBeCloseTo(2500);
+    expect(overlapped.grindCredit.killsByMonster["melvorD:Golbin"]).toBeGreaterThan(0);
+    expect(overlapped.grindCredit.killsByMonster["melvorD:Golbin"]).toBeLessThan(2500);
+  });
+
+  it("records only the additional Slayer Coin farm task kills", () => {
+    const item = "test:ShopItem";
+    const snap = makeSnapshot({
+      [item]: makeItem(item, [
+        { kind: "shop", sourceId: "test:Shop", sourceName: "Shop", probability: 1, quantity: 1, slayerCoinCost: 100_000 },
+      ]),
+    });
+    const result = estimate(snap, { slayerKillsPerHour: { "melvorD:Golbin": 200 } });
+    expect(result.scEconomy.activeScFarmHours).toBe(2);
+    expect(result.slayerTaskKills["melvorD:Golbin"]).toBe(400);
+    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBe(400);
+    const covered = estimate({ ...snap, slayerCoins: 100_000 }, { slayerKillsPerHour: { "melvorD:Golbin": 200 } });
+    expect(covered.slayerTaskKills).toEqual({});
+    expect(covered.grindCredit.killsByMonster["melvorD:Golbin"]).toBeUndefined();
+  });
+
+  it("shares dungeon clears among direct rewards and the chest contents", () => {
+    const dungeon = "test:Dungeon";
+    const chest = "test:DungeonChest";
+    const direct = (id: string) => makeItem(id, [
+      { kind: "dungeon", sourceId: dungeon, sourceName: "Dungeon", probability: 1, quantity: 1 },
+    ]);
+    const snap = makeSnapshot({
+      [chest]: direct(chest),
+      "test:FirstReward": direct("test:FirstReward"),
+      "test:ChestReward": makeItem("test:ChestReward", [
+        { kind: "chest", sourceId: chest, sourceName: "Dungeon chest", probability: 0.01, quantity: 1 },
+      ]),
+    }, {
+      dungeons: {
+        [dungeon]: { id: dungeon, name: dungeon, completions: 0, monsterIds: ["melvorD:Golbin"], rewardChestId: chest, isGatekeeper: false },
+      },
+    });
+    const result = estimate(snap);
+    expect(result.dungeonClearsCredited[dungeon]).toBeCloseTo(100);
+    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBeCloseTo(100);
+    const directOnly = estimate({ ...snap, items: { [chest]: snap.items[chest]!, "test:FirstReward": snap.items["test:FirstReward"]! } });
+    expect(directOnly.dungeonClearsCredited[dungeon]).toBe(1);
+    expect(directOnly.grindCredit.killsByMonster["melvorD:Golbin"]).toBe(1);
+  });
+
+  it("matches Standard and Augmented drops to the next stronghold tier's requirements", () => {
+    const id = "test:Stronghold";
+    const source = (tier: string) => ({
+      kind: "stronghold" as const, sourceId: id, sourceName: `Stronghold (${tier}): Test`,
+      probability: 1, quantity: 1,
+    });
+    const snap = makeSnapshot({
+      "test:S1": makeItem("test:S1", [source("Standard")]),
+      "test:S2": makeItem("test:S2", [source("Standard")]),
+      "test:A1": makeItem("test:A1", [source("Augmented")]),
+      "test:A2": makeItem("test:A2", [source("Augmented")]),
+      "test:Superior": makeItem("test:Superior", [source("Superior")]),
+    }, {
+      strongholds: {
+        [id]: {
+          id, name: id, monsterIds: ["melvorD:Golbin"],
+          tierRequiredItems: { standard: [], augmented: ["test:S1", "test:S2"], superior: ["test:A1", "test:A2"] },
+        },
+      },
+    });
+    const result = estimate(snap);
+    expect(result.strongholdPrerequisiteClearsCredited[id]).toBe(2);
+    expect(result.strongholdClearsCredited[id]).toBe(1);
+    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBe(3);
+  });
+
+  it("shares stronghold reward rolls and credits only selected tier routes", () => {
+    const stronghold = "test:Stronghold";
+    const source = { kind: "stronghold" as const, sourceId: stronghold, sourceName: "Stronghold (Superior): Test", probability: 0.01, quantity: 1 };
+    const snap = makeSnapshot({
+      "test:Stone": makeItem("test:Stone", [source]),
+      "test:Gem": makeItem("test:Gem", [source]),
+      "test:Other": makeItem("test:Other", [
+        source,
+        { kind: "skill", sourceId: "melvorD:Smithing", sourceName: "Smithing", probability: 1, quantity: 1 },
+      ]),
+    }, {
+      strongholds: {
+        [stronghold]: { id: stronghold, name: stronghold, monsterIds: ["melvorD:Golbin", "melvorD:Golbin"] },
+      },
+    });
+    const result = estimate(snap);
+    expect(result.strongholdClearsCredited[stronghold]).toBe(100);
+    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBe(200);
+  });
+
   it("selects fastest source instead of first-listed rare monster or chest drop", () => {
     const slowMonsterFirst = makeSnapshot({
       "melvorD:Steel_Bar": makeItem("melvorD:Steel_Bar", [
@@ -371,6 +515,18 @@ describe("items-sim", () => {
       expect(projected.bestMethodName).toBe("Agility Course");
       // Rope Swing has the longer base interval but earns 4625 GP every 400 ms.
       expect(projected.activeGpPerHour).toBeCloseTo(41_625_000);
+    });
+
+    it("adds flat GP after applying the combined percentage and rounding each reward down", () => {
+      const snapshot = course(0);
+      const action = snapshot.skills["melvorD:Agility"]!.masteryActions[0]!;
+      action.agilityGpGainPct = 50;
+      action.agilityFlatGp = 10;
+      snapshot.globalModifiers.currencyGainPct = 50;
+      const rate = () => estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "owned" });
+      expect(rate().activeGpPerHour).toBeCloseTo((4625 * 2 + 10) * 3_600_000 / 1450);
+      snapshot.globalModifiers.currencyGainPct = 0;
+      expect(rate().activeGpPerHour).toBeCloseTo((6937 + 10) * 3_600_000 / 1450);
     });
   });
 
@@ -710,11 +866,12 @@ describe("items-sim", () => {
     };
     const plain = rate("melvorD:Thieving", thieving, 0, 0);
     expect(rate("melvorD:Thieving", thieving, 0, 100)).toBeCloseTo(plain);
-    expect(rate("melvorD:Thieving", thieving, 50, 0)).toBeCloseTo(plain * 1.5);
+    // Rolls 1..1000 average 500.5 GP. At +50%, the 500 odd rolls each lose half a GP.
+    expect(rate("melvorD:Thieving", thieving, 50, 0)).toBeCloseTo(plain * (750.5 / 500.5));
   });
 
   it("applies an NPC's flat, minimum-roll and percentage Thieving GP bonuses", () => {
-    const rate = (bonuses: { thievingFlatGp?: number; thievingMinGpPct?: number; thievingGpGainPct?: number }) => {
+    const rate = (bonuses: { thievingFlatGp?: number; thievingFlatRewardGp?: number; thievingMinGpPct?: number; thievingGpGainPct?: number }) => {
       const snap = makeSnapshot({});
       snap.skills = {
         "melvorD:Thieving": {
@@ -724,8 +881,9 @@ describe("items-sim", () => {
       };
       return estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() }).activeGpPerHour;
     };
-    // Mean 500 unaided; (600 rolled + 100 flat) * 1.5 with all three.
-    expect(rate({ thievingMinGpPct: 20, thievingFlatGp: 100, thievingGpGainPct: 50 })).toBeCloseTo(rate({}) * 2.1);
+    // Mean 600 for rolls 200..1000. Only the Thieving-specific +100 doubles.
+    const boosted = { thievingMinGpPct: 20, thievingFlatGp: 100, thievingGpGainPct: 100, thievingFlatRewardGp: 50 };
+    expect(rate(boosted)).toBeCloseTo(rate({}) * (1450 / 500.5));
   });
 
   it("values Leprechaun+Devil by its expected GP and item outcomes", () => {
@@ -738,14 +896,14 @@ describe("items-sim", () => {
     };
     const run = () =>
       estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers(), progressionMode: "milestone" });
+    snap.globalModifiers.currencyGainPct = 100;
     const plain = run();
     snap.unlockedSummoningSynergies = ["melvorF:Devil|melvorF:Leprechaun"];
     const devil = run();
     expect(devil.bestMethodName).toContain("Leprechaun+Devil");
-    // (500 + 50) * 1.35 + 1000 * 1.9, less 180 GP of tablet shards, against 500 + 1000 unaided
-    // and 0.00008 h of tablet crafting per success.
-    const hours = 1500 / plain.activeGpPerHour;
-    expect(devil.activeGpPerHour).toBeCloseTo((550 * 1.35 + 1900 - 180) / (hours + 0.00008), 0);
+    // Devil doubles the 1,101 GP payout, not just the unmodified roll.
+    const hours = (1001 + 1000) / plain.activeGpPerHour;
+    expect(devil.activeGpPerHour).toBeCloseTo((1101 * 1.35 + 1900 - 180) / (hours + 0.00008), 0);
   });
 
   it("invents no owned GP method when the save has no mastery actions", () => {

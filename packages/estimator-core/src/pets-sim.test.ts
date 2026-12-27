@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
+import { emptyCombatGrindCredit } from "./combat-sim.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
-import { evaluateStrongholdClear, simulateRemainingPets } from "./pets-sim.ts";
+import { evaluateStrongholdClear, simulateCombatPets, simulateRemainingPets } from "./pets-sim.ts";
 import type { CompletionSnapshot, SkillSnapshot } from "./types.ts";
 
 function makeSkill(id: string, name: string, level: number, xp: number): SkillSnapshot {
@@ -167,6 +168,95 @@ function makePetSnapshot(overrides: Partial<CompletionSnapshot> = {}): Completio
 }
 
 describe("pets-sim", () => {
+  it("subtracts credited superior and prerequisite clears from stronghold pet work and cache replay", () => {
+    const id = "melvorF:StrongholdOfTheGods";
+    const snap = makePetSnapshot({
+      pets: {
+        "test:Pet": {
+          id: "test:Pet", name: "Pet", unlocked: false, acquiredBy: "Stronghold",
+          sourceKind: "stronghold", sourceId: id, weight: 10,
+        },
+      },
+    });
+    const credit = emptyCombatGrindCredit();
+    const options = { snapshot: snap, mods: emptySimModifiers(), allowManualBossClears: true };
+    const baseline = simulateCombatPets({ ...options, grindCredit: credit });
+    const partialCredit = emptyCombatGrindCredit();
+    const partial = simulateCombatPets({
+      ...options, strongholdClearsCredited: { [id]: 5 },
+      strongholdPrerequisiteClearsCredited: { [id]: 2 }, grindCredit: partialCredit,
+    });
+    const replayCredit = emptyCombatGrindCredit();
+    const replay = simulateCombatPets({
+      ...options, strongholdClearsCredited: { [id]: 5 },
+      strongholdPrerequisiteClearsCredited: { [id]: 2 }, grindCredit: replayCredit,
+    });
+    expect(partial.expectedHours / baseline.expectedHours).toBeCloseTo((10 * 0.9 ** 5) / 12);
+    expect(partialCredit.killsByMonster["melvorF:BossA"]).toBeCloseTo(40 * 10 * 0.9 ** 5);
+    expect(replay).toEqual(partial);
+    expect(replayCredit).toEqual(partialCredit);
+
+    const certain = makePetSnapshot({
+      pets: {
+        "test:Pet": {
+          id: "test:Pet", name: "Pet", unlocked: false, acquiredBy: "Stronghold",
+          sourceKind: "stronghold", sourceId: id, weight: 1,
+        },
+      },
+    });
+    const coveredCredit = emptyCombatGrindCredit();
+    const covered = simulateCombatPets({
+      snapshot: certain, mods: emptySimModifiers(), allowManualBossClears: true,
+      strongholdClearsCredited: { [id]: 1 }, strongholdPrerequisiteClearsCredited: { [id]: 2 },
+      grindCredit: coveredCredit,
+    });
+    expect(covered.expectedHours).toBe(0);
+    expect(coveredCredit.killsByMonster).toEqual({});
+  });
+
+  it("does not repay fixed monster pet kills scheduled by the item grind", () => {
+    const id = "melvorF:BossA";
+    const snap = makePetSnapshot({
+      pets: {
+        "test:MonsterPet": {
+          id: "test:MonsterPet", name: "Pet", unlocked: false, acquiredBy: "Monster",
+          sourceKind: "monster", sourceId: id, weight: 11,
+        },
+      },
+    });
+    const options = { snapshot: snap, mods: emptySimModifiers(), allowManualBossClears: true };
+    const base = simulateCombatPets(options);
+    const credit = emptyCombatGrindCredit();
+    const partial = simulateCombatPets({ ...options, monsterKillsCredited: { [id]: 6 }, grindCredit: credit });
+    expect(partial.expectedHours / base.expectedHours).toBeCloseTo(0.4);
+    expect(credit.killsByMonster[id]).toBe(4);
+    const covered = simulateCombatPets({ ...options, monsterKillsCredited: { [id]: 10 } });
+    expect(covered.expectedHours).toBe(0);
+  });
+
+  it("reports only additional fixed dungeon pet clears, including on cache hits", () => {
+    const id = "melvorF:Into_the_Mist";
+    const snap = makePetSnapshot({
+      pets: {
+        "test:Pablo": {
+          id: "test:Pablo", name: "Pablo", unlocked: false, acquiredBy: "Dungeon",
+          sourceKind: "dungeon", sourceId: id, weight: 5,
+        },
+      },
+    });
+    const options = {
+      snapshot: snap, mods: emptySimModifiers(), allowManualBossClears: true,
+      dungeonClearsCredited: { [id]: 1 },
+    };
+    const first = simulateCombatPets(options);
+    const cached = simulateCombatPets(options);
+    expect(first.dungeonPetClears[id]).toBe(2);
+    expect(cached.dungeonPetClears).toEqual(first.dungeonPetClears);
+    const covered = simulateCombatPets({ ...options, dungeonClearsCredited: { [id]: 3 } });
+    expect(covered.dungeonPetClears[id]).toBe(0);
+    expect(covered.expectedHours).toBe(0);
+  });
+
   it("models multi-monster Superior Strongholds instead of flat 0.04h", () => {
     const snap = makePetSnapshot({
       pets: {
@@ -351,18 +441,8 @@ describe("pets-sim", () => {
         },
       },
     });
-    const credit1 = {
-      earnedXp: { attack: 0, strength: 0, defence: 0, hitpoints: 0, ranged: 0, magic: 0, prayer: 0, slayer: 0 },
-      foodHpUsed: 0,
-      prayerPointsUsed: 0,
-      runesUsed: 0,
-    };
-    const credit2 = {
-      earnedXp: { attack: 0, strength: 0, defence: 0, hitpoints: 0, ranged: 0, magic: 0, prayer: 0, slayer: 0 },
-      foodHpUsed: 0,
-      prayerPointsUsed: 0,
-      runesUsed: 0,
-    };
+    const credit1 = emptyCombatGrindCredit();
+    const credit2 = emptyCombatGrindCredit();
     const first = simulateRemainingPets({
       snapshot: base,
       mods: emptySimModifiers(),

@@ -239,7 +239,18 @@ function querySkillMod(gameObj: Game, key: string, skill: AnySkill): number {
     const mods = gameObj.modifiers as unknown as {
       getValue?: (id: string, query: unknown) => number;
     };
-    const q = (skill as unknown as { modQuery?: unknown }).modQuery;
+    // A class instance in game, a plain object in the web adapter (despite the typed class).
+    let q: object | undefined = "modQuery" in skill && typeof skill.modQuery === "object" && skill.modQuery !== null
+      ? skill.modQuery
+      : undefined;
+    // The live game's skill query names no realm, which hides realm-scoped mastery pool and Astrology
+    // bonuses. The web adapter's plain query already names one.
+    const realm = "defaultRealm" in gameObj ? gameObj.defaultRealm : undefined;
+    if (realm && q && q.constructor !== Object) {
+      // Same class the game builds action queries with: `new ModifierQuery({ skill, realm })`.
+      const Query = q.constructor as new (scope: { skill: AnySkill; realm: unknown }) => object;
+      q = new Query({ skill, realm });
+    }
     if (typeof mods?.getValue === "function" && q !== undefined) {
       return num(mods.getValue(key, q));
     }
@@ -262,6 +273,19 @@ function baseIntervalForLive(act: Record<string, unknown>, fallbackSkillBase = 0
   return Math.max(0, own > 0 ? own : fallbackSkillBase);
 }
 
+/** Live bonuses to coins from monster kills, beyond the global GP% share. */
+function readCombatGpBonuses(gameObj: Game): NonNullable<CompletionSnapshot["combatGp"]> {
+  const gp = gameObj.gp as unknown as { modQuery?: unknown } | undefined;
+  const mods = gameObj.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
+  const read = (id: string): number =>
+    gp?.modQuery && typeof mods?.getValue === "function" ? num(safeCall(() => mods.getValue!(id, gp.modQuery), 0), 0) : 0;
+  return {
+    dropGainPct: read("melvorD:currencyGainFromMonsterDrops") + read("melvorD:currencyGainFromCombat"),
+    flatPerDrop: read("melvorD:flatCurrencyGainFromMonsterDrops"),
+    flatPerReward: read("melvorD:flatCurrencyGain"),
+  };
+}
+
 /** GP bonuses from current gear, pets and other live modifiers for one Agility obstacle. */
 function readAgilityGpBonuses(
   skill: AnySkill,
@@ -270,13 +294,20 @@ function readAgilityGpBonuses(
 ): Pick<MasteryActionSnapshot, "agilityGpGainPct" | "agilityFlatGp"> {
   const gp = gameObj?.gp as unknown as { modQuery?: unknown } | undefined;
   const mods = gameObj?.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
-  const agility = skill as unknown as { getCurrencyModifierQuery?: (currency: unknown, action: unknown) => unknown };
-  if (!gp?.modQuery || typeof mods?.getValue !== "function" || !agility.getCurrencyModifierQuery) return {};
-  const query = agility.getCurrencyModifierQuery(gp, action);
+  const agility = skill as unknown as {
+    getCurrencyModifierQuery?: (currency: unknown, action: unknown) => unknown;
+    getCurrencyModifier?: (currency: unknown, action: unknown) => number;
+  };
+  if (!gp?.modQuery || typeof mods?.getValue !== "function") return {};
+  const query = agility.getCurrencyModifierQuery?.(gp, action);
   const read = (id: string, q: unknown): number => num(safeCall(() => mods.getValue!(id, q), 0), 0);
+  const native = safeCall(() => agility.getCurrencyModifier?.(gp, action), undefined);
+  if (native === undefined && !query) return {};
+  // The native total includes obstacle-specific bonuses as well as the separately modeled global GP.
+  const total = native ?? read("melvorD:currencyGain", query);
   return {
-    agilityGpGainPct: read("melvorD:currencyGain", query) - read("melvorD:currencyGain", gp.modQuery),
-    agilityFlatGp: read("melvorD:flatCurrencyGain", query),
+    agilityGpGainPct: total - read("melvorD:currencyGain", gp.modQuery),
+    agilityFlatGp: read("melvorD:flatCurrencyGain", query ?? gp.modQuery),
   };
 }
 
@@ -285,7 +316,7 @@ function readThievingGpBonuses(
   skill: AnySkill,
   action: unknown,
   gameObj: Game | undefined
-): Pick<MasteryActionSnapshot, "thievingGpGainPct" | "thievingFlatGp" | "thievingMinGpPct"> {
+): Pick<MasteryActionSnapshot, "thievingGpGainPct" | "thievingFlatGp" | "thievingFlatRewardGp" | "thievingMinGpPct"> {
   const gp = gameObj?.gp as unknown as { modQuery?: unknown } | undefined;
   const mods = gameObj?.modifiers as unknown as { getValue?: (id: string, q: unknown) => number } | undefined;
   const thieving = skill as unknown as { getCurrencyModifierQuery?: (currency: unknown, action: unknown) => unknown };
@@ -295,8 +326,10 @@ function readThievingGpBonuses(
   return {
     // The global share is already in `globalModifiers.currencyGainPct`.
     thievingGpGainPct: read("melvorD:currencyGain", query) - read("melvorD:currencyGain", gp.modQuery),
-    thievingFlatGp: read("melvorD:flatThievingCurrencyGain", query) + read("melvorD:flatCurrencyGain", query),
-    thievingMinGpPct: read("melvorD:minThievingCurrencyGain", query),
+    // The client queries both Thieving-specific bonuses by currency alone. NPC mastery affects currencyGain.
+    thievingFlatGp: read("melvorD:flatThievingCurrencyGain", gp.modQuery),
+    thievingFlatRewardGp: read("melvorD:flatCurrencyGain", query),
+    thievingMinGpPct: read("melvorD:minThievingCurrencyGain", gp.modQuery),
   };
 }
 
@@ -2346,6 +2379,25 @@ export function buildStaticBaseCatalog(gameObj: Game): StaticBaseCatalog {
     }
   }
 
+  // Coins come from the area, not only the monster: in a dungeon only the last monster pays.
+  const coinDropMonsterIds = new Set<string>();
+  const strongholdRegistry = "strongholds" in gameObj ? gameObj.strongholds : undefined;
+  for (const registry of [gameObj.combatAreas, gameObj.slayerAreas, strongholdRegistry]) {
+    // Narrowed from the live registry shape shared by all three area kinds.
+    const areaRegistry = registry as
+      | { allObjects?: Array<{ dropsCurrency?: boolean; monsters?: Array<{ id?: string }> }> }
+      | undefined;
+    for (const area of areaRegistry?.allObjects ?? []) {
+      if (area.dropsCurrency === false) continue;
+      for (const m of area.monsters ?? []) if (m.id) coinDropMonsterIds.add(m.id);
+    }
+  }
+
+  for (const dungeon of gameObj.dungeons?.allObjects ?? []) {
+    const last = dungeon.monsters?.at(-1)?.id;
+    if (last) coinDropMonsterIds.add(last);
+  }
+
   const monsters: StaticMonsterTemplate[] = [];
   for (const monster of gameObj.monsters?.allObjects ?? []) {
     if (!isBaseNamespace(monster.namespace) || monster.ignoreCompletion) continue;
@@ -2508,6 +2560,11 @@ export function buildStaticBaseCatalog(gameObj: Game): StaticBaseCatalog {
     );
     const totalLootW = Math.max(1, num(monster.lootTable?.totalWeight, 1));
     const lootChance = Math.max(0, Math.min(1, num(monster.lootChance, 100) / 100));
+    // The mod typings omit the min/max coin shape the live game uses.
+    const currencyDrops = ("currencyDrops" in monster ? monster.currencyDrops : undefined) as
+      | Array<{ currency?: { id?: string }; min?: number; max?: number }>
+      | undefined;
+    const coinDrop = currencyDrops?.find((c) => c.currency?.id === "melvorD:GP");
     const monsterPassives = (
       (monster as unknown as { passives?: Array<{ modifiers?: unknown }> }).passives ?? []
     ).flatMap((p) => parseModEffects(p?.modifiers));
@@ -2547,6 +2604,9 @@ export function buildStaticBaseCatalog(gameObj: Game): StaticBaseCatalog {
         dungeonId: monsterDungeon.get(monster.id),
         strongholdId: monsterStronghold.get(monster.id),
         ...(specialSummary ? { specialSummary } : {}),
+        ...(coinDrop && coinDropMonsterIds.has(monster.id)
+          ? { gpDrop: { min: num(coinDrop.min, 0), max: num(coinDrop.max, 0) } }
+          : {}),
         dropItems: (monster.lootTable?.drops ?? [])
           .filter((d) => d?.item?.id)
           .map((d) => ({
@@ -3973,6 +4033,7 @@ export function captureCompletionSnapshot(
         ?.equipment?.equippedArray?.some((slot) => slot?.item?.id === "melvorF:Summoning_Familiar_Leprechaun")
     ),
     activePotions,
+    combatGp: readCombatGpBonuses(gameObj),
     fishingSecretAreaUnlocked,
     townshipTasksCompleted: tsTasksCompleted,
     townshipBuildingCount: tsBuildingCount,

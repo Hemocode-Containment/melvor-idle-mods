@@ -6,6 +6,7 @@ import {
   evaluateRemainingCompletion,
 } from "./planner.ts";
 import { combatSkillArrival } from "./combat-sim.ts";
+import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import { computeUnlockRecommendations, markGapHoursFor } from "./unlocks.ts";
@@ -329,6 +330,39 @@ function makeBaseSnapshot(overrides: Partial<CompletionSnapshot> = {}): Completi
     },
     ...overrides,
   };
+}
+
+function makeReuseSnapshot(): CompletionSnapshot {
+  const snap = makeBaseSnapshot({ gp: 0 });
+  const base = snap.monsters["melvorD:Golbin"]!;
+  snap.monsters = {
+    "melvorD:Training": {
+      ...base, id: "melvorD:Training", name: "Training", combatLevel: 70,
+      maxHitpoints: 500, killCount: 1, gpDrop: { min: 100, max: 100 },
+    },
+    "melvorD:DungeonBoss": {
+      ...base, id: "melvorD:DungeonBoss", name: "Dungeon Boss", isBoss: true,
+      dungeonId: "melvorF:Air_God_Dungeon", gpDrop: { min: 10_000, max: 10_000 },
+    },
+  };
+  snap.dungeons["melvorF:Air_God_Dungeon"] = {
+    ...snap.dungeons["melvorF:Air_God_Dungeon"]!,
+    monsterIds: ["melvorD:DungeonBoss"],
+    fixedPetClears: true,
+  };
+  snap.items = {
+    "melvorF:God_Chest_Drop": {
+      ...snap.items["melvorF:God_Chest_Drop"]!,
+      sources: [{ kind: "chest", sourceId: "melvorF:Air_Chest", sourceName: "Air Chest", probability: 0.5, quantity: 1 }],
+    },
+  };
+  snap.pets = {
+    "melvorD:DungeonPet": {
+      id: "melvorD:DungeonPet", name: "Dungeon Pet", unlocked: false,
+      acquiredBy: "Dungeon", sourceKind: "dungeon", sourceId: "melvorF:Air_God_Dungeon", weight: 5,
+    },
+  };
+  return snap;
 }
 
 describe("bestMultiTreeXpPerHour", () => {
@@ -1766,6 +1800,159 @@ describe("planner", () => {
     }
   });
 
+  it("prices fresh and reused combat income once, including partial item reuse", () => {
+    const snap = makeReuseSnapshot();
+    const baseline = evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, emptySimModifiers());
+    const base = baseline.reuseContext;
+    expect(base.combatSim.killsByMonster["melvorD:Training"]).toBeGreaterThan(0);
+    expect(base.combatGrindCredit.killsByMonster["melvorD:DungeonBoss"]).toBeCloseTo(5);
+    expect(base.monstersHours).toBe(0);
+    expect(base.finalGpEconomy.activeGpFarmHours).toBeGreaterThan(0);
+    expect(base.finalGpEconomy.activeGpFarmHours).toBeLessThan(base.gpEconomy.activeGpFarmHours);
+    expect(base.preliminaryItemsRng.expectedHours).toBeGreaterThan(base.gpEconomy.activeGpFarmHours);
+
+    const compare = (mods: SimModifiers) => {
+      const fresh = evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods);
+      const reused = evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods, base);
+      expect(reused.totalExpectedHours).toBeCloseTo(fresh.totalExpectedHours, 6);
+      expect(reused.rngRange.p50Hours).toBeCloseTo(fresh.rngRange.p50Hours, 6);
+      expect(reused.rngRange.p90Hours).toBeCloseTo(fresh.rngRange.p90Hours, 6);
+      expect(reused.reuseContext.finalGpEconomy.netGpToFarm).toBeCloseTo(fresh.reuseContext.finalGpEconomy.netGpToFarm, 4);
+      expect(reused.reuseContext.combatGrindCredit.killsByMonster["melvorD:DungeonBoss"]).toBeCloseTo(5);
+      return reused;
+    };
+
+    const unrelated = emptySimModifiers();
+    unrelated.skillIntervalBonusPct["melvorD:Woodcutting"] = -5;
+    compare(unrelated);
+
+    const gpOnly = emptySimModifiers();
+    gpOnly.combatGpGainPct = 10;
+    gpOnly.thievingGpGainPct = 10; // Reprice items without changing the combat fight rates.
+    const gpResult = compare(gpOnly);
+    expect(gpResult.reuseContext.finalGpEconomy.netGpToFarm).toBeLessThan(base.finalGpEconomy.netGpToFarm);
+
+    const fasterXp = emptySimModifiers();
+    fasterXp.skillXpBonusPct["melvorD:Attack"] = 5;
+    const xpResult = compare(fasterXp);
+    expect(xpResult.reuseContext.combatSim.killsByMonster["melvorD:Training"])
+      .toBeLessThan(base.combatSim.killsByMonster["melvorD:Training"]!);
+    expect(xpResult.reuseContext.finalGpEconomy.netGpToFarm).toBeGreaterThan(base.finalGpEconomy.netGpToFarm);
+    expect(xpResult.reuseContext.finalGpEconomy.activeGpFarmHours).toBeGreaterThan(base.finalGpEconomy.activeGpFarmHours);
+  });
+
+  it("reprices fewer passive pickpockets on the fast reuse path", () => {
+    const snap = makeReuseSnapshot();
+    snap.skills["melvorD:Thieving"] = {
+      ...snap.skills["melvorD:Firemaking"]!,
+      id: "melvorD:Thieving",
+      name: "Thieving",
+      level: 99,
+      xp: xpForLevel(99),
+      masteryActions: [{
+        id: "melvorD:Man",
+        name: "Man",
+        levelReq: 1,
+        masteryLevel: 1,
+        masteryXp: 0,
+        baseIntervalMs: 3000,
+        baseXp: 5,
+        perception: 100,
+        maxCurrencyGp: 100,
+        expectedLootGp: 0,
+        inputs: [],
+        productQty: 1,
+      }],
+    };
+    const baseline = evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, emptySimModifiers());
+    const mods = emptySimModifiers();
+    mods.skillMasteryBonusPct["melvorD:Thieving"] = 50;
+    const fresh = evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods);
+    const reused = evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods, baseline.reuseContext);
+    expect(fresh.reuseContext.finalGpEconomy.netGpToFarm)
+      .toBeGreaterThan(baseline.reuseContext.finalGpEconomy.netGpToFarm);
+    expect(reused.reuseContext.finalGpEconomy.netGpToFarm).toBeCloseTo(fresh.reuseContext.finalGpEconomy.netGpToFarm, 4);
+    expect(reused.reuseContext.finalGpEconomy.activeGpFarmHours).toBeCloseTo(fresh.reuseContext.finalGpEconomy.activeGpFarmHours, 6);
+    expect(reused.totalExpectedHours).toBeCloseTo(fresh.totalExpectedHours, 6);
+  });
+
+  it("covers dungeon rooms with the same planned clears rather than separate log fights", () => {
+    const snap = makeReuseSnapshot();
+    const boss = snap.monsters["melvorD:DungeonBoss"]!;
+    snap.monsters["melvorD:DungeonRoom"] = {
+      ...boss, id: "melvorD:DungeonRoom", name: "Dungeon Room", isBoss: false, gpDrop: undefined,
+    };
+    snap.dungeons["melvorF:Air_God_Dungeon"]!.monsterIds.unshift("melvorD:DungeonRoom");
+    const result = evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, emptySimModifiers());
+    expect(result.reuseContext.monstersHours).toBe(0);
+    expect(result.reuseContext.combatGrindCredit.killsByMonster["melvorD:DungeonBoss"]).toBeCloseTo(5);
+    expect(result.reuseContext.combatGrindCredit.killsByMonster["melvorD:DungeonRoom"] ?? 0).toBe(0);
+  });
+
+  it("uses post-combat GP farming hours for Saki's concurrent Farming decision", () => {
+    const makeSakiSnapshot = (gp: number, coinGp: number): CompletionSnapshot => {
+      const snap = makeReuseSnapshot();
+      snap.gp = gp;
+      snap.items = {};
+      snap.dungeons = {};
+      snap.monsters = {
+        "melvorD:Training": {
+          ...snap.monsters["melvorD:Training"]!, gpDrop: { min: coinGp, max: coinGp },
+        },
+      };
+      snap.skills = {
+        "melvorD:Attack": {
+          ...snap.skills["melvorD:Attack"]!, level: 98, xp: xpForLevel(99) - 10_000,
+        },
+        "melvorD:Farming": {
+          ...snap.skills["melvorD:Farming"]!, level: 99, xp: xpForLevel(99), masteryActions: [],
+        },
+      };
+      snap.pets = {};
+      return snap;
+    };
+    const mods = emptySimModifiers();
+    const initial = makeSakiSnapshot(0, 0);
+    const probe = evaluateRemainingCompletion(initial, DEFAULT_ESTIMATOR_CONFIG, mods);
+    const treeHours = xpForLevel(120) / bestFarmingMasteryXpPerWallHour(initial, mods).mxpPerWallHour;
+    const farmRate = probe.reuseContext.gpEconomy.activeGpPerHour;
+    const kills = probe.reuseContext.combatSim.killsByMonster["melvorD:Training"]!;
+    expect(kills).toBeGreaterThan(0);
+    const nonFarmHours = probe.totalActiveHours - probe.reuseContext.finalGpEconomy.activeGpFarmHours;
+    const wantedFarmHours = treeHours * 1.3 - nonFarmHours;
+    expect(wantedFarmHours).toBeGreaterThan(treeHours * 0.8);
+    const gp = 200_000_000 - wantedFarmHours * farmRate;
+    expect(gp).toBeGreaterThanOrEqual(0);
+    const snap = makeSakiSnapshot(gp, treeHours * 0.8 * farmRate / kills);
+    snap.pets["melvorD:Saki"] = {
+      id: "melvorD:Saki", name: "Saki", unlocked: false,
+      acquiredBy: "Mastery 120", sourceKind: "mastery120",
+    };
+    const result = evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, mods);
+    const saki = result.reuseContext.petRows.find((row) => row.petId === "melvorD:Saki")!;
+    expect(saki.expectedHours).toBeGreaterThan(1);
+    expect(saki.wallHours ?? 0).toBe(0);
+    expect(result.reuseContext.gpEconomy.activeGpFarmHours - result.reuseContext.finalGpEconomy.activeGpFarmHours)
+      .toBeCloseTo(treeHours * 0.8, 4);
+  });
+
+  it("counts coins from remaining kills with the live drop bonuses, and nothing where no coins drop", () => {
+    const deficit = (gpDrop?: { min: number; max: number }, dropGainPct = 0, flatPerDrop = 0) => {
+      const snap = makeBaseSnapshot({ gp: 0 });
+      // One unkilled monster; its training and log kills are the only difference between calls.
+      const monster = Object.values(snap.monsters)[0]!;
+      snap.monsters = { [monster.id]: { ...monster, killCount: 0, ...(gpDrop ? { gpDrop } : {}) } };
+      snap.combatGp = { dropGainPct, flatPerDrop, flatPerReward: 0 };
+      return evaluateRemainingCompletion(snap, DEFAULT_ESTIMATOR_CONFIG, emptySimModifiers()).reuseContext.finalGpEconomy
+        .netGpToFarm;
+    };
+    const noCoins = deficit();
+    const base = noCoins - deficit({ min: 10, max: 30 });
+    expect(base).toBeGreaterThan(0);
+    expect(noCoins - deficit({ min: 10, max: 30 }, 100)).toBeCloseTo(base * 2);
+    expect(noCoins - deficit({ min: 10, max: 30 }, 0, 20)).toBeCloseTo(base * 2);
+  });
+
   it("credits only built Agility laps, timing each obstacle without reapplying live bonuses", () => {
     const skillId = "melvorD:Agility";
     const estimate = (built: boolean, agilityGpGainPct = 0) => {
@@ -1828,7 +2015,7 @@ describe("planner", () => {
     const deficit = (
       thievingGpGainPct: number,
       doublingPct: number,
-      bonuses: { maxCurrencyGp?: number; thievingFlatGp?: number; thievingMinGpPct?: number } = {}
+      bonuses: { maxCurrencyGp?: number; thievingFlatGp?: number; thievingFlatRewardGp?: number; thievingMinGpPct?: number } = {}
     ) => {
       const snap = makeBaseSnapshot({ gp: 0 });
       snap.skills["melvorD:Thieving"] = {
@@ -1864,12 +2051,12 @@ describe("planner", () => {
     // Base GP is credited with no bonus at all, and +100% adds exactly that much again.
     expect(deficit(0, 0, { maxCurrencyGp: 0 }) - deficit(0, 0)).toBeGreaterThan(0);
     expect(deficit(0, 0, { maxCurrencyGp: 0 }) - deficit(0, 0)).toBeCloseTo(deficit(0, 0) - deficit(100, 0));
-    // Mean 5 unaided; 6 rolled + 10 flat with both bonuses. Kept small so the deficit never clamps to zero.
+    // Mean 5.5 unaided; +100% adds 6 rolled + 10 Thieving GP but not the general +3.
     const small = { maxCurrencyGp: 10 };
-    const boosted = { ...small, thievingFlatGp: 10, thievingMinGpPct: 20 };
-    expect(deficit(0, 0, boosted) - deficit(100, 0, boosted)).toBeCloseTo(
-      (deficit(0, 0, small) - deficit(100, 0, small)) * 3.2
-    );
+    const boosted = { ...small, thievingFlatGp: 10, thievingFlatRewardGp: 3, thievingMinGpPct: 20 };
+    const perGp = (deficit(0, 0, small) - deficit(100, 0, small)) / 5.5;
+    expect(deficit(0, 0, boosted) - deficit(100, 0, boosted)).toBeCloseTo(perGp * 16);
+    expect(deficit(0, 0, { ...boosted, thievingFlatRewardGp: 0 }) - deficit(0, 0, boosted)).toBeCloseTo(perGp * 3);
   });
 
   it("avoids phantom passive-GP double subtraction under reuse and notes Stardust surplus on Secret Stardust Potion", () => {

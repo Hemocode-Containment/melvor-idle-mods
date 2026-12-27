@@ -1,4 +1,7 @@
 import {
+  addDungeonClearKills,
+  addKills,
+  mergeKills,
   buildVirtualCombatLoadout,
   combatModsCacheKey,
   counterAttackStyle,
@@ -38,10 +41,10 @@ export interface PetRow {
 
 const COMBAT_PETS_CACHE = new WeakMap<
   CompletionSnapshot,
-  Map<string, { rng: RngRangeHours; credit: CombatGrindCredit; rows: PetRow[] }>
+  Map<string, { rng: RngRangeHours; credit: CombatGrindCredit; rows: PetRow[]; dungeonPetClears: Record<string, number> }>
 >();
 
-function addCredit(
+export function addCredit(
   credit: CombatGrindCredit | undefined,
   xp: CombatGrindCredit["earnedXp"],
   count: number,
@@ -427,10 +430,10 @@ function estimateSakiPetHours(
 
 function serializeCreditRecord(rec?: Record<string, number>): string {
   if (!rec) return "";
-  const entries = Object.entries(rec).filter(([, v]) => v > 0.01);
+  const entries = Object.entries(rec).filter(([, v]) => v > 0);
   if (entries.length === 0) return "";
   entries.sort(([a], [b]) => a.localeCompare(b));
-  return entries.map(([k, v]) => `${k}:${Math.round(v * 10)}`).join(",");
+  return entries.map(([k, v]) => `${k}:${v}`).join(",");
 }
 
 /**
@@ -444,7 +447,10 @@ export function simulateCombatPets(params: {
   dungeonClearsCredited?: Record<string, number>;
   slayerAreaKillsCredited?: Record<string, number>;
   grindCredit?: CombatGrindCredit;
-}): RngRangeHours & { rows: PetRow[] } {
+  strongholdClearsCredited?: Record<string, number>;
+  strongholdPrerequisiteClearsCredited?: Record<string, number>;
+  monsterKillsCredited?: Record<string, number>;
+}): RngRangeHours & { rows: PetRow[]; dungeonPetClears: Record<string, number> } {
   const {
     snapshot,
     mods,
@@ -452,6 +458,9 @@ export function simulateCombatPets(params: {
     dungeonClearsCredited,
     slayerAreaKillsCredited,
     grindCredit,
+    strongholdClearsCredited,
+    strongholdPrerequisiteClearsCredited,
+    monsterKillsCredited,
   } = params;
 
   let combatCache = COMBAT_PETS_CACHE.get(snapshot);
@@ -459,9 +468,10 @@ export function simulateCombatPets(params: {
     combatCache = new Map();
     COMBAT_PETS_CACHE.set(snapshot, combatCache);
   }
-  const combatKey = `${allowManualBossClears ? 1 : 0}|${combatModsCacheKey(mods)}|d:${serializeCreditRecord(dungeonClearsCredited)}|s:${serializeCreditRecord(slayerAreaKillsCredited)}`;
+  const combatKey = `${allowManualBossClears ? 1 : 0}|${combatModsCacheKey(mods)}|d:${serializeCreditRecord(dungeonClearsCredited)}|s:${serializeCreditRecord(slayerAreaKillsCredited)}|h:${serializeCreditRecord(strongholdClearsCredited)}|p:${serializeCreditRecord(strongholdPrerequisiteClearsCredited)}|m:${serializeCreditRecord(monsterKillsCredited)}`;
   const cachedCombat = combatCache.get(combatKey);
   if (cachedCombat) {
+    if (grindCredit) mergeKills(grindCredit.killsByMonster, cachedCombat.credit.killsByMonster);
     addCredit(
       grindCredit,
       cachedCombat.credit.earnedXp,
@@ -470,12 +480,13 @@ export function simulateCombatPets(params: {
       cachedCombat.credit.prayerPointsUsed,
       cachedCombat.credit.runesUsed
     );
-    return { ...cachedCombat.rng, rows: cachedCombat.rows };
+    return { ...cachedCombat.rng, rows: cachedCombat.rows, dungeonPetClears: cachedCombat.dungeonPetClears };
   }
 
   const combatParts: RngRangeHours[] = [];
   const rows: PetRow[] = [];
   const localCombatCredit = emptyCombatGrindCredit();
+  const dungeonPetClears: Record<string, number> = {};
 
   for (const pet of Object.values(snapshot.pets)) {
     if (pet.unlocked) continue;
@@ -496,19 +507,20 @@ export function simulateCombatPets(params: {
       const hoursPerClear = clear.seconds / 3600;
       const sh = pet.sourceId ? snapshot.strongholds?.[pet.sourceId] : undefined;
       const reqTiers = sh?.tierRequiredItems;
-      const reqItems = reqTiers ? [...reqTiers.standard, ...reqTiers.augmented] : [];
-      let prereqClears = reqItems.length > 0 ? 0 : 2;
-      for (const reqId of reqItems) {
-        if (!snapshot.items[reqId]?.discovered) {
-          prereqClears += 1;
-        }
-      }
-      const expectedClears = prereqClears + q.expected;
+      let prereqClears = reqTiers
+        ? [reqTiers.standard, reqTiers.augmented, reqTiers.superior]
+            .filter((ids) => ids.some((id) => !snapshot.items[id]?.discovered)).length
+        : 2;
+      prereqClears = Math.max(0, prereqClears - (shId ? strongholdPrerequisiteClearsCredited?.[shId] ?? 0 : 0));
+      const credited = shId ? strongholdClearsCredited?.[shId] ?? 0 : 0;
+      const pMiss = Math.pow(1 - 1 / weight, credited);
+      const expectedClears = prereqClears + q.expected * pMiss;
+      for (const mid of sh?.monsterIds ?? []) addKills(localCombatCredit.killsByMonster, mid, expectedClears);
       addCredit(localCombatCredit, clear.xpPerClear, expectedClears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
       const strongholdPart = {
         expectedHours: expectedClears * hoursPerClear,
-        p50Hours: (prereqClears + q.p50) * hoursPerClear,
-        p90Hours: (prereqClears + q.p90) * hoursPerClear,
+        p50Hours: (prereqClears + Math.max(0, q.p50 - credited)) * hoursPerClear,
+        p90Hours: (prereqClears + Math.max(0, q.p90 - credited)) * hoursPerClear,
       };
       combatParts.push(strongholdPart);
       rows.push({
@@ -537,16 +549,10 @@ export function simulateCombatPets(params: {
           // Exact deterministic clears for Into the Mist (5 clears) and Impending Darkness (1 clear).
           const remClears = Math.max(0, weight - (dg?.completions ?? 0));
           // Deduct clears already scheduled by items-sim (avoiding ITM undercount when 1st clear already done).
-          const firstClearInItems =
-            creditedClears > 0
-              ? creditedClears
-              : pet.sourceId === "melvorF:Impending_Darkness"
-                ? 1
-                : dg && dg.completions === 0 && dg.oneTimeRewardId && !snapshot.items[dg.oneTimeRewardId]?.discovered
-                  ? 1
-                  : 0;
-          const uncreditedClears = Math.max(0, remClears - firstClearInItems);
+          const uncreditedClears = Math.max(0, remClears - creditedClears);
+          dungeonPetClears[pet.sourceId] = uncreditedClears;
           addCredit(localCombatCredit, clear.xpPerClear, uncreditedClears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
+          addDungeonClearKills(localCombatCredit.killsByMonster, snapshot, pet.sourceId, uncreditedClears);
           const fixedDungeonPart = {
             expectedHours: uncreditedClears * hoursPerAttempt,
             p50Hours: uncreditedClears * hoursPerAttempt,
@@ -563,7 +569,9 @@ export function simulateCombatPets(params: {
           const q = geometricRollQuantiles(1 / weight);
           const pMiss = creditedClears > 0 ? Math.exp(-creditedClears / weight) : 1;
           const residualExp = q.expected * pMiss;
+          dungeonPetClears[pet.sourceId] = residualExp;
           addCredit(localCombatCredit, clear.xpPerClear, residualExp, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
+          addDungeonClearKills(localCombatCredit.killsByMonster, snapshot, pet.sourceId, residualExp);
           const dungeonPart = {
             expectedHours: residualExp * hoursPerAttempt,
             p50Hours: Math.max(0, q.p50 - creditedClears) * hoursPerAttempt,
@@ -583,7 +591,7 @@ export function simulateCombatPets(params: {
       if (pet.sourceKind === "monster" && pet.sourceId) {
         // Melvor `monster.pet.kills` is a fixed kill threshold, not geometric RNG.
         const m = snapshot.monsters[pet.sourceId];
-        const remKills = Math.max(0, weight - (m?.killCount ?? 0));
+        const remKills = Math.max(0, weight - (m?.killCount ?? 0) - (monsterKillsCredited?.[pet.sourceId] ?? 0));
         let hoursPerAttempt = 0.004;
         if (m) {
           const fight = evaluateBestMonsterFight({
@@ -594,6 +602,7 @@ export function simulateCombatPets(params: {
             allowManualClears: allowManualBossClears,
           });
           hoursPerAttempt = fight.secondsPerKill / 3600;
+          addKills(localCombatCredit.killsByMonster, m.id, remKills);
           addCredit(
             localCombatCredit,
             fight.xpPerKill,
@@ -629,6 +638,7 @@ export function simulateCombatPets(params: {
           : [];
         if (areaMonsters.length > 0) {
           let fastest: ReturnType<typeof evaluateBestMonsterFight> | undefined;
+          let fastestId = "";
           for (const am of areaMonsters) {
             const f = evaluateBestMonsterFight({
               snapshot,
@@ -639,10 +649,12 @@ export function simulateCombatPets(params: {
             });
             if (!fastest || f.secondsPerKill < fastest.secondsPerKill) {
               fastest = f;
+              fastestId = am.id;
             }
           }
           if (fastest) {
             const h = fastest.secondsPerKill / 3600;
+            addKills(localCombatCredit.killsByMonster, fastestId, residualExp);
             addCredit(
               localCombatCredit,
               fastest.xpPerKill,
@@ -671,7 +683,8 @@ export function simulateCombatPets(params: {
   }
 
   const combatRng = sumRngHours(combatParts);
-  combatCache.set(combatKey, { rng: combatRng, credit: localCombatCredit, rows });
+  combatCache.set(combatKey, { rng: combatRng, credit: localCombatCredit, rows, dungeonPetClears });
+  if (grindCredit) mergeKills(grindCredit.killsByMonster, localCombatCredit.killsByMonster);
   addCredit(
     grindCredit,
     localCombatCredit.earnedXp,
@@ -680,7 +693,7 @@ export function simulateCombatPets(params: {
     localCombatCredit.prayerPointsUsed,
     localCombatCredit.runesUsed
   );
-  return { ...combatRng, rows };
+  return { ...combatRng, rows, dungeonPetClears };
 }
 
 /**
@@ -912,6 +925,9 @@ export function simulateRemainingPets(params: {
   dungeonClearsCredited?: Record<string, number>;
   slayerAreaKillsCredited?: Record<string, number>;
   grindCredit?: CombatGrindCredit;
+  strongholdClearsCredited?: Record<string, number>;
+  strongholdPrerequisiteClearsCredited?: Record<string, number>;
+  monsterKillsCredited?: Record<string, number>;
 }): { activeRng: RngRangeHours; wallHours: number; rows: PetRow[] } {
   const combatRng = simulateCombatPets({
     snapshot: params.snapshot,
@@ -920,6 +936,9 @@ export function simulateRemainingPets(params: {
     dungeonClearsCredited: params.dungeonClearsCredited,
     slayerAreaKillsCredited: params.slayerAreaKillsCredited,
     grindCredit: params.grindCredit,
+    strongholdClearsCredited: params.strongholdClearsCredited,
+    strongholdPrerequisiteClearsCredited: params.strongholdPrerequisiteClearsCredited,
+    monsterKillsCredited: params.monsterKillsCredited,
   });
   const nonCombat = simulateNonCombatPets({
     snapshot: params.snapshot,
