@@ -215,11 +215,20 @@ export interface AttackStyleStatic {
   modifiers: ModEffectSpec[];
 }
 
-export interface ItemConditionalStatic {
+export interface ItemConditionStatic {
   conditionType?: string;
   operator?: string;
   value?: number;
   itemId?: string;
+  /** Damage type a `DamageType` condition requires. */
+  damageTypeId?: string;
+  /** Attack style an `AttackType` condition requires; absent when it also depends on the target's. */
+  attackType?: string;
+  /** Sub-conditions of an `Every` condition. */
+  all?: ItemConditionStatic[];
+}
+
+export interface ItemConditionalStatic extends ItemConditionStatic {
   modifiers: ModEffectSpec[];
 }
 
@@ -632,6 +641,34 @@ function buildAstrologyBaseRandomItemChances(liveGame: LiveRecord): Record<strin
   return out;
 }
 
+function serializeCondition(raw: unknown): ItemConditionStatic {
+  const condition = asRecord(raw);
+  const type = typeof condition?.type === "string" ? condition.type : undefined;
+  const operator =
+    typeof condition?._operator === "string"
+      ? condition._operator
+      : typeof condition?.operator === "string"
+        ? condition.operator
+        : undefined;
+  const value = readNum(condition?._rhValue ?? condition?.value);
+  const itemId = getPathId(condition?.item);
+  // An inverted condition records no requirement, so it is never treated as met.
+  const inverted = condition?._inverted === true;
+  const damageTypeId = inverted ? undefined : getPathId(condition?._damageType ?? condition?.damageType);
+  const targetAnyStyle = (condition?._targetAttackType ?? condition?.targetAttackType) === "any";
+  const thisStyle = condition?._thisAttackType ?? condition?.thisAttackType;
+  const all = type === "Every" ? asArray(condition?.conditions).map(serializeCondition) : [];
+  return {
+    ...(type ? { conditionType: type } : {}),
+    ...(operator ? { operator } : {}),
+    ...(value !== undefined ? { value } : {}),
+    ...(itemId ? { itemId } : {}),
+    ...(damageTypeId ? { damageTypeId } : {}),
+    ...(!inverted && targetAnyStyle && typeof thisStyle === "string" ? { attackType: thisStyle } : {}),
+    ...(all.length > 0 ? { all } : {}),
+  };
+}
+
 function buildAllItemModifiers(liveGame: LiveRecord): Record<string, ItemModifierStatic> {
   const out: Record<string, ItemModifierStatic> = {};
   for (const raw of asArray(asRecord(liveGame.items)?.allObjects)) {
@@ -642,25 +679,9 @@ function buildAllItemModifiers(liveGame: LiveRecord): Record<string, ItemModifie
     const conditionalModifiers = asArray(item.conditionalModifiers).flatMap((rawCond) => {
       const cond = asRecord(rawCond);
       if (!cond) return [];
-      const condition = asRecord(cond.condition);
       const mods = mapModEffects(cond.modifiers);
       if (mods.length === 0) return [];
-      const type = typeof condition?.type === "string" ? condition.type : undefined;
-      const operator =
-        typeof condition?._operator === "string"
-          ? condition._operator
-          : typeof condition?.operator === "string"
-            ? condition.operator
-            : undefined;
-      const value = readNum(condition?._rhValue ?? condition?.value);
-      const condItemId = getPathId(condition?.item);
-      return [{
-        ...(type ? { conditionType: type } : {}),
-        ...(operator ? { operator } : {}),
-        ...(value !== undefined ? { value } : {}),
-        ...(condItemId ? { itemId: condItemId } : {}),
-        modifiers: mods,
-      }];
+      return [{ ...serializeCondition(cond.condition), modifiers: mods }];
     });
     if (modifiers.length === 0 && statModifiers.length === 0 && conditionalModifiers.length === 0) continue;
     out[item.id] = {

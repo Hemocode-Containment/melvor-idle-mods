@@ -68,4 +68,6 @@ These share the modifier names above but only ever pay Slayer Coins (checked by 
 | `currencyGainPerDamageDealt` | % of damage | none | TotH `Cyclops + Lightning Spirit` / `Siren` (conditional) |
 | `currencyGainPerPoisonDamage` | % of poison damage | none | TotH `Cyclops + Spider`, AoD `SlayerRelic1` |
 
+`Slayer_Harvest_Scroll` applies only while dealing Normal damage, which all base-game combat does.
+
 Sources: wiki `Monsters`, `Combat/Boosts`, `Burn`, `Module:GameData/data`, `data2`, `data3` (every combat currency modifier in them is listed above). Payout order and triggers come from the live v1.3.1 client (`dropEnemyCurrency`, `addCurrency`, `onHit`, `onBeingHit`, `rewardCurrencyForDamage`, `rewardCurrencyForKill`, `increaseDungeonProgress`).

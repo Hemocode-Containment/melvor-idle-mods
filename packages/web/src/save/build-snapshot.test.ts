@@ -231,6 +231,12 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(buildSnapshotFromSave(createSyntheticParsedSave({ equipment: [golbin] }), catalog).combatGp?.perHit).toBeGreaterThan(0);
   });
 
+  it("applies damage-type conditions of equipped items, such as the Slayer Harvest Scroll", () => {
+    const equipment = [{ slot: "melvorD:Consumable", item: "melvorF:Slayer_Harvest_Scroll" }];
+    const snap = buildSnapshotFromSave(createSyntheticParsedSave({ equipment }), catalog);
+    expect(snap.combat.passiveModifiers?.slayerCoinLifestealPct).toBe(50);
+  });
+
   it("treats the Leprechaun as worn only in the active equipment set", () => {
     const leprechaun = { slot: "melvorD:Summon1", item: "melvorF:Summoning_Familiar_Leprechaun" };
     const active = createSyntheticParsedSave({ equipment: [leprechaun] });

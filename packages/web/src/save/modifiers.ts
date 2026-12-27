@@ -1,6 +1,6 @@
 import { xpToLevel } from "@melvor-idle-mods/estimator-core";
 import type { ModEffectSpec } from "@melvor-idle-mods/estimator-core";
-import type { CapeCatalogV2 } from "./catalog-capture.ts";
+import type { CapeCatalogV2, ItemConditionStatic } from "./catalog-capture.ts";
 import type { ParsedSaveFile } from "./decode.ts";
 
 // The estimator models Melvor even when the player saved with the Abyss selected.
@@ -164,33 +164,59 @@ function addEffects(
 export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCatalogV2): ActiveModifier[] {
   const out: ActiveModifier[] = [];
   const allItems = catalog.allItemModifiers ?? {};
+  const setIndex = parsed.combat.player.equipmentSet ?? 0;
+  const equipmentSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
+  const weaponSlot = (equipmentSet?.equipment ?? []).find(
+    (slot) => slot.slot === "melvorD:Weapon" && slot.equipped && slot.item
+  );
+  const weaponAttackType = catalog.allItemEquipment?.[weaponSlot?.item ?? ""]?.attackType ?? "melee";
+
+  // Only conditions the save decides are evaluated; ones that depend on the fight in progress stay unmet.
+  const conditionHolds = (cond: ItemConditionStatic, itemId: string): boolean => {
+    let quantity: number;
+    switch (cond.conditionType) {
+      case "ItemCharge":
+        quantity = parsed.itemCharges?.[cond.itemId ?? itemId] ?? 0;
+        break;
+      case "BankItem":
+        quantity = parsed.bank.tabs.reduce((sum, tab) => sum + (tab[cond.itemId ?? ""] ?? 0), 0);
+        break;
+      case "DamageType":
+        // Base-game combat only deals Normal damage.
+        return cond.damageTypeId === "melvorD:Normal";
+      case "AttackType":
+        return cond.attackType === weaponAttackType;
+      case "Every":
+        return cond.all !== undefined && cond.all.every((sub) => conditionHolds(sub, itemId));
+      default:
+        return false;
+    }
+    const rhs = cond.value ?? 0;
+    switch (cond.operator) {
+      case ">":
+        return quantity > rhs;
+      case ">=":
+        return quantity >= rhs;
+      case "==":
+      case "===":
+        return quantity === rhs;
+      case "<":
+        return quantity < rhs;
+      case "<=":
+        return quantity <= rhs;
+      default:
+        return quantity > 0;
+    }
+  };
+
   const addItem = (itemId: string | undefined, source: string): void => {
     if (!itemId) return;
     const extra = allItems[itemId];
     if (extra) {
       addEffects(out, `${source}:${itemId}:item`, extra.modifiers);
       addEffects(out, `${source}:${itemId}:stats`, extra.statModifiers);
-      const itemCharges = parsed.itemCharges ?? {};
       for (const cond of extra.conditionalModifiers ?? []) {
-        if (cond.conditionType !== "ItemCharge") continue;
-        const chargeItemId = cond.itemId ?? itemId;
-        const charges = itemCharges[chargeItemId] ?? 0;
-        const rhs = cond.value ?? 0;
-        const matched =
-          cond.operator === ">"
-            ? charges > rhs
-            : cond.operator === ">="
-              ? charges >= rhs
-              : cond.operator === "===" || cond.operator === "=="
-                ? charges === rhs
-                : cond.operator === "<"
-                  ? charges < rhs
-                  : cond.operator === "<="
-                    ? charges <= rhs
-                    : charges > 0;
-        if (matched) {
-          addEffects(out, `${source}:${itemId}:conditional`, cond.modifiers);
-        }
+        if (conditionHolds(cond, itemId)) addEffects(out, `${source}:${itemId}:conditional`, cond.modifiers);
       }
       return;
     }
@@ -200,17 +226,11 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
   };
 
   // Equipment of the active loadout.
-  const setIndex = parsed.combat.player.equipmentSet ?? 0;
-  const equipmentSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
   for (const slot of equipmentSet?.equipment ?? []) {
     if (slot.equipped && slot.item) addItem(slot.item, `equipment:${slot.slot}`);
   }
 
   // Active combat attack style modifiers.
-  const weaponSlot = (equipmentSet?.equipment ?? []).find(
-    (slot) => slot.slot === "melvorD:Weapon" && slot.equipped && slot.item
-  );
-  const weaponAttackType = catalog.allItemEquipment?.[weaponSlot?.item ?? ""]?.attackType ?? "melee";
   const styleId =
     weaponAttackType === "ranged"
       ? parsed.combat.player.rangedType
