@@ -80,6 +80,35 @@ export function meanMonsterDropGp(
 }
 
 /**
+ * Combat effects of base-game gear that apply only under a condition (wiki item pages), assuming HP stays
+ * between 50% and 100% in combat: `Ancient_Sword` loses its damage bonus, `Guardian_Amulet` never gains its
+ * low-HP bonus. `style` limits an effect to that attack style. All base-game combat deals Normal damage.
+ */
+export const CONDITIONAL_GEAR: Record<
+  string,
+  {
+    style?: "melee";
+    maxHitPct?: number;
+    lifestealPct?: number;
+    flatAttackIntervalMs?: number;
+    meleeDefenceBonus?: number;
+    damageReductionPct?: number;
+  }
+> = {
+  "melvorD:Ancient_Sword": { maxHitPct: -20 },
+  "melvorF:Elder_Crown": { flatAttackIntervalMs: -100, lifestealPct: 10 },
+  "melvorF:Sand_Treaders": { flatAttackIntervalMs: -100 },
+  "melvorF:Knights_Defender": { style: "melee", flatAttackIntervalMs: -100, meleeDefenceBonus: 7, damageReductionPct: -3 },
+};
+
+/** Necklaces giving +1% damage reduction when one attack style faces another. */
+export const STYLE_MATCHUP_NECKLACES: Record<string, { style: string; target: string }> = {
+  "melvorF:Gold_Sapphire_Necklace": { style: "melee", target: "ranged" },
+  "melvorF:Gold_Emerald_Necklace": { style: "ranged", target: "magic" },
+  "melvorF:Gold_Diamond_Necklace": { style: "magic", target: "melee" },
+};
+
+/**
  * Mastery-formula action counts — the single convention shared by every `masteryXpPerAction`
  * call site (approved remediation plan §1.1, live-verified in round 1): the modeled BASE-GAME
  * action set drives `U` (unlocked by the player's current skill level) and `N_total`/`M_max`,

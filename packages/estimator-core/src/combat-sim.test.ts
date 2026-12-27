@@ -549,6 +549,31 @@ describe("combat-sim", () => {
     expect(gp({ slayerDropGainPct: 50 }, "kills", 1)).toBe(250);
     expect(gp({}, "kills", 0, "melvorF:Dragon|melvorF:GolbinThief")).toBeCloseTo(200 * (1 + 1 / 6));
   });
+  it("applies conditional gear only when its condition holds", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const monster = { ...snap.monsters["melvorF:Aeris"]!, attackType: "ranged" as const };
+    const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const fight = (id: string, attackType: "ranged" | "magic") => {
+      const amulet = { ...base.slots["melvorD:Weapon"]!, id };
+      const loadout = { ...base, damageReductionPct: 20, slots: { ...base.slots, "melvorD:Amulet": amulet } };
+      return evaluateDetailedMonsterFight({ snapshot: snap, monster: { ...monster, attackType }, loadout, mods });
+    };
+    const sapphire = "melvorF:Gold_Sapphire_Necklace";
+    expect(fight(sapphire, "ranged").coinEvents.playerDrPct).toBeGreaterThan(fight("x", "ranged").coinEvents.playerDrPct);
+    expect(fight(sapphire, "magic").coinEvents.playerDrPct).toBe(fight("x", "magic").coinEvents.playerDrPct);
+
+    const weapon = base.slots["melvorD:Weapon"]!;
+    const plain = snap.combatCatalog!.equipment[weapon.id]!;
+    snap.combatCatalog!.equipment["melvorD:Ancient_Sword"] = { ...plain, id: "melvorD:Ancient_Sword", maxHitPct: 20 };
+    snap.combatCatalog!.ownedEquipmentIds = ["melvorD:Ancient_Sword"];
+    const sword = buildVirtualCombatLoadout({ snapshot: { ...snap }, style: "melee", mods, progressionMode: "owned" });
+    snap.combatCatalog!.equipment["melvorD:Ancient_Sword"] = { ...plain, id: "melvorD:Plain_Sword", maxHitPct: 0 };
+    const plainSword = buildVirtualCombatLoadout({ snapshot: { ...snap }, style: "melee", mods, progressionMode: "owned" });
+    // The +20% is cancelled, so it hits exactly like the same sword without it.
+    expect(sword.maxHit).toBe(plainSword.maxHit);
+  });
+
   it("adds Slayer Coins paid by damage on a task to the task coin rate", () => {
     const rate = (slayerCoinMagicTaskDamagePct: number, slayerCoinPerTaskHitPerResistance = 0) => {
       const snap = makeCombatSnapshot();

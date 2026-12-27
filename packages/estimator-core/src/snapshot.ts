@@ -4,6 +4,7 @@ import {
   DEFAULT_THIEVING_PERCEPTION,
   NUMBER_MULTIPLIER,
   SUMMONING_MARK_LEVELS,
+  CONDITIONAL_GEAR,
 } from "./rates.ts";
 import type {
   AstrologyConstellationSnapshot,
@@ -3375,6 +3376,15 @@ function computePassiveCombatModifiers(
   // active summoning synergy, active aurora spell, and currently active Slayer area debuffs.
   for (const item of activeSetItems) {
     addSubMods(item.modifiers);
+    // Conditional effects in force now are re-added per loadout, so they leave the baseline too.
+    const bonus = CONDITIONAL_GEAR["id" in item && typeof item.id === "string" ? item.id : ""];
+    const styleNow: string | undefined = gameObj.combat?.player?.attackType;
+    // `Ancient_Sword`'s condition is not met out of combat, so there is nothing of it to remove.
+    if (bonus && bonus.maxHitPct === undefined && (!bonus.style || bonus.style === styleNow)) {
+      eqSub["melvorD:flatAttackInterval"] = (eqSub["melvorD:flatAttackInterval"] ?? 0) + (bonus.flatAttackIntervalMs ?? 0);
+      eqSub["melvorD:lifesteal"] = (eqSub["melvorD:lifesteal"] ?? 0) + (bonus.lifestealPct ?? 0);
+      eqSub["melvorD:flatResistance"] = (eqSub["melvorD:flatResistance"] ?? 0) + (bonus.damageReductionPct ?? 0);
+    }
   }
   const playerRaw = gameObj.combat?.player as unknown as {
     activePrayers?: Iterable<{ stats?: { modifiers?: RawModEntry[] } }>;

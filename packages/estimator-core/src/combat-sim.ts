@@ -9,6 +9,8 @@ import {
   TICK_INTERVAL_MS,
   combatTriangleDrMultiplier,
   combatTriangleMultiplier,
+  CONDITIONAL_GEAR,
+  STYLE_MATCHUP_NECKLACES,
   computeHitChance,
   effectivePreservationRatio,
   meanMonsterDropGp,
@@ -977,7 +979,19 @@ function assembleLoadoutStats(params: {
 }): VirtualCombatLoadout {
   const { snapshot, style, meleeSubStyle, progressionMode, effLevels, slots, prayers, spell, mods, passive, preferDefense = false } = params;
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
-  const equippedList = Object.values(slots);
+  // Gear with its conditional effect added when the condition holds for this style.
+  const equippedList = Object.values(slots).map((item) => {
+    const bonus = CONDITIONAL_GEAR[item.id];
+    if (!bonus || (bonus.style && bonus.style !== style)) return item;
+    return {
+      ...item,
+      maxHitPct: item.maxHitPct + (bonus.maxHitPct ?? 0),
+      lifestealPct: item.lifestealPct + (bonus.lifestealPct ?? 0),
+      flatAttackIntervalMs: item.flatAttackIntervalMs + (bonus.flatAttackIntervalMs ?? 0),
+      meleeDefenceBonus: item.meleeDefenceBonus + (bonus.meleeDefenceBonus ?? 0),
+      damageReductionPct: item.damageReductionPct + (bonus.damageReductionPct ?? 0),
+    };
+  });
   const equippedIds = new Set(equippedList.map((s) => s.id));
   const flatMeleeStr = mods.flatMeleeStrengthBonus ?? 0;
   const flatRangedStr = mods.flatRangedStrengthBonus ?? 0;
@@ -1510,9 +1524,15 @@ export function evaluateDetailedMonsterFight(params: {
         )
       : resolveTriangleDr(snapshot, loadout.style, monster.attackType);
   const drCap = snapshot.combat.damageReductionCapPct ?? NORMAL_RESISTANCE_CAP_PCT;
+  // A "random" monster uses each style a third of the time.
+  const necklaceDr = [loadout.slots["melvorD:Amulet"], loadout.slots["melvorD:Passive"]].reduce((sum, item) => {
+    const matchup = item ? STYLE_MATCHUP_NECKLACES[item.id] : undefined;
+    if (!matchup || matchup.style !== loadout.style) return sum;
+    return sum + (monster.attackType === "random" ? 1 / 3 : matchup.target === monster.attackType ? 1 : 0);
+  }, 0);
   const totalDr = Math.max(
     0,
-    Math.min(drCap, Math.floor(loadout.damageReductionPct * drTri))
+    Math.min(drCap, Math.floor((loadout.damageReductionPct + necklaceDr) * drTri))
   );
   // Dragonbreath reduction applies ONLY to Dragonbreath specials (up to 100% immunity with DFS + modifiers).
   const dbFactor = Math.max(0, 1 - loadout.dragonBreathReductionPct / 100);
