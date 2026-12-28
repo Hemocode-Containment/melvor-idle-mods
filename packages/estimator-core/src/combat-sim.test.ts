@@ -3251,6 +3251,58 @@ describe("combat status and resistance boundaries", () => {
     };
   };
 
+  const afflictionFixture = (maxHitpoints: number) => {
+    const { snapshot, mods, base } = meleeBase();
+    const loadout = {
+      ...base,
+      attackSpeedMs: 2_000,
+      damageReductionPct: 0,
+      flatMaxHitpoints: 0,
+      maxHitpointsPct: 0,
+      protectFromStyle: undefined,
+      lifestealPct: 0,
+      summonDps: 0,
+      slots: { "melvorD:Weapon": { ...base.slots["melvorD:Weapon"]!, specialAttacks: [] } },
+    };
+    return (id: string, additionalAfflictionChance?: number) =>
+      evaluateDetailedMonsterFight({
+        snapshot,
+        monster: {
+          ...snapshot.monsters["melvorF:Aeris"]!,
+          id,
+          attackType: "melee", accuracy: 45_000, minHit: 100, maxHit: 100,
+          maxHitpoints,
+          attackIntervalMs: 3_000, evasionMelee: 0, evasionRanged: 0, evasionMagic: 0,
+          specialAttacks: undefined, specialSummary: undefined,
+        },
+        loadout, mods, additionalAfflictionChance,
+      });
+  };
+
+  it.each([
+    "melvorF:Bane",
+    "melvorF:BaneInstrumentOfFear",
+  ])("uses AfflictedMight's 50%% PostFirstAttack Affliction chance for %s", (id) => {
+    const fight = afflictionFixture(10_000);
+    const control = fight("test:Unafflicted");
+    const suppliedHalf = fight("test:Unafflicted", 0.5);
+    const bane = fight(id);
+    expect(control.afflictionStacks).toEqual({ expectedLower: 0, expectedUpper: 0, reachable: 0 });
+    expect(bane.afflictionStacks).toEqual(suppliedHalf.afflictionStacks);
+    expect(bane.afflictionStacks.reachable).toBe(50);
+    expect(bane.afflictionStacks.expectedLower).toBeGreaterThan(0);
+    expect(bane.afflictionStacks.expectedUpper).toBeGreaterThanOrEqual(bane.afflictionStacks.expectedLower);
+  });
+
+  it("adds Bane and context Affliction chances before applying the shared stack ramp", () => {
+    const fight = afflictionFixture(1_000);
+    const bane = fight("melvorF:Bane");
+    const baneAndHalf = fight("melvorF:Bane", 0.5);
+    const suppliedOne = fight("test:Unafflicted", 1);
+    expect(suppliedOne.afflictionStacks.expectedLower).toBeGreaterThan(bane.afflictionStacks.expectedLower);
+    expect(baneAndHalf.afflictionStacks).toEqual(suppliedOne.afflictionStacks);
+  });
+
   it("normalizes shared player special selection before self status rates", () => {
     const { snapshot, mods, base } = meleeBase();
     const weapon = base.slots["melvorD:Weapon"]!;

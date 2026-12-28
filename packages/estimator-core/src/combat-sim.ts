@@ -22,6 +22,7 @@ import {
   DOT_GEAR,
   MAGIC_ELEMENTAL_GEAR,
   MONSTER_ATTACK_EFFECTS,
+  MONSTER_PASSIVE_AFFLICTION_CHANCE,
   MONSTER_SPECIAL_EFFECTS,
   MONSTER_SLOWS,
   PLAYER_ATTACK_EFFECTS,
@@ -1492,8 +1493,13 @@ export function evaluateDetailedMonsterFight(params: {
   maxHpOverride?: number;
   allowManualClears?: boolean;
   onSlayerTask?: boolean;
+  /** Additional PostFirstAttack Affliction chance per selected monster attack sequence. */
+  additionalAfflictionChance?: number;
 }): DetailedMonsterFightResult {
-  const { snapshot, monster, loadout, mods, maxHpOverride, allowManualClears = true, onSlayerTask = false } = params;
+  const {
+    snapshot, monster, loadout, mods, maxHpOverride, allowManualClears = true, onSlayerTask = false,
+    additionalAfflictionChance = 0,
+  } = params;
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
   const baseMaxHp = Math.max(100, maxHpOverride ?? snapshot.combat.maxHitpoints);
   const maxHp = Math.max(
@@ -1654,6 +1660,15 @@ export function evaluateDetailedMonsterFight(params: {
     );
   }
   // Additional additive Affliction sources can call addAfflictionRate(...) here.
+  const passiveAfflictionChance =
+    (MONSTER_PASSIVE_AFFLICTION_CHANCE[monster.id] ?? 0) + Math.max(0, additionalAfflictionChance);
+  if (passiveAfflictionChance > 0) {
+    addAfflictionRate(
+      passiveAfflictionChance * monsterFirstStrikeRate,
+      passiveAfflictionChance * monsterActionRate,
+      AFFLICTION.maxStacks,
+    );
+  }
   const channelEvasionPct = monsterSpecialEffects.reduce(
     (sum, { effect, chance, channelSec }) =>
       sum + ((effect.channel?.evasionPct ?? 0) * chance * channelSec) / enemyBaseCycleSec,

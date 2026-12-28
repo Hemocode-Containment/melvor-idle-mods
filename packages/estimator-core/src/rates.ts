@@ -237,6 +237,17 @@ export const MONSTER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
  */
 export const AFFLICTION = { maxStacks: 50, maxHpPctPerStack: -1, unknownThreatChance: 0.05 };
 
+/** PostFirstAttack Affliction chance from Afflicted Might (GameData/data3 combatPassives and monsters). */
+export const MONSTER_PASSIVE_AFFLICTION_CHANCE: Readonly<Record<string, number | undefined>> = {
+  "melvorF:Bane": 0.5,
+  "melvorF:BaneInstrumentOfFear": 0.5,
+};
+
+/** Superior Stronghold passive Affliction chance (GameData/data strongholds[].tiers.Superior.passives). */
+export const STRONGHOLD_SUPERIOR_AFFLICTION_CHANCE: Readonly<Record<string, number | undefined>> = {
+  "melvorF:StrongholdOfTheGods": 1,
+};
+
 /** Pre-hit effects whose timing is tied to the attack itself or a wall-clock timer. */
 export const MONSTER_SPECIAL_EFFECTS: Record<
   string,

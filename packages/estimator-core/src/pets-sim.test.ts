@@ -450,6 +450,21 @@ describe("pets-sim", () => {
     expect(evaluateStrongholdClear(options).fights).toEqual(clear.fights);
   });
 
+  it("lowers the safe HP threshold for Superior Stronghold of the Gods waves", () => {
+    const snapshot = makePetSnapshot();
+    const id = "melvorF:StrongholdOfTheGods";
+    const controlId = "test:UnafflictedStronghold";
+    const stronghold = snapshot.strongholds![id]!;
+    snapshot.strongholds![controlId] = { ...stronghold, id: controlId };
+    const options = { snapshot, mods: emptySimModifiers(), allowManualClears: true };
+    const afflicted = evaluateStrongholdClear({ ...options, strongholdId: id }).fights[0]!.fight;
+    const control = evaluateStrongholdClear({ ...options, strongholdId: controlId }).fights[0]!.fight;
+
+    expect(afflicted.afflictionStacks.reachable).toBe(50);
+    expect(control.afflictionStacks.reachable).toBe(0);
+    expect(afflicted.autoEatThresholdHp).toBe(control.autoEatThresholdHp / 2);
+  });
+
   it("caches combat-pet results across repeated calls with identical combat modifiers", () => {
     const base = makePetSnapshot({
       pets: {
