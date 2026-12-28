@@ -630,7 +630,7 @@ describe("combat-sim", () => {
         damageReductionPct: 0, evasionMelee: 0, specialSummary: undefined,
       };
       Object.assign(loadout, {
-        minHit: 100, maxHit: 100, attackSpeedMs: 2000, damageDealtPct: 0,
+        minHit: 100, maxHit: 100, attackSpeedMs: 2000, damageDealtPct: 0, accuracy: 1e12,
         damageReductionPct: 0, evasionMelee: 0, protectFromStyle: undefined, summonDps: 0,
         lifestealPct: 0, specialDamageMultiplier: 1, slots: { "melvorD:Weapon": weapon },
       });
@@ -903,6 +903,13 @@ describe("combat-sim", () => {
     expect(fight("melvorF:FrozenWind").foodHpPerHour).toBeLessThan(plain.foodHpPerHour);
     // A stunned monster cannot evade, so more of your attacks land.
     expect(fight("melvorF:IcePrison").secondsPerKill).toBeLessThan(fight("melvorF:FrozenWind").secondsPerKill);
+    // Monster self-buffs: Stone Wall adds damage reduction, Burrow adds evasion, so each slows the kill.
+    expect(fight(undefined, "melvorF:StoneWall").secondsPerKill).toBeGreaterThan(fight(undefined, "melvorD:Plain").secondsPerKill);
+    expect(fight(undefined, "melvorF:Burrow").secondsPerKill).toBeGreaterThan(fight(undefined, "melvorD:Plain").secondsPerKill);
+    // Fragile Mind lowers your accuracy, evasion and damage reduction, so it costs more food.
+    expect(fight(undefined, "melvorF:FragileMind").foodHpPerHour).toBeGreaterThan(
+      fight(undefined, "melvorD:Plain").foodHpPerHour
+    );
     // Hunter Expertise makes the monster faster and more accurate; Crushing Claws lowers your defence.
     expect(fight(undefined, "melvorF:HunterExpertise").foodHpPerHour).toBeGreaterThan(plain.foodHpPerHour);
     expect(fight(undefined, "melvorF:CrushingClaws").foodHpPerHour).toBeGreaterThan(plain.foodHpPerHour);

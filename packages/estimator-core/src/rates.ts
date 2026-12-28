@@ -185,6 +185,7 @@ export interface AppliedEffect {
   rangedEvasionPct?: number;
   magicEvasionPct?: number;
   damageReductionPct?: number;
+  maxHitpointsPct?: number;
   maxHitPct?: number;
   accuracyFlat?: number;
   /** Builds one stack per landed hit, up to `stacks`; values are per stack. */
@@ -214,15 +215,22 @@ export const MONSTER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
     { on: "target", turns: 3, accuracyPct: -30, evasionPct: -30, damageReductionPct: -30 },
   ],
   SpikedTailWhip: [{ on: "target", turns: 3, damageReductionPct: -10 }],
-  // Stack for the rest of the fight: taken at ten and five stacks.
-  Affliction: [{ on: "target", turns: 0, stacks: 10, maxHitPct: -1 }],
-  ShadowBurst: [{ on: "target", turns: 0, stacks: 5, accuracyFlat: -1 }],
+  // Desecration stacks Affliction three times per hit (cap 50); Shadow Burst adds one stack per hit (cap 40).
+  // Both last the rest of the fight and so are taken at half the cap.
+  Desecration: [{ on: "target", turns: 0, stacks: 25, maxHitpointsPct: -1 }],
+  ShadowBurst: [{ on: "target", turns: 0, stacks: 20, accuracyFlat: -1 }],
 };
 
 /** Monster attacks that slow you: magnitude in percent, and turns of your attacks it lasts. */
 export const MONSTER_SLOWS: Record<string, { magnitude: number; turns: number }> = {
   Winterland: { magnitude: 20, turns: 3 },
   GraspingRoots: { magnitude: 33, turns: 2 },
+  Burrow: { magnitude: 20, turns: 2 },
+  CrushingClaws: { magnitude: 30, turns: 2 },
+  Webshot: { magnitude: 30, turns: 1 },
+  RapidOnslaught: { magnitude: 10, turns: 3 },
+  PoisonBreath: { magnitude: 10, turns: 2 },
+  CursedTether: { magnitude: 10, turns: 1 },
 };
 
 /**

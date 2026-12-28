@@ -10,7 +10,7 @@ They share one slot on the monster. A stunned monster cannot attack or evade, an
 
 ## Slow
 
-Adds a percentage to the attack interval: `Slow(magnitude, turns)`. Monster slows on you: `Winterland` 20% for 3 of your turns, `GraspingRoots` 33% for 2.
+Adds a percentage to the attack interval: `Slow(magnitude, turns)`. Monster slows on you: `Winterland` 20% for 3 of your turns, `GraspingRoots` 33% for 2, `Burrow` 20%/2, `CrushingClaws` 30%/2, `Webshot` 30%/1, `RapidOnslaught` 10%/3, `PoisonBreath` 10%/2, `CursedTether` 10%/1.
 
 Your slows on the monster come from the Ice weapons, `Cloudburst_Staff`, `Ancient_Crossbow`, `Tidal_Edge`, `Ocean_Song`, `IcicleVolley`, `Quake`, `Nature's Call` (half its 15%) and the `Hinder` potions (5/10/15/20% for 2 turns).
 
@@ -32,7 +32,7 @@ Your stuns on the monster come from `Slingshot`, `Glacia_Godsword` / `Ultima_God
 | `MistWalk` | `+30%` evasion | 5 |
 | `RapidFire` | `-10%` attack interval | 3 |
 
-`Affliction` and `ShadowBurst` stack for the rest of the fight: `-1%` max hit and `-1` accuracy per stack.
+`Desecration` stacks `Affliction` for the rest of the fight: `-1%` maximum HP per stack (cap 50). `ShadowBurst` stacks `-1` accuracy per stack (cap 40). Both are taken at half their cap.
 
 ## Debuffs monsters put on you
 
@@ -44,6 +44,8 @@ Your stuns on the monster come from `Slingshot`, `Glacia_Godsword` / `Ultima_God
 | `FragileMind` | `-30%` accuracy, evasion and damage reduction | 3 |
 | `SpikedTailWhip` | `-10%` damage reduction | 3 |
 
+Slows are listed above. All of these last the rest of the fight once applied.
+
 ## Your weapon specials
 
 - Combos build one stack per landed hit and lose it on a miss: `OnTheHunt` (`-100 ms` attack interval, up to 3), `Onslaught` (`-200 ms`, `-3%` accuracy and max hit, up to 5), `Flurry` (`+20%` max hit, up to 5), `BarragePlayer` (`-150 ms`, `-10%` accuracy, `-2%` max hit, up to 5).
@@ -52,11 +54,12 @@ Your stuns on the monster come from `Slingshot`, `Glacia_Godsword` / `Ultima_God
 
 ## Gear on the monster
 
-`Shield of Melee/Ranged/Magic Power`, `Ring of Power`: `-5%` damage reduction. `Melee/Ranged/Magic Hinder Scroll`: the monster loses 10 evasion against that style. `Slayer Binding Scroll`: `-10%` accuracy on a Slayer task.
+`Shield of Melee/Ranged/Magic Power`, `Ring of Power`: `-5%` damage reduction. `Melee/Ranged/Magic Hinder Scroll`: the monster loses 10 evasion against that style. `Slayer Binding Scroll`: `-10%` accuracy on a Slayer task. `Undead`, `Magic` and `Gods Enhancement Superior`: one stack per landed hit, up to five (`+4%` accuracy, `+4%` evasion, `+4%` max hit).
 
 ## Model assumptions
 
-- Non-stacking effects use their uptime, `duration / (duration + wait between applications)`.
+- Non-stacking effects use their uptime, `duration / (duration + wait between applications)`; effects with no turn limit are counted as active once applied.
+- Monster self-buffs to evasion, accuracy, damage reduction and attack speed are averaged by their uptime.
 - Combos and the two monster debuffs that stack are taken at half their cap.
 - Hit-dependent rates use the fight's values before status effects, then apply the changes once.
 
