@@ -573,6 +573,8 @@ export interface PlayerCombatSnapshot {
   damageReductionCapPct?: number;
   passiveSlotUnlocked?: boolean;
   prayerPoints?: number;
+  /** Dragon tablet's PostAttack Burn chance, before synergy bonuses. */
+  dragonBurnChancePct?: number;
   combatTriangle?: {
     damageModifier: Record<string, Record<string, number>>;
     reductionModifier: Record<string, Record<string, number>>;

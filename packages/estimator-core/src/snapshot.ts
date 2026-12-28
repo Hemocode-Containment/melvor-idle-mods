@@ -6,6 +6,7 @@ import {
   SUMMONING_MARK_LEVELS,
   BLEED_GEAR,
   CONDITIONAL_GEAR,
+  DOT_GEAR,
 } from "./rates.ts";
 import type {
   AstrologyConstellationSnapshot,
@@ -3571,6 +3572,10 @@ export function captureCompletionSnapshot(
   const { monsters, dungeons } = buildMonstersAndDungeons(gameObj, catalog);
   const pets = buildPetsSnapshot(gameObj, catalog);
   const passiveModifiers = computePassiveCombatModifiers(gameObj, activeSetEquippedItems);
+  const dragonId = "melvorF:Summoning_Familiar_Dragon";
+  const dragonBurnChancePct = activeSetEquippedItems.some((item) => item.id === dragonId)
+    ? DOT_GEAR[dragonId]?.burnPerAttack
+    : undefined;
 
   const player = gameObj.combat?.player;
   const pStats = player?.stats;
@@ -4035,6 +4040,7 @@ export function captureCompletionSnapshot(
       damageReductionPct: drPct,
       damageReductionCapPct: Math.max(1, num((gameObj as unknown as { normalDamage?: { resistancCap?: number } }).normalDamage?.resistancCap, 95)),
       passiveSlotUnlocked,
+      ...(dragonBurnChancePct !== undefined ? { dragonBurnChancePct } : {}),
       ...(typeof playerUnlockApi?.prayerPoints === "number" ? { prayerPoints: Math.max(0, num(playerUnlockApi.prayerPoints, 0)) } : {}),
       combatTriangle: resolvedTriangle as CompletionSnapshot["combat"]["combatTriangle"],
       attackIntervalMs: Math.max(250, num(pStats?.attackInterval, 4000)),
