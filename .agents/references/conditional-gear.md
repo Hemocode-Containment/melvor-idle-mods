@@ -20,3 +20,9 @@ For random-style enemies, idle safety uses the highest incoming hit across the t
 `Looter_Pouch`, `Monster_Hunter_Scroll`, `Slayer_Harvest_Scroll` (Normal damage) and `Crown_of_Rhaelyx` (stone in bank) are read from the save's live modifiers.
 
 Source: wiki `Module:GameData/data2` item definitions.
+
+## Enhancement slots and special attack styles
+
+The three Enhancement slots are Base Game equipment slots with no separate slot-unlock requirements ([v1.3 changelog — Equipment Slots](https://wiki.melvoridle.com/w/V1.3#Equipment_Slots), `Module:GameData/data.equipmentSlots`). In [Strongholds — Enhancements](https://wiki.melvoridle.com/w/Strongholds#Enhancements), each Standard or Augmented Enhancement occupies the matching numbered slot; a Superior Enhancement may occupy any one of the three. The Superior items exclude Standard and Augmented items from the same stronghold (`Module:GameData/data2.items[].validSlots` and `cantEquipWith`). The estimator uses owned Enhancements in both loadout modes; it does not assume future Stronghold rewards or fill multiple slots with one owned ID.
+
+The Ring of Barrage's `BarragePlayer` requires Ranged and the Ring of Spirit Power's `SpiritPower` requires Magic. The restriction belongs to the attack, not the ring (`Module:GameData/data3.attacks[].attackTypes`).

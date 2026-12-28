@@ -1,3 +1,4 @@
+import type { CombatStyle } from "./combat-sim.ts";
 import type { RngRangeHours, SkillSnapshot } from "./types.ts";
 
 export const TICK_INTERVAL_MS = 50;
@@ -137,7 +138,10 @@ export const DOTS = {
 
 export type DotKind = keyof typeof DOTS;
 
-/** Frostburn damages and slows its target for two of the target's turns. */
+/**
+ * Frostburn deals 3% of the target's current HP on each of two target turns and slows by 10%.
+ * `cap` is the raw `data3` damage-cap value (200), before the live `numberMultiplier` scale.
+ */
 export const FROSTBURN = { turns: 2, maxHpPct: 3, cap: 200, slowPct: 10 };
 
 /**
@@ -149,6 +153,7 @@ export const DOT_ATTACKS: Record<string, { burn?: number; poison?: number; frost
   "melvorF:PoisonedHit": { poison: 20 },
   // Spells.
   "melvorF:Ignite": { burn: 10 },
+  "melvorF:NaturesWrath": { burn: 6.25, frostburn: 6.25 },
   "melvorF:Incinerate": { burn: 100 },
   // Monsters.
   "melvorD:Venom": { poison: 25 },
@@ -187,7 +192,10 @@ export interface AppliedEffect {
   damageReductionPct?: number;
   maxHitpointsPct?: number;
   maxHitPct?: number;
-  accuracyFlat?: number;
+  /** An effect on the player expires on the monster's turn clock. */
+  countsMonsterTurns?: boolean;
+  /** Applies on the selected attack before its hit roll, including on a miss. */
+  prehit?: boolean;
   /** Builds one stack per landed hit, up to `stacks`; values are per stack. */
   stacks?: number;
 }
@@ -203,13 +211,13 @@ export const MONSTER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
   Burrow: [{ on: "self", turns: 2, evasionPct: 50 }],
   StoneWall: [{ on: "self", turns: 2, damageReductionPct: 20 }],
   Elusiveness: [{ on: "self", turns: 2, evasionPct: 30, attackIntervalPct: -30, damageReductionPct: 30 }],
-  Fleetness: [{ on: "self", turns: 0, attackIntervalPct: -10 }],
+  Fleetness: [{ on: "self", turns: 2, attackIntervalPct: -10 }],
   HunterExpertise: [{ on: "self", turns: 3, attackIntervalPct: -40 }],
   MistWalk: [{ on: "self", turns: 5, evasionPct: 30 }],
   RapidFire: [{ on: "self", turns: 3, attackIntervalPct: -10 }],
   CrushingClaws: [{ on: "target", turns: 2, meleeEvasionPct: -30 }],
-  CurseofFear: [{ on: "target", turns: 2, magicEvasionPct: -30 }],
-  CurseoftheDeep: [{ on: "target", turns: 2, magicEvasionPct: -60 }],
+  CurseofFear: [{ on: "target", turns: 2, magicEvasionPct: -30, prehit: true, countsMonsterTurns: true }],
+  CurseoftheDeep: [{ on: "target", turns: 2, magicEvasionPct: -60, prehit: true, countsMonsterTurns: true }],
   FragileMind: [
     { on: "target", turns: 3, accuracyPct: -30, evasionPct: -30, damageReductionPct: -30 },
   ],
@@ -217,7 +225,11 @@ export const MONSTER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
   // Desecration stacks Affliction three times per hit (cap 50); Shadow Burst adds one stack per hit (cap 40).
   // Both last the rest of the fight and so are taken at half the cap.
   Desecration: [{ on: "target", turns: 0, stacks: 25, maxHitpointsPct: -1 }],
-  ShadowBurst: [{ on: "target", turns: 0, stacks: 20, accuracyFlat: -1 }],
+  ShadowBurst: [{ on: "target", turns: 0, stacks: 20, accuracyPct: -1, prehit: true }],
+  UnknownThreat: [
+    { on: "self", turns: 2, attackIntervalPct: -20, prehit: true },
+    { on: "target", turns: 0, stacks: 25, maxHitpointsPct: -1, prehit: true },
+  ],
 };
 
 /** Pre-hit effects whose timing is tied to the attack itself or a wall-clock timer. */
@@ -234,13 +246,13 @@ export const MONSTER_SPECIAL_EFFECTS: Record<
 };
 
 /** Monster attacks that slow you: magnitude in percent, and turns of your attacks it lasts. */
-export const MONSTER_SLOWS: Record<string, { magnitude: number; turns: number }> = {
-  Winterland: { magnitude: 20, turns: 3 },
-  GraspingRoots: { magnitude: 33, turns: 2 },
+export const MONSTER_SLOWS: Record<string, { magnitude: number; turns: number; prehit?: boolean }> = {
+  Winterland: { magnitude: 20, turns: 3, prehit: true },
+  GraspingRoots: { magnitude: 33, turns: 2, prehit: true },
   Burrow: { magnitude: 20, turns: 2 },
   CrushingClaws: { magnitude: 30, turns: 2 },
-  Webshot: { magnitude: 30, turns: 1 },
-  RapidOnslaught: { magnitude: 10, turns: 3 },
+  Webshot: { magnitude: 30, turns: 1, prehit: true },
+  RapidOnslaught: { magnitude: 10, turns: 3, prehit: true },
   PoisonBreath: { magnitude: 10, turns: 2 },
   CursedTether: { magnitude: 10, turns: 1 },
 };
@@ -256,11 +268,11 @@ export const PLAYER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
   OceanSong: [{ on: "target", turns: 0, magicEvasionPct: -30 }],
   Shockwave: [{ on: "target", turns: 0, rangedEvasionPct: -30 }],
   SwiftAttack: [{ on: "self", turns: 2, evasionPct: 15 }],
-  // Combos build a stack per landed hit and lose it on a miss; taken near their cap.
-  OnTheHunt: [{ on: "self", turns: 0, stacks: 2, attackIntervalPct: 0 }],
-  Onslaught: [{ on: "self", turns: 0, stacks: 3 }],
-  Flurry: [{ on: "self", turns: 0, stacks: 3, maxHitPct: 20 }],
-  BarragePlayer: [{ on: "self", turns: 0, stacks: 3 }],
+  // These are caps, not reset thresholds; the estimator uses half the cap.
+  OnTheHunt: [{ on: "self", turns: 0, stacks: 3, attackIntervalPct: 0 }],
+  Onslaught: [{ on: "self", turns: 0, stacks: 5 }],
+  Flurry: [{ on: "self", turns: 0, stacks: 5, maxHitPct: 20 }],
+  BarragePlayer: [{ on: "self", turns: 0, stacks: 5 }],
 };
 
 /** Per-stack changes of the combos above (flat values are rating points or milliseconds). */
@@ -303,13 +315,17 @@ export const PLAYER_STUNS_AND_SLOWS: Record<string, StunOrSlow | StunOrSlow[]> =
   Shockwave: { chance: 100, turns: 1, kind: "stun" },
   Gust: { chance: 10, turns: 1, kind: "stun" },
   Frostbite: { chance: 30, turns: 2, kind: "stun" },
+  SpiritPower: { chance: 10, turns: 1, kind: "stun", magicOnly: true },
   FrozenWind: { chance: 100, turns: 3, kind: "slow", magnitude: 30 },
   FrozenShot: { chance: 100, turns: 3, kind: "slow", magnitude: 10 },
   FreezeRay: { chance: 100, turns: 2, kind: "slow", magnitude: 15 },
+  ImpairingShot: { chance: 100, turns: 3, kind: "slow", magnitude: 20 },
+  TidalWave: { chance: 100, turns: 3, kind: "slow", magnitude: 20 },
+  OceanSong: { chance: 100, turns: 2, kind: "slow", magnitude: 50 },
   IcicleVolley: { chance: 100, turns: 3, kind: "slow", magnitude: 20 },
   Quake: { chance: 100, turns: 1, kind: "slow", magnitude: 50 },
-  // Nature's Call: 15% split between Stun (1 turn) and Slow (15%, 2 turns). Nature's Wrath: 25% split four
-  // ways between Freeze, Burn, Frostburn and Sleep, so 6.25% to stun.
+  // Nature's Call: 15% split between Stun (1 turn) and Slow (15%, 2 turns).
+  // Nature's Wrath: 25% split between Freeze, Burn, Frostburn and Sleep; the control path counts both 6.25% outcomes.
   NaturesCall: [
     { chance: 7.5, turns: 1, kind: "stun" },
     { chance: 7.5, turns: 2, kind: "slow", magnitude: 15 },
@@ -317,15 +333,15 @@ export const PLAYER_STUNS_AND_SLOWS: Record<string, StunOrSlow | StunOrSlow[]> =
   NaturesWrath: { chance: 6.25, turns: 1, kind: "stun" },
   "melvorF:Shield_Of_Melee_Power": { chance: 10, turns: 1, kind: "stun", meleeOnly: true },
   ...Object.fromEntries(
-    Object.entries(MAGIC_ELEMENTAL_GEAR).map(([id, chance]) => [id, { chance: chance / 3, turns: 2, kind: "stun", magicOnly: true }])
+    Object.entries(MAGIC_ELEMENTAL_GEAR).map(([id, chance]) => [id, { chance: chance / 3, turns: 1, kind: "stun", magicOnly: true }])
   ),
   "melvorF:Relentless_Fury_Ring": { chance: 15, turns: 1, kind: "stun", meleeOnly: true },
   // Stuns the monster when it hits you for more than 30% of your maximum HP.
   "melvorF:Fighter_Amulet": { chance: 100, turns: 2, kind: "stun", meleeOnly: true, whenHit: true },
-  "melvorF:Hinder_Potion_I": { chance: 100, turns: 2, kind: "slow", magnitude: 5 },
-  "melvorF:Hinder_Potion_II": { chance: 100, turns: 2, kind: "slow", magnitude: 10 },
-  "melvorF:Hinder_Potion_III": { chance: 100, turns: 2, kind: "slow", magnitude: 15 },
-  "melvorF:Hinder_Potion_IV": { chance: 100, turns: 2, kind: "slow", magnitude: 20 },
+  "melvorF:Hinder_Potion_I": { chance: 100, turns: 2, kind: "slow", magnitude: 3 },
+  "melvorF:Hinder_Potion_II": { chance: 100, turns: 2, kind: "slow", magnitude: 6 },
+  "melvorF:Hinder_Potion_III": { chance: 100, turns: 2, kind: "slow", magnitude: 10 },
+  "melvorF:Hinder_Potion_IV": { chance: 100, turns: 2, kind: "slow", magnitude: 15 },
 };
 
 /** Rend's bonus to you while the monster bleeds. */
@@ -337,25 +353,24 @@ export const GEAR_EFFECTS: Record<
   {
     /** Always active while worn. */
     enemyDrPct?: number;
-    /** Evasion the monster loses against your style, in rating points. */
-    enemyEvasionFlat?: number;
+    /** Signed monster evasion change by attack style, for Normal damage only. */
+    enemyEvasionPct?: Partial<Record<CombatStyle, number>>;
     /** Only while on a Slayer task. */
     onTaskOnly?: boolean;
     enemyAccuracyPct?: number;
-    /** Stacks gained per landed hit, up to five. */
-    stackPerHit?: { accuracyPct?: number; accuracyFlat?: number; evasionPct?: number; maxHitPct?: number; burnPerAttackPct?: number };
+    /** Stacks gained per attack, up to five. */
+    stackPerHit?: { accuracyPct?: number; evasionPct?: number; maxHitPct?: number; burnPerAttackPct?: number };
   }
 > = {
   "melvorF:Shield_Of_Melee_Power": { enemyDrPct: -5 },
   "melvorF:Shield_Of_Ranged_Power": { enemyDrPct: -5 },
   "melvorF:Shield_Of_Magic_Power": { enemyDrPct: -5 },
   "melvorF:Ring_Of_Power": { enemyDrPct: -5 },
-  "melvorF:Melee_Hinder_Scroll": { enemyEvasionFlat: 10 },
-  "melvorF:Ranged_Hinder_Scroll": { enemyEvasionFlat: 10 },
-  "melvorF:Magic_Hinder_Scroll": { enemyEvasionFlat: 10 },
+  "melvorF:Melee_Hinder_Scroll": { enemyEvasionPct: { melee: -10 } },
+  "melvorF:Ranged_Hinder_Scroll": { enemyEvasionPct: { ranged: -10 } },
+  "melvorF:Magic_Hinder_Scroll": { enemyEvasionPct: { magic: -10 } },
   "melvorF:Slayer_Binding_Scroll": { enemyAccuracyPct: -10, onTaskOnly: true },
-  // Enhancements gain a stack per attack (not per hit), up to five. Undead adds flat accuracy, not a percent.
-  "melvorF:Undead_Enhancement_Superior": { stackPerHit: { accuracyFlat: 4 } },
+  "melvorF:Undead_Enhancement_Superior": { stackPerHit: { accuracyPct: 4 } },
   "melvorF:Magic_Enhancement_Superior": { stackPerHit: { evasionPct: 4 } },
   "melvorF:Gods_Enhancement_Superior": { stackPerHit: { maxHitPct: 4 } },
   // 2% chance per stack to burn the monster after an attack.
@@ -376,6 +391,7 @@ export interface DotGearEffect {
   poisonWhenHit?: number;
   burnIgnore?: number;
   poisonIgnore?: number;
+  frostburnIgnore?: number;
 }
 
 export const DOT_GEAR: Record<string, DotGearEffect> = {
@@ -385,16 +401,16 @@ export const DOT_GEAR: Record<string, DotGearEffect> = {
   "melvorF:Burning_Madness_Ring": { burnPerMagicHit: 20 / 3 },
   "melvorF:Scaled_Shield": { poisonWhenHit: 10 },
   "melvorF:Summoning_Familiar_Dragon": { burnPerAttack: 10 },
-  "melvorF:Burning_Madness_Gloves": { burnIgnore: 10 },
+  "melvorF:Burning_Madness_Gloves": { burnIgnore: 10, frostburnIgnore: 10 },
   "melvorF:Poison_Virulence_Gloves": { poisonIgnore: 10 },
   "melvorF:Lethal_Toxins_Potion_I": { poisonPerPhysicalHit: 3 },
   "melvorF:Lethal_Toxins_Potion_II": { poisonPerPhysicalHit: 6 },
   "melvorF:Lethal_Toxins_Potion_III": { poisonPerPhysicalHit: 10 },
   "melvorF:Lethal_Toxins_Potion_IV": { poisonPerPhysicalHit: 15 },
-  "melvorF:Magic_Assistance_Potion_I": { burnIgnore: 10 },
-  "melvorF:Magic_Assistance_Potion_II": { burnIgnore: 10 },
-  "melvorF:Magic_Assistance_Potion_III": { burnIgnore: 10 },
-  "melvorF:Magic_Assistance_Potion_IV": { burnIgnore: 10 },
+  "melvorF:Magic_Assistance_Potion_I": { burnIgnore: 10, frostburnIgnore: 10 },
+  "melvorF:Magic_Assistance_Potion_II": { burnIgnore: 10, frostburnIgnore: 10 },
+  "melvorF:Magic_Assistance_Potion_III": { burnIgnore: 10, frostburnIgnore: 10 },
+  "melvorF:Magic_Assistance_Potion_IV": { burnIgnore: 10, frostburnIgnore: 10 },
   "melvorF:Ranged_Assistance_Potion_I": { poisonIgnore: 10 },
   "melvorF:Ranged_Assistance_Potion_II": { poisonIgnore: 10 },
   "melvorF:Ranged_Assistance_Potion_III": { poisonIgnore: 10 },
