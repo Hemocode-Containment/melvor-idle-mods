@@ -1600,6 +1600,7 @@ export function evaluateDetailedMonsterFight(params: {
       (yourAccuracyBuff +
         yourAccuracyChange +
         gearStack((s) => s.accuracyPct) +
+        (gearStack((s) => s.accuracyFlat) / Math.max(1, effPlayerAcc)) * 100 +
         (yourAccuracyFlat / Math.max(1, effPlayerAcc)) * 100 +
         comboAvg((c) => c.accuracyPct ?? 0)) /
         100
@@ -2089,6 +2090,8 @@ export function evaluateDetailedMonsterFight(params: {
   const killSecBeforeBleed = monster.maxHitpoints / Math.max(1, directDps + reflectDps + summonNetDps);
   const bleedDps = outgoingBleedDps(weaponBleed, 1 / playerCyclesPerSec, ringBleed, enemyAtkSec, killSecBeforeBleed);
   const shieldPoison = gearDot((g) => g.poisonWhenHit) * enemyFirstHitsPerTurn / enemyAtkSec;
+  // Dragon Enhancement rolls Burn once after each player attack, not once per strike.
+  attackDot.burn += gearStack((s) => s.burnPerAttackPct) / 100;
   const monsterDotDps = { burn: 0, poison: 0 };
   for (const kind of ["burn", "poison"] as const) {
     const group = kind === "burn" ? "melvorD:BurnDOT" : "melvorD:PoisonDOT";

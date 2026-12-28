@@ -54,7 +54,7 @@ Slows are listed above. All of these last the rest of the fight once applied.
 
 ## Gear on the monster
 
-`Shield of Melee/Ranged/Magic Power`, `Ring of Power`: `-5%` damage reduction. `Melee/Ranged/Magic Hinder Scroll`: the monster loses 10 evasion against that style. `Slayer Binding Scroll`: `-10%` accuracy on a Slayer task. `Undead`, `Magic` and `Gods Enhancement Superior`: one stack per landed hit, up to five (`+4%` accuracy, `+4%` evasion, `+4%` max hit).
+`Shield of Melee/Ranged/Magic Power`, `Ring of Power`: `-5%` damage reduction. `Melee/Ranged/Magic Hinder Scroll`: the monster loses 10 evasion against that style. `Slayer Binding Scroll`: `-10%` accuracy on a Slayer task. `Undead`, `Magic` and `Gods Enhancement Superior`: one stack per attack (not per landed hit), up to five (`+4` accuracy rating, `+4%` evasion, `+4%` max hit). `Dragon Enhancement Superior`: one stack per attack, a `2%` chance per stack to burn the monster after an attack.
 
 ## Model assumptions
 

@@ -917,6 +917,36 @@ describe("combat-sim", () => {
     expect(fight(undefined, "melvorF:CrushingClaws").secondsPerKill).toBeGreaterThan(plain.secondsPerKill);
   });
 
+  it("applies gear that lowers the monster's evasion and damage reduction", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    // Evasion near your accuracy and high damage reduction, so both gear effects move the fight length.
+    const monster = {
+      ...snap.monsters["melvorF:Aeris"]!,
+      maxHitpoints: 100_000,
+      evasionMelee: Math.round(base.accuracy),
+      damageReductionPct: 50,
+      specialAttacks: undefined,
+      specialSummary: undefined,
+    };
+    const item = { ...base.slots["melvorD:Weapon"]!, specialAttacks: undefined };
+    const fight = (id: string) =>
+      evaluateDetailedMonsterFight({
+        snapshot: snap,
+        monster,
+        loadout: { ...base, slots: { ...base.slots, "melvorD:Consumable": { ...item, id } }, lifestealPct: 0 },
+        mods,
+      });
+    const plain = fight("melvorD:Plain");
+    // A hinder scroll lowers the monster's evasion against the style, so your attacks land more often.
+    const scroll = fight("melvorF:Melee_Hinder_Scroll");
+    expect(scroll.hitChance).toBeGreaterThan(plain.hitChance);
+    expect(scroll.secondsPerKill).toBeLessThan(plain.secondsPerKill);
+    // The Melee Power shield lowers the monster's damage reduction, so your hits do more.
+    expect(fight("melvorF:Shield_Of_Melee_Power").secondsPerKill).toBeLessThan(plain.secondsPerKill * 0.95);
+  });
+
   it("treats Frostburn as damage over time, not a stun", () => {
     const snap = makeCombatSnapshot();
     const monster = snap.monsters["melvorF:Aeris"]!;

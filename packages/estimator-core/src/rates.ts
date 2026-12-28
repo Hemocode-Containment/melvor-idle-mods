@@ -325,7 +325,7 @@ export const GEAR_EFFECTS: Record<
     onTaskOnly?: boolean;
     enemyAccuracyPct?: number;
     /** Stacks gained per landed hit, up to five. */
-    stackPerHit?: { accuracyPct?: number; evasionPct?: number; maxHitPct?: number };
+    stackPerHit?: { accuracyPct?: number; accuracyFlat?: number; evasionPct?: number; maxHitPct?: number; burnPerAttackPct?: number };
   }
 > = {
   "melvorF:Shield_Of_Melee_Power": { enemyDrPct: -5 },
@@ -336,9 +336,12 @@ export const GEAR_EFFECTS: Record<
   "melvorF:Ranged_Hinder_Scroll": { enemyEvasionFlat: 10 },
   "melvorF:Magic_Hinder_Scroll": { enemyEvasionFlat: 10 },
   "melvorF:Slayer_Binding_Scroll": { enemyAccuracyPct: -10, onTaskOnly: true },
-  "melvorF:Undead_Enhancement_Superior": { stackPerHit: { accuracyPct: 4 } },
+  // Enhancements gain a stack per attack (not per hit), up to five. Undead adds flat accuracy, not a percent.
+  "melvorF:Undead_Enhancement_Superior": { stackPerHit: { accuracyFlat: 4 } },
   "melvorF:Magic_Enhancement_Superior": { stackPerHit: { evasionPct: 4 } },
   "melvorF:Gods_Enhancement_Superior": { stackPerHit: { maxHitPct: 4 } },
+  // 2% chance per stack to burn the monster after an attack.
+  "melvorF:Dragon_Enhancement_Superior": { stackPerHit: { burnPerAttackPct: 2 } },
 };
 
 /** Base-game gear and Combat potions that apply or resist Burn and Poison (percentages). */

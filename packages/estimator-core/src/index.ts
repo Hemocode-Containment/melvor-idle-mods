@@ -29,4 +29,17 @@ export type {
   UnlockRoadmapStep,
 } from "./types.ts";
 export type { CombatXpSegment } from "./combat-sim.ts";
-export { modifyInterval, xpForLevel, xpToLevel } from "./rates.ts";
+export {
+  BLEED_ATTACKS,
+  BLEED_GEAR,
+  DOT_ATTACKS,
+  DOT_GEAR,
+  GEAR_EFFECTS,
+  MONSTER_ATTACK_EFFECTS,
+  MONSTER_SLOWS,
+  PLAYER_ATTACK_EFFECTS,
+  PLAYER_STUNS_AND_SLOWS,
+  modifyInterval,
+  xpForLevel,
+  xpToLevel,
+} from "./rates.ts";
