@@ -6,40 +6,34 @@ import {
 } from "./snapshot.ts";
 
 describe("snapshot", () => {
-  it("captures Frostburn as damage over time rather than a stun", () => {
-    const frostburnAttack = {
+  it("captures Freeze as a stun without misclassifying Frostburn", () => {
+    const elementalImpact = (kind: "Frostburn" | "Freeze") => ({
       attack: {
-        id: "melvorD:Frostburn",
-        defaultChance: 30,
-        attackCount: 1,
-        attackInterval: 50,
-        cantMiss: false,
-        lifesteal: 0,
-        onhitEffects: [{ effectID: "melvorD:Frostburn" }],
-        damage: [{ damageType: "Normal", amplitude: 100 }],
+        id: `melvorF:ElementalImpact${kind}`,
+        defaultChance: 5,
+        cantMiss: true,
+        onhitEffects: [{
+          effect: { id: `melvorD:${kind}` },
+          baseChance: 100,
+          ...(kind === "Freeze" ? { initialParams: { turns: 1 } } : {}),
+        }],
+        damage: [{ maxRoll: "MaxHit", maxPercent: 100 }],
       },
-    };
+    });
     const snap = captureCompletionSnapshot({
-      items: {
-        equipment: {
-          allObjects: [
-            {
-              id: "melvorF:FrozenMammoth",
-              namespace: "melvorF",
-              name: "Frozen Mammoth",
-              validSlots: [{ id: "melvorD:Weapon" }],
-              equipmentStats: [],
-              specialAttacks: [frostburnAttack],
-            },
-          ],
-        },
+      monsters: {
+        allObjects: [{
+          id: "melvorF:Elementalist",
+          namespace: "melvorF",
+          name: "Elementalist",
+          specialAttacks: [elementalImpact("Frostburn"), elementalImpact("Freeze")],
+        }],
       },
     } as unknown as Game);
-    // Stun-like effects are recorded with their chance; Frostburn must not be one of them.
-    expect(snap.combatCatalog?.equipment["melvorF:FrozenMammoth"]?.specialAttacks?.[0]).toMatchObject({
-      stunChance: 0,
-      chance: 30,
-    });
+    expect(snap.monsters["melvorF:Elementalist"]?.specialAttacks).toMatchObject([
+      { id: "melvorF:ElementalImpactFrostburn", chance: 5, stunChance: 0, stunTurns: 0 },
+      { id: "melvorF:ElementalImpactFreeze", chance: 5, stunChance: 100, stunTurns: 1 },
+    ]);
   });
 
   it("asks the live game for realm-scoped skill modifiers", () => {

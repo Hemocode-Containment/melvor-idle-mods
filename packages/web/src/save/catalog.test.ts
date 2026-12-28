@@ -17,12 +17,15 @@ import { describe, expect, it } from "vitest";
 
 interface CatalogMonsterBase {
   id: string;
-  specialAttacks?: Array<{ id?: string; stunChance?: number; stunTurns?: number }>;
+  maxHit: number;
+  specialAttacks?: CatalogSpecial[];
+  specialSummary?: { playerSkipRatio: number; peakRawHit: number };
 }
 
 interface CatalogSpecial {
   id?: string;
   stunChance?: number;
+  stunTurns?: number;
 }
 
 interface CatalogShape {
@@ -73,53 +76,74 @@ describe("committed static catalog", () => {
     expect(raw).not.toMatch(/(?:item|monster|dungeon|pet|obs|pillar|task)Ref"/);
   });
 
-  it("records Frostburn as damage over time, not as a stun", () => {
-    const catalog = readCatalog();
-    const stuns = [
-      ...catalog.data.monsters.flatMap((m) => m.base.specialAttacks ?? []),
-      ...Object.values(catalog.data.combatCatalog.equipment).flatMap((e) => e.specialAttacks ?? []),
-    ].filter((s) => /Frostburn|CursedFrostShards|ElementalImpactFrostburn/.test(s.id ?? "") && (s.stunChance ?? 0) > 0);
-    expect(stuns).toEqual([]);
+  it.each([
+    ["melvorD:FrozenMammoth", "melvorD:Frostburn"],
+    ["melvorD:FrozenArcher", "melvorD:Frostburn"],
+    ["melvorD:IceMonster", "melvorD:Frostburn"],
+    ["melvorD:IceTroll", "melvorD:Frostburn"],
+    ["melvorD:Ice", "melvorD:Frostburn"],
+    ["melvorD:ProtectorofIce", "melvorD:Frostburn"],
+    ["melvorF:Elementalist", "melvorF:ElementalImpactFrostburn"],
+    ["melvorF:CursedLich", "melvorF:CursedFrostShards"],
+  ])("keeps %s's %s without including Frostburn in the stun estimate", (monsterId, specialId) => {
+    const monster = readCatalog().data.monsters.find(({ base }) => base.id === monsterId)?.base;
+    const frostburn = monster?.specialAttacks?.find(({ id }) => id === specialId);
+    expect(frostburn).toMatchObject({ stunChance: 0, stunTurns: 0 });
+    if (monsterId === "melvorF:Elementalist") {
+      // Its real Stun and Freeze specials each retain their 5% one-turn contribution.
+      expect(monster?.specialSummary?.playerSkipRatio).toBeCloseTo(0.065, 6);
+    } else {
+      expect(monster?.specialSummary).toMatchObject({ playerSkipRatio: 0, peakRawHit: monster?.maxHit });
+    }
   });
 
-  it("has a catalog entry for every attack and item named in the rate tables", () => {
+  it("records rate table entries under the attack or item source that can trigger them", () => {
     const catalog = readCatalog();
-    const short = (id: string) => id.split(":").pop() ?? id;
-    const attackIds = new Set(
-      [
-        ...catalog.data.monsters.flatMap((m) => m.base.specialAttacks ?? []),
-        ...Object.values(catalog.data.combatCatalog.equipment).flatMap((e) => e.specialAttacks ?? []),
-        ...(catalog.data.combatCatalog.spells ?? []).flatMap((s) => (s.specialAttack ? [s.specialAttack] : [])),
-      ]
-        .map((s) => short(String(s.id)))
-        .concat(["Stun", "Freeze", "Sleep"])
+    const { combatCatalog, items, monsters } = catalog.data;
+    const short = (id: string) => id.slice(id.lastIndexOf(":") + 1);
+    const monsterAttackIds = new Set(
+      monsters.flatMap(({ base }) =>
+        (base.specialAttacks ?? []).flatMap(({ id }) => id ? [id, short(id)] : [])
+      )
     );
-    const itemIds = new Set(
-      [
-        ...catalog.data.items.map((i) => i.id),
-        ...Object.keys(catalog.allItemModifiers ?? {}),
-        ...Object.keys(catalog.data.combatCatalog.equipment),
-        ...Object.keys(catalog.itemStatModifiers ?? {}),
-      ].map(short)
-    );
-    const missing: string[] = [];
-    for (const table of [
-      BLEED_ATTACKS,
-      DOT_ATTACKS,
-      MONSTER_ATTACK_EFFECTS,
-      MONSTER_SPECIAL_EFFECTS,
-      MONSTER_SLOWS,
-      PLAYER_ATTACK_EFFECTS,
-      PLAYER_STUNS_AND_SLOWS,
-    ]) {
-      for (const key of Object.keys(table)) if (!attackIds.has(short(key)) && !itemIds.has(short(key))) missing.push(key);
-    }
-    // The catalog holds base-game items only; expansion gear keys are kept for reference but cannot be checked.
-    for (const table of [BLEED_GEAR, DOT_GEAR, GEAR_EFFECTS]) {
-      for (const key of Object.keys(table)) {
-        if (/^melvor[DF]:/.test(key) && !itemIds.has(short(key))) missing.push(key);
-      }
-    }
-    expect(missing).toEqual([]);
+    const playerAttackIds = new Set([
+      ...Object.values(combatCatalog.equipment).flatMap((e) => e.specialAttacks ?? []),
+      ...(combatCatalog.spells ?? []).flatMap((s) => s.specialAttack ? [s.specialAttack] : []),
+    ].flatMap(({ id }) => id ? [id, short(id)] : []));
+    const itemIds = new Set([
+      ...items.map(({ id }) => id),
+      ...Object.keys(catalog.allItemModifiers ?? {}),
+      ...Object.keys(catalog.itemStatModifiers ?? {}),
+    ]);
+    const damageAttackIds = [...Object.keys(BLEED_ATTACKS), ...Object.keys(DOT_ATTACKS)];
+    const playerDamageAttackIds = damageAttackIds.filter((id) => playerAttackIds.has(short(id)));
+    const monsterDamageAttackIds = damageAttackIds.filter((id) => !playerAttackIds.has(short(id)));
+    const controlIds = Object.keys(PLAYER_STUNS_AND_SLOWS);
+    const playerControlIds = controlIds.filter((id) => !id.includes(":"));
+    const itemControlIds = controlIds.filter((id) => id.includes(":"));
+    const hasBane = monsters.some(({ base }) => base.id === "melvorF:Bane");
+    const monsterAttackKeys = [
+      // Only regular Bane uses Unknown Threat; the catalog currently ships Instrument of Fear.
+      ...Object.keys(MONSTER_ATTACK_EFFECTS).filter((id) => id !== "UnknownThreat" || hasBane),
+      ...Object.keys(MONSTER_SPECIAL_EFFECTS),
+      ...Object.keys(MONSTER_SLOWS),
+      ...monsterDamageAttackIds,
+    ];
+    const playerAttackKeys = [
+      ...Object.keys(PLAYER_ATTACK_EFFECTS),
+      ...playerDamageAttackIds,
+      ...playerControlIds,
+    ];
+    const itemKeys = [
+      ...Object.keys(BLEED_GEAR),
+      ...Object.keys(DOT_GEAR),
+      ...Object.keys(GEAR_EFFECTS),
+      ...itemControlIds,
+    ].filter((id) => /^melvor[DF]:/.test(id));
+    expect({
+      monsterAttacks: monsterAttackKeys.filter((id) => !monsterAttackIds.has(id) && !monsterAttackIds.has(short(id))),
+      playerAttacks: playerAttackKeys.filter((id) => !playerAttackIds.has(id) && !playerAttackIds.has(short(id))),
+      items: itemKeys.filter((id) => !itemIds.has(id)),
+    }).toEqual({ monsterAttacks: [], playerAttacks: [], items: [] });
   });
 });
