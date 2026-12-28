@@ -15,15 +15,30 @@ const purity: Record<string, true> = {
   "melvorF:AhreniaStronghold": true,
 };
 
+const purityGroups: Record<string, true> = {
+  "melvorD:BurnDOT": true,
+  "melvorD:BleedDOT": true,
+  "melvorD:PoisonDOT": true,
+  "melvorD:Debuff": true,
+  "melvorD:StunLike": true,
+  "melvorD:Sleep": true,
+  "melvorD:Curse": true,
+};
+const afflictedMight = ["melvorF:Bane", "melvorF:BaneInstrumentOfFear"];
 const immuneTargets: Record<string, readonly string[]> = {
   "melvorD:BleedDOT": ["melvorF:GreaterSkeletalDragon"],
   "melvorD:BurnDOT": ["melvorF:CursedLich"],
+  "melvorD:Frostburn": ["melvorF:CursedLich"],
+  "melvorD:StunLike": [...afflictedMight, "melvorF:GreaterSkeletalDragon"],
+  "melvorD:Sleep": afflictedMight,
+  "melvorD:Slow": [...afflictedMight, "melvorF:SpikedRedClaw"],
   "melvorD:PoisonDOT": ["melvorF:LegaranWurm", "melvorF:NoxiousSerpent", "melvorF:VenomousSnake", "melvorF:GiantMoth"],
 };
 
-/** Check scoped immunity and full ignore before estimating damage or lifesteal. */
-export function ignoresDot(monster: MonsterSnapshot, groupId: string): boolean {
-  return !!purity[monster.id] || immuneTargets[groupId]?.includes(monster.id) === true || !!monster.passives?.some((mod) =>
+/** Check scoped immunity and full ignore before estimating an effect. */
+export function ignoresCombatEffect(monster: MonsterSnapshot, groupId: string): boolean {
+  return (purity[monster.id] === true && purityGroups[groupId] === true) ||
+    immuneTargets[groupId]?.includes(monster.id) === true || !!monster.passives?.some((mod) =>
     mod.effectGroupId === groupId &&
     ((mod.modifierId === "melvorD:effectImmunity" && mod.value > 0) ||
       (mod.modifierId === "melvorD:effectIgnoreChance" && mod.value >= 100))

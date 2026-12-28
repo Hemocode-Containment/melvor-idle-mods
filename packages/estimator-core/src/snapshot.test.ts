@@ -6,6 +6,36 @@ import {
 } from "./snapshot.ts";
 
 describe("snapshot", () => {
+  it("captures Freeze as a stun without misclassifying Frostburn", () => {
+    const elementalImpact = (kind: "Frostburn" | "Freeze") => ({
+      attack: {
+        id: `melvorF:ElementalImpact${kind}`,
+        defaultChance: 5,
+        cantMiss: true,
+        onhitEffects: [{
+          effect: { id: `melvorD:${kind}` },
+          baseChance: 100,
+          ...(kind === "Freeze" ? { initialParams: { turns: 1 } } : {}),
+        }],
+        damage: [{ maxRoll: "MaxHit", maxPercent: 100 }],
+      },
+    });
+    const snap = captureCompletionSnapshot({
+      monsters: {
+        allObjects: [{
+          id: "melvorF:Elementalist",
+          namespace: "melvorF",
+          name: "Elementalist",
+          specialAttacks: [elementalImpact("Frostburn"), elementalImpact("Freeze")],
+        }],
+      },
+    } as unknown as Game);
+    expect(snap.monsters["melvorF:Elementalist"]?.specialAttacks).toMatchObject([
+      { id: "melvorF:ElementalImpactFrostburn", chance: 5, stunChance: 0, stunTurns: 0 },
+      { id: "melvorF:ElementalImpactFreeze", chance: 5, stunChance: 100, stunTurns: 1 },
+    ]);
+  });
+
   it("asks the live game for realm-scoped skill modifiers", () => {
     class ModifierQuery {
       constructor(public scope: { realm?: unknown }) {}

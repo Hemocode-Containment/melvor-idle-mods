@@ -137,12 +137,8 @@ function inspectCombatEffectApplicator(
       1
     )
   );
-  if (
-    effId.includes("Stun") ||
-    effId.includes("Sleep") ||
-    effId.includes("Freeze") ||
-    effId.includes("Frostburn")
-  ) {
+  // Frostburn only slows the one it lands on and deals damage; it is modelled as a damage-over-time.
+  if (effId.includes("Stun") || effId.includes("Sleep") || effId.includes("Freeze")) {
     stunChance = Math.max(stunChance, chancePct);
     stunTurns = Math.max(stunTurns, turns);
   } else if (effId.includes("Heal") || effId.includes("Regen")) {

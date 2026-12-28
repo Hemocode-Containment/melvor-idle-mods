@@ -16,6 +16,7 @@ import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
 import { effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import {
+  STRONGHOLD_SUPERIOR_AFFLICTION_CHANCE,
   SUMMONING_MARK_LEVELS,
   TOWNSHIP_PASSIVE_TICK_SECONDS,
   computeSkillPetExpectation,
@@ -175,6 +176,8 @@ export function evaluateStrongholdClear(params: {
     }
   }
   const supMult = passives && passives.length > 0 ? 1 : 1 + Math.max(0, sh.superiorDamageBonusPct ?? 25) / 400;
+  // Superior Stronghold of the Gods applies StrongholdAfflictionII to every wave.
+  const additionalAfflictionChance = STRONGHOLD_SUPERIOR_AFFLICTION_CHANCE[strongholdId];
   let seconds = 0;
   let foodHpPerClear = 0;
   let prayerPointsPerClear = 0;
@@ -207,6 +210,7 @@ export function evaluateStrongholdClear(params: {
       mods,
       maxHpOverride: Math.max(snapshot.combat.maxHitpoints, 950),
       allowManualClears,
+      additionalAfflictionChance,
     });
     fights.push({ monster: m, count, fight });
     const adjSec = fight.secondsPerKill * supMult;
