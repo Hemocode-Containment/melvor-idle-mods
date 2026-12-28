@@ -15,6 +15,7 @@ import {
   BLEED_ATTACKS,
   BLEED_GEAR,
   SAVAGE_SPIKE_BLEEDING_BONUS,
+  AFFLICTION,
   DOTS,
   DOT_ATTACKS,
   FROSTBURN,
@@ -115,6 +116,15 @@ export interface DetailedMonsterFightResult {
   worstIncomingFactor: number;
   autoEatThresholdHp: number;
   isIdleSafe: boolean;
+  /** Fight-long Affliction stack bounds used by the effective max HP and idle-safety floor. */
+  afflictionStacks: {
+    /** Landed-first-strike lower bound used for effective average max HP. */
+    expectedLower: number;
+    /** Upper bound if `PostFirstAttack` also rolls after a missed first strike. */
+    expectedUpper: number;
+    /** Worst reachable stacks, capped at 50, used for the idle-safety HP floor. */
+    reachable: number;
+  };
   /** XP gained per kill before global skill XP multipliers are applied again (already includes style base XP). */
   xpPerKill: {
     attack: number;
@@ -1604,6 +1614,46 @@ export function evaluateDetailedMonsterFight(params: {
       rate: monsterAttackRate(sp, chance, e.on === "self" || !!e.prehit),
     }))
   );
+  // Normalized monster attack totals for additive fight-long status rates.
+  // Units: selected attack sequences and landed first strikes per active combat second.
+  const monsterActionRate = 1 / enemyBaseCycleSec;
+  const monsterFirstStrikeRate = (
+    normalMonsterChance * baseMonsterHitChance +
+    monsterSpecs.reduce((sum, { sp, chance }) =>
+      sum + chance * (sp.cantMiss ? baseUnavoidableHitChance : baseMonsterHitChance), 0)
+  ) / enemyBaseCycleSec;
+  // Additive fight-long Affliction rates. `landedFirstStacksPerSec` requires the triggering first
+  // strike to land; `anyOutcomeStacksPerSec` allows `PostFirstAttack` to roll on a miss.
+  const afflictionRate = {
+    landedFirstStacksPerSec: 0,
+    anyOutcomeStacksPerSec: 0,
+    reachableStacks: 0,
+  };
+  const addAfflictionRate = (
+    landedFirstStacksPerSec: number,
+    anyOutcomeStacksPerSec: number,
+    reachableStacks: number,
+  ): void => {
+    if (landedFirstStacksPerSec > 0) afflictionRate.landedFirstStacksPerSec += landedFirstStacksPerSec;
+    if (anyOutcomeStacksPerSec > 0) afflictionRate.anyOutcomeStacksPerSec += anyOutcomeStacksPerSec;
+    if (reachableStacks > 0) {
+      afflictionRate.reachableStacks = Math.min(AFFLICTION.maxStacks, afflictionRate.reachableStacks + reachableStacks);
+    }
+  };
+  // `melvorF:UnknownThreat0` is a one-turn Self effect whose `PostFirstAttack` stat carries a 5%
+  // Affliction chance. `melvorF:Afflicted` documents the same field as once per turn, so one roll
+  // belongs to each selected sequence, not each of the two strikes.
+  for (const { sp, id, chance } of monsterSpecs) {
+    if (id !== "UnknownThreat" || chance <= 0) continue;
+    const selectedRate = monsterAttackRate(sp, chance, true);
+    const firstStrikeLanded = sp.cantMiss ? baseUnavoidableHitChance : baseMonsterHitChance;
+    addAfflictionRate(
+      selectedRate * firstStrikeLanded * AFFLICTION.unknownThreatChance,
+      selectedRate * AFFLICTION.unknownThreatChance,
+      AFFLICTION.maxStacks,
+    );
+  }
+  // Additional additive Affliction sources can call addAfflictionRate(...) here.
   const channelEvasionPct = monsterSpecialEffects.reduce(
     (sum, { effect, chance, channelSec }) =>
       sum + ((effect.channel?.evasionPct ?? 0) * chance * channelSec) / enemyBaseCycleSec,
@@ -1699,10 +1749,56 @@ export function evaluateDetailedMonsterFight(params: {
   const yourAccuracyBuff = weighted(yourAttackEffects, "self", playerTurnSec, (e) => e.accuracyPct);
   const yourEvasionBuff = weighted(yourAttackEffects, "self", playerTurnSec, (e) => e.evasionPct);
 
+  // Early pre-status fight length for fight-long Affliction. It uses raw strike damage, base hit chance
+  // and summon DPS; status, healing and reflection feedback is not re-solved.
+  const preliminaryResistance = 1 - Math.max(0, Math.min(95, monster.damageReductionPct)) / 100;
+  const preliminaryDamageScale =
+    resolveTriangleDamage(snapshot, loadout.style, monster.attackType) *
+    Math.max(0.1, 1 + (loadout.damageDealtPct ?? 0) / 100) *
+    (1 + Math.max(0, loadout.curseDamageTakenPct ?? 0) / 100) *
+    (1 + (
+      (monster.inSlayerArea ? loadout.damageToMonstersInAreaPct : 0) +
+      (onSlayerTask ? loadout.damageToSlayerTasksPct : 0) +
+      (monster.isBoss ? (loadout.damageDealtToBossesPct ?? 0) : 0)
+    ) / 100) * preliminaryResistance;
+  const preliminaryDps =
+    baseHitChance * ((loadout.minHit + loadout.maxHit) / 2) *
+      (loadout.specialDamageMultiplier ?? 1) * preliminaryDamageScale / playerTurnSec +
+    (loadout.summonDps ?? 0) * preliminaryResistance;
+  const preliminaryActiveSec = monster.maxHitpoints / Math.max(1, preliminaryDps);
+  // Average stacks on a mean-rate linear ramp capped at the Affliction cap.
+  const cappedAfflictionMean = (stacksPerSec: number, activeSec: number): number => {
+    if (!(stacksPerSec > 0) || !(activeSec > 0)) return 0;
+    const uncapped = stacksPerSec * activeSec;
+    return uncapped <= AFFLICTION.maxStacks
+      ? uncapped / 2
+      : AFFLICTION.maxStacks - (AFFLICTION.maxStacks ** 2) / (2 * uncapped);
+  };
+  const staticAfflictionStacks = Math.min(
+    AFFLICTION.maxStacks,
+    monsterAttackEffects.reduce((sum, { e, rate }) =>
+      rate > 0 && e.on === "target" ? sum + (e.averageAfflictionStacks ?? 0) : sum, 0),
+  );
+  const staticAfflictionReachable = monsterAttackEffects.some(({ e, rate }) =>
+    rate > 0 && e.on === "target" && (e.averageAfflictionStacks ?? 0) > 0
+  ) ? AFFLICTION.maxStacks : 0;
+  const afflictionExpectedLower = Math.min(
+    AFFLICTION.maxStacks,
+    staticAfflictionStacks + cappedAfflictionMean(afflictionRate.landedFirstStacksPerSec, preliminaryActiveSec),
+  );
+  const afflictionExpectedUpper = Math.min(
+    AFFLICTION.maxStacks,
+    staticAfflictionStacks + cappedAfflictionMean(afflictionRate.anyOutcomeStacksPerSec, preliminaryActiveSec),
+  );
+  const afflictionReachable = Math.min(
+    AFFLICTION.maxStacks,
+    staticAfflictionReachable + afflictionRate.reachableStacks,
+  );
+
   // Signed changes (negative values are debuffs). Resolve resistance before rounding individual strikes.
   const yourAccuracyChange = weighted(monsterAttackEffects, "target", playerTurnSec, (e) => e.accuracyPct);
   const yourMaxHitChange = weighted(monsterAttackEffects, "target", playerTurnSec, (e) => e.maxHitPct);
-  const yourMaxHpChangePct = weighted(monsterAttackEffects, "target", playerTurnSec, (e) => e.maxHitpointsPct);
+  const yourMaxHpChangePct = afflictionExpectedLower * AFFLICTION.maxHpPctPerStack;
   const yourDrChange = weighted(monsterAttackEffects, "target", playerTurnSec, (e) => e.damageReductionPct);
   const worstTargetChange = (pick: (e: AppliedEffect) => number | undefined): number =>
     monsterAttackEffects.reduce((sum, { e, rate }) =>
@@ -1732,7 +1828,7 @@ export function evaluateDetailedMonsterFight(params: {
   const dbFactor = Math.max(0, 1 - loadout.dragonBreathReductionPct / 100);
   const effectiveHp = (change: number): number => Math.max(100, Math.floor(maxHp * Math.max(0.1, 1 + change / 100)));
   const effectiveMaxHp = effectiveHp(yourMaxHpChangePct);
-  const minimumMaxHp = effectiveHp(worstTargetChange((e) => e.maxHitpointsPct));
+  const minimumMaxHp = effectiveHp(afflictionReachable * AFFLICTION.maxHpPctPerStack);
   const monsterMinHit = Math.min(monster.maxHit, Math.max(1, monster.minHit ?? 1));
   const monsterDamageEntry = (sp: SpecialAttackSpec, strike: number) =>
     sp.damageEntries[Math.min(strike, Math.max(0, sp.damageEntries.length - 1))];
@@ -2243,6 +2339,7 @@ export function evaluateDetailedMonsterFight(params: {
     monsterTurnSec * Math.max(0.1, 1 + (monsterSlowPct + monsterIntervalChange) / 100) + channelSecPerTurn;
   const monsterFrostburnSec = FROSTBURN.turns * enemyAtkSecBeforeFrostburn;
   const monsterFrostburnUptime = effectUptime(FROSTBURN.turns, enemyAtkSecBeforeFrostburn, elementalRollsPerSec);
+  // Frostburn modifies the interval directly; ignoring the Slow effect group does not stop it.
   const enemyAtkSec = enemyAtkSecBeforeFrostburn * (1 + monsterFrostburnUptime * FROSTBURN.slowPct / 100);
   // Regens share an exclusive slot. Average healing over the active time plus the wait for the next application.
   let regenPctPerTurn = 0;
@@ -2303,7 +2400,8 @@ export function evaluateDetailedMonsterFight(params: {
   ) / enemyAtkSec;
   enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, peakBleedTick, occupied > 0 ? savagePeak : 0);
   const enemyRawDps = directEnemyDps + enemyBleedDps + enemyDotDps;
-  // Reflect damage is nonlethal and cannot trigger return reflect. Its cooldown limits it to one proc per 2s.
+  // Reflect cannot kill, so it contributes to food use but not the lethal Auto Eat bound.
+  // It cannot trigger return reflect and has a 2s cooldown.
   const reflectProcsPerSec = Math.min(0.5, landedPlayerHitsPerSec);
   const enemyReflectDps = monsterSpecialEffects.reduce(
     (sum, { effect, chance, channelSec }) =>
@@ -2432,6 +2530,11 @@ export function evaluateDetailedMonsterFight(params: {
     worstIncomingFactor,
     autoEatThresholdHp,
     isIdleSafe,
+    afflictionStacks: {
+      expectedLower: afflictionExpectedLower,
+      expectedUpper: afflictionExpectedUpper,
+      reachable: afflictionReachable,
+    },
     xpPerKill: {
       attack: loadout.style === "melee" && loadout.meleeSubStyle === "Attack" ? directDamage * styleRatio("melvorD:Attack") : 0,
       strength:

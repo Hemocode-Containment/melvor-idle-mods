@@ -190,7 +190,8 @@ export interface AppliedEffect {
   rangedEvasionPct?: number;
   magicEvasionPct?: number;
   damageReductionPct?: number;
-  maxHitpointsPct?: number;
+  /** Fight-average Affliction stacks contributed by a fight-long target effect. */
+  averageAfflictionStacks?: number;
   maxHitPct?: number;
   /** An effect on the player expires on the monster's turn clock. */
   countsMonsterTurns?: boolean;
@@ -222,15 +223,19 @@ export const MONSTER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
     { on: "target", turns: 3, accuracyPct: -30, evasionPct: -30, damageReductionPct: -30 },
   ],
   SpikedTailWhip: [{ on: "target", turns: 3, damageReductionPct: -10 }],
-  // Desecration stacks Affliction three times per hit (cap 50); Shadow Burst adds one stack per hit (cap 40).
-  // Both last the rest of the fight and so are taken at half the cap.
-  Desecration: [{ on: "target", turns: 0, stacks: 25, maxHitpointsPct: -1 }],
+  // Desecration stacks Affliction three times per hit (cap 50); its existing estimate is half the cap.
+  // Shadow Burst adds one stack per hit (cap 40); approximate its fight average by half the cap.
+  Desecration: [{ on: "target", turns: 0, averageAfflictionStacks: 25 }],
   ShadowBurst: [{ on: "target", turns: 0, stacks: 20, accuracyPct: -1, prehit: true }],
-  UnknownThreat: [
-    { on: "self", turns: 2, attackIntervalPct: -20, prehit: true },
-    { on: "target", turns: 0, stacks: 25, maxHitpointsPct: -1, prehit: true },
-  ],
+  UnknownThreat: [{ on: "self", turns: 2, attackIntervalPct: -20, prehit: true }],
 };
+
+/**
+ * Shared fight-long Affliction effect and Unknown Threat's additional `PostFirstAttack` chance.
+ * Unknown Threat uses one opportunity per selected attack sequence; whether a missed first strike
+ * still rolls is unresolved, so the evaluator carries landed-first and any-outcome bounds.
+ */
+export const AFFLICTION = { maxStacks: 50, maxHpPctPerStack: -1, unknownThreatChance: 0.05 };
 
 /** Pre-hit effects whose timing is tied to the attack itself or a wall-clock timer. */
 export const MONSTER_SPECIAL_EFFECTS: Record<

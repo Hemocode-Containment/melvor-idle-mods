@@ -30,6 +30,7 @@ export type {
 } from "./types.ts";
 export type { CombatXpSegment } from "./combat-sim.ts";
 export {
+  AFFLICTION,
   BLEED_ATTACKS,
   BLEED_GEAR,
   DOT_ATTACKS,

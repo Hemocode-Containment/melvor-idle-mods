@@ -1034,6 +1034,7 @@ describe("combat-sim", () => {
       const { snapshot, monster, loadout, mods, special } = fixture("melee");
       const numberMultiplier = 20;
       snapshot.numberMultiplier = numberMultiplier;
+      snapshot.combat.autoEatThresholdPct = 1;
       snapshot.combat.passiveModifiers = { ...emptyPassive(), reflectDamagePct: 50 };
       const fight = (id: string, attackCount: number, attackSpeedMs = loadout.attackSpeedMs) =>
         evaluateDetailedMonsterFight({
@@ -1063,6 +1064,10 @@ describe("combat-sim", () => {
       expect(incomingDps(fast)).toBeCloseTo(30 * 20 * 0.5 * uptime, 8);
       // Enemy reflect must not become damage reflected back by the player's 50% reflect passive.
       expect(cyclone.playerDps).toBeCloseTo(cyclone.effectiveAvgDamagePerHit / 2, 8);
+      // The reflect proc exceeds this threshold, but reflect cannot be a killing blow.
+      expect(cyclone.autoEatThresholdHp).toBeLessThan(30 * numberMultiplier);
+      expect(cyclone.enemyMaxHitAfterDr).toBe(control.enemyMaxHitAfterDr);
+      expect(cyclone.isIdleSafe).toBe(true);
     });
 
     it.each([
@@ -1096,10 +1101,10 @@ describe("combat-sim", () => {
       const { snapshot, monster, loadout, mods } = fixture("magic");
       const elemental = makeGear(id, slot);
       const baseHitChance = computeHitChance(loadout.accuracy, monster.evasionMagic);
-      const compare = (maxHitpoints: number) => {
+      const compare = (maxHitpoints: number, monsterId = monster.id) => {
         const affected = evaluateDetailedMonsterFight({
           snapshot,
-          monster: { ...monster, maxHitpoints, damageReductionPct: 25 },
+          monster: { ...monster, id: monsterId, maxHitpoints, damageReductionPct: 25 },
           loadout: { ...loadout, slots: { [slot]: elemental } },
           mods,
         });
@@ -1132,6 +1137,8 @@ describe("combat-sim", () => {
       };
 
       const uncapped = compare(10_000);
+      // Spiked Armour ignores the Slow effect group, not Frostburn's direct interval modifier.
+      compare(10_000, "melvorF:SpikedRedClaw");
       const capped = compare(200_000);
       const higherHp = compare(300_000);
       // Frostburn is capped at both higher HP values, so only Burn can explain this DPS difference.
@@ -3482,5 +3489,99 @@ describe("combat status and resistance boundaries", () => {
     expect(control.isIdleSafe).toBe(true);
     expect(affliction.foodHpPerHour).toBeLessThan(control.foodHpPerHour);
     expect(affliction.coinEvents.regenHealing / control.coinEvents.regenHealing).toBeCloseTo(0.75, 3);
+  });
+});
+
+describe("Unknown Threat affliction bounds", () => {
+  const unknownThreatFight = (params: {
+    maxHitpoints: number;
+    monsterAccuracy: number;
+    playerEvasionMelee: number;
+    withUnknownThreat?: boolean;
+  }) => {
+    const snapshot = makeCombatSnapshot();
+    snapshot.combat.autoEatThresholdPct = 15;
+    const mods = emptySimModifiers();
+    const built = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = {
+      ...built,
+      attackSpeedMs: 2_000,
+      damageReductionPct: 0,
+      flatMaxHitpoints: 0,
+      maxHitpointsPct: 0,
+      protectFromStyle: undefined,
+      lifestealPct: 0,
+      summonDps: 0,
+      evasionMelee: params.playerEvasionMelee,
+      slots: { "melvorD:Weapon": { ...built.slots["melvorD:Weapon"]!, specialAttacks: [] } },
+    };
+    const monster: MonsterSnapshot = {
+      ...snapshot.monsters["melvorF:Aeris"]!,
+      id: params.withUnknownThreat === false ? "test:Plain" : "test:UnknownThreat",
+      attackType: "melee",
+      accuracy: params.monsterAccuracy,
+      minHit: 100,
+      maxHit: 100,
+      maxHitpoints: params.maxHitpoints,
+      attackIntervalMs: 3_000,
+      evasionMelee: 0,
+      evasionRanged: 0,
+      evasionMagic: 0,
+      damageReductionPct: 0,
+      specialAttacks: params.withUnknownThreat === false
+        ? undefined
+        : [coinSpecial({
+            id: "melvorF:UnknownThreat",
+            chance: 100,
+            attackCount: 2,
+            attackIntervalMs: 200,
+            cantMiss: false,
+            damageEntries: [],
+          })],
+      specialSummary: undefined,
+    };
+    return evaluateDetailedMonsterFight({
+      snapshot, monster, loadout, mods, maxHpOverride: 1000,
+    });
+  };
+
+  it("models one 5% PostFirstAttack roll per selected sequence with a landed-first bound", () => {
+    const landed = unknownThreatFight({
+      maxHitpoints: 5_000_000, monsterAccuracy: 45_000, playerEvasionMelee: 0,
+    });
+    const missing = unknownThreatFight({
+      maxHitpoints: 5_000_000, monsterAccuracy: 0, playerEvasionMelee: 1_000,
+    });
+    const control = unknownThreatFight({
+      maxHitpoints: 5_000_000, monsterAccuracy: 45_000, playerEvasionMelee: 0, withUnknownThreat: false,
+    });
+    expect(landed.afflictionStacks.expectedUpper).toBeCloseTo(landed.afflictionStacks.expectedLower, 8);
+    expect(landed.afflictionStacks.expectedLower).toBeGreaterThan(0);
+    expect(missing.afflictionStacks.expectedLower).toBe(0);
+    expect(missing.afflictionStacks.expectedUpper).toBeCloseTo(landed.afflictionStacks.expectedUpper, 8);
+    expect(landed.afflictionStacks.reachable).toBe(50);
+    expect(missing.afflictionStacks.reachable).toBe(50);
+    expect(control.afflictionStacks).toEqual({ expectedLower: 0, expectedUpper: 0, reachable: 0 });
+  });
+
+  it("ramps expected Affliction stacks with fight duration and uses the reachable 50-stack floor for safety", () => {
+    const short = unknownThreatFight({
+      maxHitpoints: 200, monsterAccuracy: 45_000, playerEvasionMelee: 0,
+    });
+    const long = unknownThreatFight({
+      maxHitpoints: 5_000_000, monsterAccuracy: 45_000, playerEvasionMelee: 0,
+    });
+    const control = unknownThreatFight({
+      maxHitpoints: 5_000_000, monsterAccuracy: 45_000, playerEvasionMelee: 0, withUnknownThreat: false,
+    });
+    expect(short.afflictionStacks.expectedLower).toBeGreaterThan(0);
+    expect(short.afflictionStacks.expectedLower).toBeLessThan(25);
+    expect(long.afflictionStacks.expectedLower).toBeGreaterThan(short.afflictionStacks.expectedLower);
+    expect(long.afflictionStacks.expectedLower).toBeLessThanOrEqual(50);
+    expect(long.autoEatThresholdHp).toBe(75);
+    expect(control.autoEatThresholdHp).toBe(150);
+    expect(long.enemyMaxHitAfterDr).toBe(100);
+    expect(long.isIdleSafe).toBe(false);
+    expect(control.isIdleSafe).toBe(true);
   });
 });
