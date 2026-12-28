@@ -19,7 +19,9 @@ import {
   DOT_ATTACKS,
   FROSTBURN,
   DOT_GEAR,
+  MAGIC_ELEMENTAL_GEAR,
   MONSTER_ATTACK_EFFECTS,
+  MONSTER_SPECIAL_EFFECTS,
   MONSTER_SLOWS,
   PLAYER_ATTACK_EFFECTS,
   PLAYER_STUNS_AND_SLOWS,
@@ -1497,6 +1499,27 @@ export function evaluateDetailedMonsterFight(params: {
   const monsterAttackEffects = (monster.specialAttacks ?? []).flatMap((sp) =>
     (MONSTER_ATTACK_EFFECTS[shortId(sp.id)] ?? []).map((e) => ({ e, chance: sp.chance / 100 }))
   );
+  // Channel effects start before the first hit and end with the last hit, not at the end of the fight.
+  const mSpecs = monster.specialAttacks;
+  let remainingMonsterChance = 1;
+  let channelSecPerTurn = 0;
+  const monsterSpecialEffects = (mSpecs ?? []).flatMap((sp) => {
+    const chance = Math.min(remainingMonsterChance, sp.chance / 100);
+    if (chance <= 0) return [];
+    remainingMonsterChance -= chance;
+    const extraSec = Math.max(0, sp.attackCount - 1) * sp.attackIntervalMs / 1000;
+    channelSecPerTurn += chance * extraSec;
+    const effect = MONSTER_SPECIAL_EFFECTS[shortId(sp.id)];
+    if (!effect) return [];
+    const channelSec = effect.channel ? extraSec : 0;
+    return [{ effect, chance, channelSec }];
+  });
+  const enemyBaseCycleSec = monsterTurnSec + channelSecPerTurn;
+  const channelEvasionPct = monsterSpecialEffects.reduce(
+    (sum, { effect, chance, channelSec }) =>
+      sum + ((effect.channel?.evasionPct ?? 0) * chance * channelSec) / enemyBaseCycleSec,
+    0
+  );
   const wornStunsAndSlows = wornIds.flatMap((id) => entriesOf(PLAYER_STUNS_AND_SLOWS[id]).filter(styleOk));
   // Weighted sum of what a list of effects changes: stacking ones at their average stacks.
   const weighted = (
@@ -1516,7 +1539,7 @@ export function evaluateDetailedMonsterFight(params: {
     weighted(monsterAttackEffects, "self", monsterTurnSec, (chance) => chance / monsterTurnSec, pick);
   const monsterSelfAttackSpeed = monsterSelf((e) => e.attackIntervalPct);
   const monsterSelfAccuracy = monsterSelf((e) => e.accuracyPct);
-  const monsterSelfEvasion = monsterSelf((e) => e.evasionPct);
+  const monsterSelfEvasion = monsterSelf((e) => e.evasionPct) + channelEvasionPct;
   const monsterSelfDr = monsterSelf((e) => e.damageReductionPct);
   const basePlayerTurnRate = 1 / playerTurnSec;
   const yourStuns = [
@@ -1630,7 +1653,16 @@ export function evaluateDetailedMonsterFight(params: {
   const curseMult = 1 + Math.max(0, loadout.curseDamageTakenPct ?? 0) / 100;
   const rawAvg =
     (loadout.minHit + loadout.maxHit * (1 + comboAvg((c) => c.maxHitPct ?? 0) / 100) * playerMaxHitMult * stormsnapMaxHitScale) / 2;
-  const monsterDr = Math.max(0, Math.min(95, monster.damageReductionPct + monsterSelfDr - monsterDrDebuff));
+  const channelResistance = monsterSpecialEffects.reduce((sum, { effect, chance, channelSec }) => {
+    const resistance = effect.channel?.resistance;
+    if (!resistance || channelSec <= 0) return sum;
+    // Stacks ramp from zero at the landed-hit rate, then stay at the cap for the remainder of the channel.
+    const hits = hitChance * basePlayerTurnRate * channelSec;
+    const cap = resistance.maxStacks;
+    const meanStacks = hits <= cap ? hits / 2 : cap * (1 - cap / (2 * hits));
+    return sum + (chance * channelSec / enemyBaseCycleSec) * meanStacks * resistance.pctPerHit;
+  }, 0);
+  const monsterDr = Math.max(0, Math.min(95, monster.damageReductionPct + monsterSelfDr + channelResistance - monsterDrDebuff));
   const monsterResistance = 1 - monsterDr / 100;
   const outgoingScale = triMult * dmgDealtMult * curseMult * (1 + (slayerAreaBonus + slayerTaskBonus + bossBonus) / 100);
   const dmgScale = outgoingScale * monsterResistance;
@@ -1663,7 +1695,15 @@ export function evaluateDetailedMonsterFight(params: {
   };
   const physicalPoison = loadout.style === "magic" ? 0 : gearDot((g) => g.poisonPerPhysicalHit);
   const noGearPoison = (1 - gearDot((g) => g.poisonPerNormalHit)) * (1 - physicalPoison);
-  const noGearBurn = 1 - (loadout.style === "magic" ? gearDot((g) => g.burnPerMagicHit) : 0);
+  // Magic gear rolls Burn once per landed hit. The ring is already in DOT_GEAR, so add only the shield here.
+  const magicElementalBurn =
+    loadout.style === "magic"
+      ? wornIds.reduce(
+          (sum, id) => sum + (DOT_GEAR[id]?.burnPerMagicHit === undefined ? (MAGIC_ELEMENTAL_GEAR[id] ?? 0) : 0),
+          0
+        ) / 300
+      : 0;
+  const noGearBurn = 1 - ((loadout.style === "magic" ? gearDot((g) => g.burnPerMagicHit) : 0) + magicElementalBurn);
   const dragon = (snapshot.combat.dragonBurnChancePct ?? 0) / 100;
   const dragonSynergy = dragon > 0 ? snapshot.activeSummoningSynergyKey : undefined;
   const noDragonBurn = (1 - dragon) *
@@ -1851,7 +1891,6 @@ export function evaluateDetailedMonsterFight(params: {
     ) *
     (1 - monsterStunUptime);
 
-  const mSpecs = monster.specialAttacks;
   let specSkipRatio = monster.specialSummary?.playerSkipRatio ?? 0;
   let enemyMaxHitAfterDr: number;
   let enemyTurnHealHp = monster.maxHitpoints * (monster.specialSummary?.healPerTurnPct ?? 0);
@@ -1914,6 +1953,7 @@ export function evaluateDetailedMonsterFight(params: {
       const prob = Math.min(sp.chance / 100, Math.max(0, 1 - totalChance));
       if (prob <= 0) continue;
       totalChance += prob;
+      const attackId = shortId(sp.id);
       const specDb = sp.isDragonbreath ? dbFactor : 1;
       const stunP = sp.stunChance / 100;
       if (stunP > 0) {
@@ -1938,7 +1978,9 @@ export function evaluateDetailedMonsterFight(params: {
       weightedSpecFirstHits += prob * (1 - (1 - effHitP) ** sp.attackCount);
       let maxRawStrike = 0;
       let specAvgDmg = 0;
-      for (let i = 0; i < sp.attackCount; i += 1) {
+      // These regen specials have no damage entries because they are non-damaging, not normal hits.
+      const regenOnly = sp.damageEntries.length === 0 && MONSTER_SPECIAL_EFFECTS[attackId]?.regen;
+      for (let i = 0; !regenOnly && i < sp.attackCount; i += 1) {
         const d = sp.damageEntries[Math.min(i, Math.max(0, sp.damageEntries.length - 1))];
         let hitMax: number;
         let hitAvg: number;
@@ -2019,9 +2061,42 @@ export function evaluateDetailedMonsterFight(params: {
       ? monster.maxHitpoints *
         (Math.max(0, area.enemyHealEveryNTurns.pct - neg) / 100 / Math.max(1, area.enemyHealEveryNTurns.turns))
       : 0;
-  const enemyAtkSec = monsterTurnSec * Math.max(0.1, 1 + (monsterSlowPct - monsterSelfAttackSpeed) / 100) + enemyExtraSeconds;
-  const enemyHealPerSec = enemyTurnHealHp / enemyAtkSec;
-  const enemyDot = { burn: burnChance, poison: poisonChance };
+  // Rend1 modifies the next two turns, separately from the target's exclusive Rend0.
+  if (rendChance > 0 && hitChance > 0) {
+    const share = 1 - (1 - rendChance) ** 2;
+    const accuracy = computeHitChance(effPlayerAcc * 1.2, targetEvasion);
+    const buffedBase = loadout.diamondLuckActive ? 1 - (1 - accuracy) ** 2 : accuracy;
+    const buffedHit = Math.min(1, buffedBase * playerAccuracyMult * Math.max(0.1, 1 + monsterEvasionDebuff / 100) / Math.max(1, 1 + monsterSelfEvasion / 100) + monsterStunUptime * (1 - buffedBase));
+    const hitRatio = 1 + share * (buffedHit / hitChance - 1);
+    const damageRatio = (loadout.minHit + loadout.maxHit * 1.2) / (loadout.minHit + loadout.maxHit);
+    effectiveAvgDamagePerHit *= 1 - share + share * damageRatio * buffedHit / hitChance;
+    effectiveCycleSec = Math.max(0.25, effectiveCycleSec - playerAtkSec * 0.2 * share);
+    hitsPerCycle *= hitRatio;
+    firstHitsPerCycle *= hitRatio;
+  }
+  const playerCyclesPerSec = Math.max(0.5, 1 - specSkipRatio) / (effectiveCycleSec * (1 + playerSlowPct / 100));
+  const landedPlayerHitsPerSec = hitsPerCycle * playerCyclesPerSec;
+  // Each magic item rolls independently, with a third of its chance going to each outcome.
+  const elementalRollsPerSec =
+    loadout.style === "magic"
+      ? (wornIds.reduce((sum, id) => sum + (MAGIC_ELEMENTAL_GEAR[id] ?? 0), 0) / 300) * landedPlayerHitsPerSec
+      : 0;
+  const enemyAtkSecBeforeFrostburn =
+    monsterTurnSec * Math.max(0.1, 1 + (monsterSlowPct - monsterSelfAttackSpeed) / 100) + enemyExtraSeconds;
+  const monsterFrostburnSec = FROSTBURN.turns * enemyAtkSecBeforeFrostburn;
+  const monsterFrostburnUptime = effectUptime(FROSTBURN.turns, enemyAtkSecBeforeFrostburn, elementalRollsPerSec);
+  const enemyAtkSec = enemyAtkSecBeforeFrostburn * (1 + monsterFrostburnUptime * FROSTBURN.slowPct / 100);
+  // Regens share an exclusive slot. Average healing over the active time plus the wait for the next application.
+  let regenPctPerTurn = 0;
+  let regenSecPerTurn = 0;
+  for (const { effect: { regen }, chance } of monsterSpecialEffects) {
+    if (!regen) continue;
+    regenPctPerTurn += chance * regen.maxHpPct;
+    regenSecPerTurn += chance * regen.seconds;
+  }
+  const enemyHealPerSec =
+    enemyTurnHealHp / enemyAtkSec + (monster.maxHitpoints * regenPctPerTurn / 100) / (enemyAtkSec + regenSecPerTurn);
+  const enemyDot = { burn: burnChance, poison: poisonChance, frostburn: frostburnChance };
   let enemyDotDps = 0;
   for (const kind of ["burn", "poison"] as const) {
     if (enemyDot[kind] <= 0) continue;
@@ -2035,10 +2110,10 @@ export function evaluateDetailedMonsterFight(params: {
     // An application can occur at full HP. Auto Eat checks individual damage callbacks.
     enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, dotTick(kind, maxHp, incomingFactor, numberMultiplier));
   }
-  if (frostburnChance > 0) {
-    const duration = FROSTBURN.turns * effectiveCycleSec;
+  if (enemyDot.frostburn > 0) {
+    const duration = FROSTBURN.turns / playerCyclesPerSec;
     const damage = FROSTBURN.turns * Math.min(FROSTBURN.cap, maxHp * 0.75 * FROSTBURN.maxHpPct / 100);
-    enemyDotDps += damage * (1 - totalDr / 100) / (duration + enemyAtkSec / frostburnChance);
+    enemyDotDps += damage * (1 - totalDr / 100) / (duration + enemyAtkSec / enemyDot.frostburn);
   }
   if (spikeChance > 0) {
     const poisonedTurns = poisonChance * blockedTurns(enemyAtkSec, poisonIgnore, 2.5);
@@ -2066,26 +2141,19 @@ export function evaluateDetailedMonsterFight(params: {
   ) / enemyAtkSec;
   enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, peakBleedTick, occupied > 0 ? savagePeak : 0);
   const enemyRawDps = directEnemyDps + enemyBleedDps + enemyDotDps;
+  // Reflect damage is nonlethal and cannot trigger return reflect. Its cooldown limits it to one proc per 2s.
+  const reflectProcsPerSec = Math.min(0.5, landedPlayerHitsPerSec);
+  const enemyReflectDps = monsterSpecialEffects.reduce(
+    (sum, { effect, chance, channelSec }) =>
+      sum + (effect.channel?.flatReflect ?? 0) * numberMultiplier * ((chance * channelSec) / enemyAtkSec) * reflectProcsPerSec,
+    0
+  );
   const passiveMods = snapshot.combat.passiveModifiers ?? emptyPassive();
   const reflectDps =
     enemyRawDps * ((mods.combatReflectPct + (passiveMods.reflectDamagePct ?? 0)) / 100) +
     (passiveMods.flatReflectDamage ?? 0) / enemyAtkSec;
   const summonNetDps = (loadout.summonDps ?? 0) * (1 - monsterDr / 100);
 
-  // Rend1 modifies the next two turns, separately from the target's exclusive Rend0.
-  if (rendChance > 0 && hitChance > 0) {
-    const share = 1 - (1 - rendChance) ** 2;
-    const accuracy = computeHitChance(effPlayerAcc * 1.2, targetEvasion);
-    const buffedBase = loadout.diamondLuckActive ? 1 - (1 - accuracy) ** 2 : accuracy;
-    const buffedHit = Math.min(1, buffedBase * playerAccuracyMult * Math.max(0.1, 1 + monsterEvasionDebuff / 100) / Math.max(1, 1 + monsterSelfEvasion / 100) + monsterStunUptime * (1 - buffedBase));
-    const hitRatio = 1 + share * (buffedHit / hitChance - 1);
-    const damageRatio = (loadout.minHit + loadout.maxHit * 1.2) / (loadout.minHit + loadout.maxHit);
-    effectiveAvgDamagePerHit *= 1 - share + share * damageRatio * buffedHit / hitChance;
-    effectiveCycleSec = Math.max(0.25, effectiveCycleSec - playerAtkSec * 0.2 * share);
-    hitsPerCycle *= hitRatio;
-    firstHitsPerCycle *= hitRatio;
-  }
-  const playerCyclesPerSec = Math.max(0.5, 1 - specSkipRatio) / (effectiveCycleSec * (1 + playerSlowPct / 100));
   let directDps = effectiveAvgDamagePerHit * playerCyclesPerSec;
   const killSecBeforeBleed = monster.maxHitpoints / Math.max(1, directDps + reflectDps + summonNetDps);
   const bleedDps = outgoingBleedDps(weaponBleed, 1 / playerCyclesPerSec, ringBleed, enemyAtkSec, killSecBeforeBleed);
@@ -2121,11 +2189,16 @@ export function evaluateDetailedMonsterFight(params: {
       directDps += extra * playerCyclesPerSec;
     }
   }
+  const frostburnTickDamage = Math.min(FROSTBURN.cap, monster.maxHitpoints * 0.5 * FROSTBURN.maxHpPct / 100);
+  const monsterFrostburnDps =
+    (FROSTBURN.turns * frostburnTickDamage * (1 - monsterDr / 100) * monsterFrostburnUptime *
+      Math.min(1, killSecBeforeBleed / monsterFrostburnSec)) / monsterFrostburnSec;
   const grossDps =
     directDps +
     bleedDps +
     monsterDotDps.burn +
     monsterDotDps.poison +
+    monsterFrostburnDps +
     reflectDps +
     summonNetDps;
   const netDps = Math.max(grossDps * 0.2, grossDps - enemyHealPerSec);
@@ -2157,8 +2230,8 @@ export function evaluateDetailedMonsterFight(params: {
     (dragonSynergy === "melvorF:Dragon|melvorF:Unicorn" ? monsterDotDps.burn : 0) +
     extraSpecialLifestealPerAttack * playerCyclesPerSec;
   // heal() returns only the HP restored. In a sustained fight, healing cannot exceed damage taken.
-  const lifestealPerKill = Math.min(enemyRawDps, lifestealHealPerSec) * activeCombatSec;
-  const remainingDamage = Math.max(0, enemyRawDps - lifestealHealPerSec) * activeCombatSec;
+  const lifestealPerKill = Math.min(enemyRawDps + enemyReflectDps, lifestealHealPerSec) * activeCombatSec;
+  const remainingDamage = Math.max(0, enemyRawDps + enemyReflectDps - lifestealHealPerSec) * activeCombatSec;
   const regenPerTick = maxHp / 100;
   const regenPerKill = Math.min(remainingDamage, (secondsPerKill / 10) * regenPerTick);
   const foodHpPerKill = remainingDamage - regenPerKill;

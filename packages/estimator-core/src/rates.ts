@@ -202,7 +202,6 @@ export const MONSTER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
   BurningTrail: [{ on: "self", turns: 5, evasionPct: 40 }],
   Burrow: [{ on: "self", turns: 2, evasionPct: 50 }],
   StoneWall: [{ on: "self", turns: 2, damageReductionPct: 20 }],
-  Cyclone: [{ on: "self", turns: 0, evasionPct: 10 }],
   Elusiveness: [{ on: "self", turns: 2, evasionPct: 30, attackIntervalPct: -30, damageReductionPct: 30 }],
   Fleetness: [{ on: "self", turns: 0, attackIntervalPct: -10 }],
   HunterExpertise: [{ on: "self", turns: 3, attackIntervalPct: -40 }],
@@ -219,6 +218,19 @@ export const MONSTER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
   // Both last the rest of the fight and so are taken at half the cap.
   Desecration: [{ on: "target", turns: 0, stacks: 25, maxHitpointsPct: -1 }],
   ShadowBurst: [{ on: "target", turns: 0, stacks: 20, accuracyFlat: -1 }],
+};
+
+/** Pre-hit effects whose timing is tied to the attack itself or a wall-clock timer. */
+export const MONSTER_SPECIAL_EFFECTS: Record<
+  string,
+  {
+    regen?: { maxHpPct: number; seconds: number };
+    channel?: { evasionPct?: number; flatReflect?: number; resistance?: { pctPerHit: number; maxStacks: number } };
+  }
+> = {
+  IntotheMist: { regen: { maxHpPct: 10, seconds: 10 }, channel: { resistance: { pctPerHit: 10, maxStacks: 10 } } },
+  MistWalk: { regen: { maxHpPct: 20, seconds: 18 } },
+  Cyclone: { channel: { evasionPct: 10, flatReflect: 30 } },
 };
 
 /** Monster attacks that slow you: magnitude in percent, and turns of your attacks it lasts. */
@@ -274,6 +286,12 @@ export interface StunOrSlow {
 export const entriesOf = (entry: StunOrSlow | StunOrSlow[] | undefined): StunOrSlow[] =>
   Array.isArray(entry) ? entry : entry ? [entry] : [];
 
+/** Chance on a landed Magic hit to roll an equal-weight table of Burn, Frostburn and Freeze. */
+export const MAGIC_ELEMENTAL_GEAR: Record<string, number> = {
+  "melvorF:Shield_Of_Magic_Power": 10,
+  "melvorF:Burning_Madness_Ring": 20,
+};
+
 /**
  * Your attacks and gear that stun or slow the monster. Stun, Freeze and Sleep share one slot, each lasts
  * `turns` of the monster's attacks, and a stunned monster cannot attack or evade and takes +30% damage.
@@ -298,9 +316,9 @@ export const PLAYER_STUNS_AND_SLOWS: Record<string, StunOrSlow | StunOrSlow[]> =
   ],
   NaturesWrath: { chance: 6.25, turns: 1, kind: "stun" },
   "melvorF:Shield_Of_Melee_Power": { chance: 10, turns: 1, kind: "stun", meleeOnly: true },
-  // Each is a third of the table's 10% and 20%; the other thirds are Burn and Frostburn.
-  "melvorF:Shield_Of_Magic_Power": { chance: 10 / 3, turns: 2, kind: "stun", magicOnly: true },
-  "melvorF:Burning_Madness_Ring": { chance: 20 / 3, turns: 2, kind: "stun", magicOnly: true },
+  ...Object.fromEntries(
+    Object.entries(MAGIC_ELEMENTAL_GEAR).map(([id, chance]) => [id, { chance: chance / 3, turns: 2, kind: "stun", magicOnly: true }])
+  ),
   "melvorF:Relentless_Fury_Ring": { chance: 15, turns: 1, kind: "stun", meleeOnly: true },
   // Stuns the monster when it hits you for more than 30% of your maximum HP.
   "melvorF:Fighter_Amulet": { chance: 100, turns: 2, kind: "stun", meleeOnly: true, whenHit: true },

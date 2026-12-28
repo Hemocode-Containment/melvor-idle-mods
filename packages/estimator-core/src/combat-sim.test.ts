@@ -19,11 +19,11 @@ import type {
   CombatCurseSpellSnapshot,
   CombatEquipmentItemSnapshot,
   CompletionSnapshot,
-   MonsterSnapshot,
-   SkillSnapshot,
-   SpecialAttackSpec,
- } from "./types.ts";
-import type { CombatXpSegment } from "./combat-sim.ts";
+  MonsterSnapshot,
+  SkillSnapshot,
+  SpecialAttackSpec,
+} from "./types.ts";
+import type { CombatXpSegment, DetailedMonsterFightResult } from "./combat-sim.ts";
 
 const STYLE_SKILL_IDS = [
   "melvorD:Attack",
@@ -915,6 +915,190 @@ describe("combat-sim", () => {
     expect(fight(undefined, "melvorF:CrushingClaws").foodHpPerHour).toBeGreaterThan(plain.foodHpPerHour);
     // A slow on you costs food without changing the monster.
     expect(fight(undefined, "melvorF:CrushingClaws").secondsPerKill).toBeGreaterThan(plain.secondsPerKill);
+  });
+
+  describe("timed monster and elemental effects", () => {
+    function fixture(style: "melee" | "magic") {
+      const special = (id: string, chance: number, attackCount = 1): SpecialAttackSpec => ({
+        id,
+        chance,
+        attackCount,
+        attackIntervalMs: 1_000,
+        cantMiss: false,
+        lifestealPct: 0,
+        isDragonbreath: false,
+        stunChance: 0,
+        stunTurns: 0,
+        healPct: 0,
+        damageEntries: [],
+      });
+      const snapshot = makeCombatSnapshot();
+      const mods = emptySimModifiers();
+      const monster = {
+        ...snapshot.monsters["melvorF:Aeris"]!,
+        maxHitpoints: 2_000,
+        attackType: style,
+        accuracy: 100,
+        maxHit: 40,
+        evasionMelee: 100,
+        evasionMagic: 100,
+        damageReductionPct: 0,
+        specialSummary: undefined,
+      };
+      const loadout = {
+        ...buildVirtualCombatLoadout({ snapshot, style, mods, progressionMode: "owned" }),
+        slots: {},
+        spell: undefined,
+        accuracy: 100,
+        attackSpeedMs: 2_000,
+        minHit: 1,
+        maxHit: 1_000,
+        specialDamageMultiplier: 1,
+        diamondLuckActive: false,
+        lifestealPct: 0,
+        summonDps: 0,
+      };
+      return { snapshot, monster, loadout, mods, special };
+    }
+
+    it.each([
+      ["IntotheMist", 10, 10],
+      ["MistWalk", 20, 18],
+    ] as const)("models %s prehit regen, including when its attack cannot land", (id, healPct, durationSec) => {
+      const { snapshot, monster, loadout, mods, special } = fixture("melee");
+      // A guaranteed player hit isolates healing from Mist Walk's existing evasion buff.
+      const attack = { ...special("melvorD:Plain", 100), cantMiss: true };
+      const slots = { "melvorD:Weapon": makeGear("melvorD:Plain", "melvorD:Weapon", { specialAttacks: [attack] }) };
+      const fight = (chance: number) =>
+        evaluateDetailedMonsterFight({
+          snapshot,
+          monster: { ...monster, accuracy: 0, specialAttacks: [special(`melvorF:${id}`, chance)] },
+          loadout: { ...loadout, slots },
+          mods,
+        });
+      const control = fight(0);
+      const healing = fight(40);
+      const uptime = durationSec / (durationSec + 3 / 0.4);
+      expect(control.playerDps).toBeCloseTo(control.effectiveAvgDamagePerHit / 2, 8);
+      expect(healing.effectiveAvgDamagePerHit).toBeCloseTo(control.effectiveAvgDamagePerHit, 8);
+      expect(control.playerDps - healing.playerDps).toBeCloseTo((2_000 * healPct / 100 / durationSec) * uptime, 8);
+    });
+
+    it("charges Cyclone reflect to food only while the monster channels", () => {
+      const { snapshot, monster, loadout, mods, special } = fixture("melee");
+      snapshot.numberMultiplier = 20;
+      snapshot.combat.passiveModifiers = { ...emptyPassive(), reflectDamagePct: 50 };
+      const fight = (id: string, attackCount: number, attackSpeedMs = loadout.attackSpeedMs) =>
+        evaluateDetailedMonsterFight({
+          snapshot,
+          monster: { ...monster, accuracy: 0, maxHit: 0, specialAttacks: [special(id, 40, attackCount)] },
+          loadout: { ...loadout, attackSpeedMs },
+          mods,
+        });
+      const incomingDps = (result: DetailedMonsterFightResult): number => {
+        const activeSec = monster.maxHitpoints / result.playerDps;
+        return result.foodHpPerHour * (result.secondsPerKill / activeSec) / 3_600;
+      };
+      const control = fight("melvorF:Plain", 5);
+      const noChannel = fight("melvorF:Cyclone", 1);
+      const cyclone = fight("melvorF:Cyclone", 5);
+      const channelSec = 4;
+      const uptime = (0.4 * channelSec) / (3 + 0.4 * channelSec);
+      expect(control.foodHpPerHour).toBe(0);
+      expect(noChannel.foodHpPerHour).toBe(0);
+      expect(noChannel.hitChance).toBe(control.hitChance);
+      expect(cyclone.hitChance).toBeLessThan(control.hitChance);
+      expect(incomingDps(cyclone)).toBeCloseTo(30 * 20 * (cyclone.hitChance / 2) * uptime, 8);
+      const fast = fight("melvorF:Cyclone", 5, 500);
+      expect(incomingDps(fast)).toBeCloseTo(30 * 20 * 0.5 * uptime, 8);
+      // Enemy reflect must not become damage reflected back by the player's 50% reflect passive.
+      expect(cyclone.playerDps).toBeCloseTo(cyclone.effectiveAvgDamagePerHit / 2, 8);
+    });
+
+    it.each([
+      { channelSec: 8, meanStacks: 1 },
+      { channelSec: 60, meanStacks: (5 * 40 + 10 * 20) / 60 },
+    ])("averages Into the Mist resistance over a $channelSec-second channel", ({ channelSec, meanStacks }) => {
+      const { snapshot, monster, loadout, mods, special } = fixture("melee");
+      const fight = (attackCount: number) =>
+        evaluateDetailedMonsterFight({
+          snapshot,
+          monster: { ...monster, specialAttacks: [special("melvorF:IntotheMist", 40, attackCount)] },
+          loadout,
+          mods,
+        });
+      const control = fight(1);
+      const channel = fight(1 + channelSec);
+      // One landed hit per four seconds: the 8s channel ends at two stacks; the 60s channel
+      // reaches 10 stacks after 40s and stays there. The hit damage measure excludes regen.
+      expect(control.hitChance).toBeCloseTo(0.5);
+      const uptime = (0.4 * channelSec) / (3 + 0.4 * channelSec);
+      expect(channel.effectiveAvgDamagePerHit / control.effectiveAvgDamagePerHit).toBeCloseTo(
+        1 - (10 * meanStacks / 100) * uptime,
+        8
+      );
+    });
+
+    it.each([
+      { id: "melvorF:Burning_Madness_Ring", slot: "melvorD:Ring", chancePct: 20 / 3, netDr: 25 },
+      { id: "melvorF:Shield_Of_Magic_Power", slot: "melvorD:Shield", chancePct: 10 / 3, netDr: 20 },
+    ])("models Burn and Frostburn from $id on landed Magic hits", ({ id, slot, chancePct, netDr }) => {
+      const { snapshot, monster, loadout, mods, special } = fixture("magic");
+      const elemental = makeGear(id, slot);
+      // A normal-damage Ice Prison spec gives the same two-turn Freeze at the same chance.
+      // The control's monster DR also accounts for the shield's passive -5% enemy DR.
+      const freeze = special("melvorF:IcePrison", chancePct);
+      const controlWeapon = makeGear("melvorD:Freeze_Control", "melvorD:Weapon", { specialAttacks: [freeze] });
+      const compare = (maxHitpoints: number) => {
+        const control = evaluateDetailedMonsterFight({
+          snapshot,
+          monster: { ...monster, maxHitpoints, damageReductionPct: netDr },
+          loadout: { ...loadout, slots: { "melvorD:Weapon": controlWeapon } },
+          mods,
+        });
+        const affected = evaluateDetailedMonsterFight({
+          snapshot,
+          monster: { ...monster, maxHitpoints, damageReductionPct: 25 },
+          loadout: { ...loadout, slots: { [slot]: elemental } },
+          mods,
+        });
+        expect(affected.hitChance).toBeCloseTo(control.hitChance, 8);
+        expect(affected.effectiveAvgDamagePerHit).toBeCloseTo(control.effectiveAvgDamagePerHit, 8);
+        const procWaitSec = 1 / ((chancePct / 100) * affected.hitChance / 2);
+        const frostSec = 2 * 3;
+        const frostUptime = frostSec / (frostSec + procWaitSec);
+        const burnDps = (maxHitpoints * 0.5 * 0.15 * (1 - netDr / 100)) / (2.5 + procWaitSec);
+        const frostDps = (2 * Math.min(200, maxHitpoints * 0.5 * 0.03) * (1 - netDr / 100)) / (frostSec + procWaitSec);
+        expect(
+          (affected.coinEvents.enemyHits * affected.playerDps) /
+            (control.coinEvents.enemyHits * control.playerDps)
+        ).toBeCloseTo(1 / (1 + 0.1 * frostUptime), 8);
+        return { statusDps: affected.playerDps - control.playerDps, burnDps, frostDps };
+      };
+
+      const uncapped = compare(10_000);
+      const capped = compare(20_000);
+      const higherHp = compare(30_000);
+      // Frostburn is capped at both higher HP values, so only Burn can explain this DPS difference.
+      expect(higherHp.statusDps - capped.statusDps).toBeCloseTo(higherHp.burnDps - capped.burnDps, 8);
+      expect(capped.statusDps - capped.burnDps).toBeCloseTo(capped.frostDps, 8);
+      expect(uncapped.statusDps - uncapped.burnDps).toBeCloseTo(uncapped.frostDps, 8);
+    });
+
+    it("does not apply the elemental table when wearing the ring with a non-Magic loadout", () => {
+      const { snapshot, monster, loadout, mods } = fixture("melee");
+      const fight = (id: string) =>
+        evaluateDetailedMonsterFight({
+          snapshot,
+          monster,
+          loadout: { ...loadout, slots: { "melvorD:Ring": makeGear(id, "melvorD:Ring") } },
+          mods,
+        });
+      const plain = fight("melvorD:Plain");
+      const ring = fight("melvorF:Burning_Madness_Ring");
+      expect(ring.secondsPerKill).toBe(plain.secondsPerKill);
+      expect(ring.foodHpPerHour).toBe(plain.foodHpPerHour);
+    });
   });
 
   it("applies gear that lowers the monster's evasion and damage reduction", () => {

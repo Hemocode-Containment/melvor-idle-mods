@@ -8,6 +8,7 @@ import {
   DOT_GEAR,
   GEAR_EFFECTS,
   MONSTER_ATTACK_EFFECTS,
+  MONSTER_SPECIAL_EFFECTS,
   MONSTER_SLOWS,
   PLAYER_ATTACK_EFFECTS,
   PLAYER_STUNS_AND_SLOWS,
@@ -102,7 +103,15 @@ describe("committed static catalog", () => {
       ].map(short)
     );
     const missing: string[] = [];
-    for (const table of [BLEED_ATTACKS, DOT_ATTACKS, MONSTER_ATTACK_EFFECTS, MONSTER_SLOWS, PLAYER_ATTACK_EFFECTS, PLAYER_STUNS_AND_SLOWS]) {
+    for (const table of [
+      BLEED_ATTACKS,
+      DOT_ATTACKS,
+      MONSTER_ATTACK_EFFECTS,
+      MONSTER_SPECIAL_EFFECTS,
+      MONSTER_SLOWS,
+      PLAYER_ATTACK_EFFECTS,
+      PLAYER_STUNS_AND_SLOWS,
+    ]) {
       for (const key of Object.keys(table)) if (!attackIds.has(short(key)) && !itemIds.has(short(key))) missing.push(key);
     }
     // The catalog holds base-game items only; expansion gear keys are kept for reference but cannot be checked.

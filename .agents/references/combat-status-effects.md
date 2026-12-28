@@ -25,7 +25,6 @@ Your stuns on the monster come from `Slingshot`, `Glacia_Godsword` / `Ultima_God
 | `BurningTrail` | `+40%` evasion | 5 |
 | `Burrow` | `+50%` evasion | 2 |
 | `StoneWall` | `+20%` damage reduction | 2 |
-| `Cyclone` | `+10%` evasion | 0 |
 | `Elusiveness` | `+30%` evasion, `-30%` attack interval, `+30%` damage reduction | 2 |
 | `Fleetness` | `-10%` attack interval | 0 |
 | `HunterExpertise` | `-40%` attack interval | 3 |
@@ -63,11 +62,10 @@ Slows are listed above. All of these last the rest of the fight once applied.
 - Combos and the two monster debuffs that stack are taken at half their cap.
 - Hit-dependent rates use the fight's values before status effects, then apply the changes once.
 
-## Not modelled
+## Monster regeneration and attack-duration effects
 
-- Monster self-healing from the `IntotheMist1` and `MistWalk1` regeneration effects.
-- `Cyclone`'s flat reflect damage (30 per hit taken).
-- `IntotheMist0`'s stacking resistance.
-- The Burn and Frostburn thirds of the `Burning_Madness_Ring` and `Shield_Of_Magic_Power` tables.
+- `IntotheMist1` heals 10% of maximum HP over 10 seconds; `MistWalk1` heals 20% over 18 seconds. Both apply before the hit roll and share a regeneration slot. The estimate averages healing over the active time plus the wait for a new application.
+- `Cyclone` grants +10% evasion and 30 flat reflect damage (300 HP at the normal 10× scale) from the first to last hit of the attack. Reflect costs food but is nonlethal and cannot trigger return reflect. The estimate caps its rate at one proc per two seconds.
+- `IntotheMist0` adds 10 Normal resistance per landed player hit, up to 10 stacks, from the first to last hit of the attack. The estimate ramps stacks at the base landed-hit rate during the attack, then weights the resulting average by how much of the fight the monster spends in the attack.
 
-Source: wiki `Module:GameData/data`, `data2`, `data3` (combat effect definitions, templates and attacks), `Combat/Boosts`.
+Sources: wiki `Module:GameData/data`, `data2`, `data3` (combat effect definitions, templates and attacks), [Combat — Reflect Damage](https://wiki.melvoridle.com/w/Combat#Reflect_Damage).
