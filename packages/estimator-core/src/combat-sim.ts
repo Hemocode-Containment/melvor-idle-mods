@@ -1537,7 +1537,7 @@ export function evaluateDetailedMonsterFight(params: {
   // The monster's own buffs: accuracy, evasion, damage reduction and attack speed, averaged by uptime.
   const monsterSelf = (pick: (e: AppliedEffect) => number | undefined): number =>
     weighted(monsterAttackEffects, "self", monsterTurnSec, (chance) => chance / monsterTurnSec, pick);
-  const monsterSelfAttackSpeed = monsterSelf((e) => e.attackIntervalPct);
+  const monsterIntervalChange = monsterSelf((e) => e.attackIntervalPct);
   const monsterSelfAccuracy = monsterSelf((e) => e.accuracyPct);
   const monsterSelfEvasion = monsterSelf((e) => e.evasionPct) + channelEvasionPct;
   const monsterSelfDr = monsterSelf((e) => e.damageReductionPct);
@@ -1876,7 +1876,8 @@ export function evaluateDetailedMonsterFight(params: {
             3;
   // Curses lower the MONSTER's accuracy against the player.
   const monsterAccuracy = monster.accuracy * Math.max(0, 1 - (loadout.curseAccuracyReductionPct ?? 0) / 100);
-  const baseMonsterHitChance = computeHitChance(monsterAccuracy, playerEvForMonster);
+  const effectiveMonsterAccuracy = monsterAccuracy *
+    Math.max(0.1, 1 + (monsterSelfAccuracy + monsterAccuracyDebuff + gearSum((g) => g.enemyAccuracyPct)) / 100);
   const protectMitigation =
     loadout.protectFromStyle &&
     monster.attackType !== "random" &&
@@ -1884,12 +1885,7 @@ export function evaluateDetailedMonsterFight(params: {
       ? Math.max(0, 1 - (loadout.protectChancePct ?? 85) / 100)
       : 1;
   const monsterHitChance =
-    protectMitigation *
-    computeHitChance(
-      monsterAccuracy * Math.max(0.1, 1 + (monsterSelfAccuracy + monsterAccuracyDebuff + gearSum((g) => g.enemyAccuracyPct)) / 100),
-      playerEvForMonster
-    ) *
-    (1 - monsterStunUptime);
+    protectMitigation * computeHitChance(effectiveMonsterAccuracy, playerEvForMonster) * (1 - monsterStunUptime);
 
   let specSkipRatio = monster.specialSummary?.playerSkipRatio ?? 0;
   let enemyMaxHitAfterDr: number;
@@ -1911,10 +1907,9 @@ export function evaluateDetailedMonsterFight(params: {
   const shellSet = shellRingChance > 0 && gear.some((it) => it.id === "melvorF:Spiked_Shell_Gloves");
   const bleedingFactor = shellSet ? 1 - matchupDr(5) / 100 : incomingFactor;
   const bleedingHitChance = shellSet
-    ? computeHitChance(monsterAccuracy * Math.max(0.1, 1 + (monsterSelfAccuracy - monsterAccuracyDebuff) / 100), playerEvForMonster * 1.3) * protectMitigation * (1 - monsterStunUptime)
+    ? computeHitChance(effectiveMonsterAccuracy, playerEvForMonster * 1.3) * protectMitigation * (1 - monsterStunUptime)
     : monsterHitChance;
   let bleedingTurnDamage = 0;
-  let enemyExtraSeconds = 0;
   let bleedChance = 0;
   let weightedBleedTick = 0;
   let peakBleedTick = 0;
@@ -1962,7 +1957,6 @@ export function evaluateDetailedMonsterFight(params: {
       if (sp.healPct > 0) healHpSum += prob * monster.maxHitpoints * (sp.healPct / 100);
       const effHitP = sp.cantMiss ? protectMitigation : monsterHitChance;
       const bleedingHitP = sp.cantMiss ? protectMitigation : bleedingHitChance;
-      enemyExtraSeconds += prob * Math.max(0, sp.attackCount - 1) * sp.attackIntervalMs / 1000;
       // Poisonous Hide and Toxic Needles are distinct chances on a landed strike.
       const dot = DOT_ATTACKS[sp.id ?? ""];
       const poisonPerHit = 1 - (1 - hide) * (1 - (dot?.poison ?? 0) / 100);
@@ -2082,7 +2076,7 @@ export function evaluateDetailedMonsterFight(params: {
       ? (wornIds.reduce((sum, id) => sum + (MAGIC_ELEMENTAL_GEAR[id] ?? 0), 0) / 300) * landedPlayerHitsPerSec
       : 0;
   const enemyAtkSecBeforeFrostburn =
-    monsterTurnSec * Math.max(0.1, 1 + (monsterSlowPct - monsterSelfAttackSpeed) / 100) + enemyExtraSeconds;
+    monsterTurnSec * Math.max(0.1, 1 + (monsterSlowPct + monsterIntervalChange) / 100) + channelSecPerTurn;
   const monsterFrostburnSec = FROSTBURN.turns * enemyAtkSecBeforeFrostburn;
   const monsterFrostburnUptime = effectUptime(FROSTBURN.turns, enemyAtkSecBeforeFrostburn, elementalRollsPerSec);
   const enemyAtkSec = enemyAtkSecBeforeFrostburn * (1 + monsterFrostburnUptime * FROSTBURN.slowPct / 100);
