@@ -1,5 +1,5 @@
 import type { SimModifiers } from "./mastery-sim.ts";
-import { bleedTick, blockedTurns, ignoresBleed, meanRoll, outgoingBleedDps } from "./bleed.ts";
+import { bleedTick, blockedTurns, dotStarts, dotTick, expectedDotTicks, ignoresDot, meanRoll, outgoingBleedDps } from "./bleed.ts";
 import {
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
@@ -321,7 +321,7 @@ function hasAnyCombatStat(it: CombatEquipmentItemSnapshot): boolean {
     it.specialDamageMultiplier > 1 ||
     it.providedRunes.length > 0 ||
     it.doubleRuneProvision ||
-    BLEED_GEAR[it.id] !== undefined
+    hasDotEffect(it)
   );
 }
 
@@ -395,9 +395,13 @@ function isStrictlyDominated(a: CombatEquipmentItemSnapshot, b: CombatEquipmentI
 
 const PRUNED_SLOT_CACHE = new WeakMap<CompletionSnapshot, Map<string, CombatEquipmentItemSnapshot[]>>();
 
-// Static gear scores cannot price a bleed against the particular target.
-function hasBleedEffect(item: CombatEquipmentItemSnapshot): boolean {
-  return Boolean(BLEED_GEAR[item.id] || item.specialAttacks?.some((spec) => BLEED_ATTACKS[spec.id ?? ""]));
+// Static gear scores cannot price a DOT, its healing or its resistance against a particular target.
+function hasDotAttack(spec: { id?: string }): boolean {
+  return Boolean(spec.id && (BLEED_ATTACKS[spec.id] || DOT_ATTACKS[spec.id]));
+}
+
+function hasDotEffect(item: CombatEquipmentItemSnapshot): boolean {
+  return Boolean(BLEED_GEAR[item.id] || DOT_GEAR[item.id] || item.specialAttacks?.some(hasDotAttack));
 }
 
 function pruneMilestoneSlot(
@@ -424,7 +428,7 @@ function pruneMilestoneSlot(
   const kept: CombatEquipmentItemSnapshot[] = [];
   for (const g of groups.values()) {
     for (const a of g) {
-      if (ownedSet.has(a.id) || hasBleedEffect(a) || !g.some((b) => b !== a && isStrictlyDominated(a, b, isWeapon))) {
+      if (ownedSet.has(a.id) || hasDotEffect(a) || !g.some((b) => b !== a && isStrictlyDominated(a, b, isWeapon))) {
         kept.push(a);
       }
     }
@@ -638,6 +642,30 @@ function scoreItemDefense(item: CombatEquipmentItemSnapshot, style: CombatStyle)
   return item.damageReductionPct * 60 + styleDef * 0.35 + item.slayerAreaNegation * 1.5;
 }
 
+function canCastSpell(
+  sp: CombatSpellSnapshot,
+  magicLevel: number,
+  ownedSet: Set<string>,
+  progressionMode: LoadoutProgressionMode,
+  snapshot: CompletionSnapshot,
+  equippedIds: Set<string>
+): boolean {
+  if (sp.level > magicLevel) return false;
+  if (sp.requiresDungeonId) {
+    const clears = snapshot.dungeons[sp.requiresDungeonId]?.completions ?? 0;
+    if (clears < (sp.requiresDungeonCount ?? 1)) {
+      // Milestone mode anticipates Ancient Magicks once Magic reaches the dungeon tier and level 80.
+      if (progressionMode === "owned" || magicLevel < Math.max(80, dungeonTierRequirementLevel(sp.requiresDungeonId))) {
+        return false;
+      }
+    }
+  }
+  if (!sp.requiredItemId) return true;
+  if (equippedIds.size) return equippedIds.has(sp.requiredItemId);
+  return ownedSet.has(sp.requiredItemId) ||
+    (progressionMode === "milestone" && magicLevel >= 80 && Boolean(snapshot.items[sp.requiredItemId]));
+}
+
 function selectBestSpell(
   spells: readonly CombatSpellSnapshot[],
   magicLevel: number,
@@ -651,26 +679,7 @@ function selectBestSpell(
   let best: CombatSpellSnapshot | undefined;
   let bestEffectiveHit = -1;
   for (const sp of spells) {
-    if (sp.level > magicLevel) continue;
-    if (sp.requiresDungeonId) {
-      const clears = snapshot.dungeons[sp.requiresDungeonId]?.completions ?? 0;
-      const reqCount = sp.requiresDungeonCount ?? 1;
-      if (clears < reqCount) {
-        if (progressionMode === "owned") continue;
-        // Ancient Magicks (100 Volcanic Cave clears) unlocks in milestone mode once Magic reaches 80+.
-        if (magicLevel < Math.max(80, dungeonTierRequirementLevel(sp.requiresDungeonId))) continue;
-      }
-    }
-    if (sp.requiredItemId) {
-      const hasEquipped = equippedIds.size > 0 ? equippedIds.has(sp.requiredItemId) : ownedSet.has(sp.requiredItemId);
-      const hasReq =
-        hasEquipped ||
-        (equippedIds.size === 0 &&
-          progressionMode === "milestone" &&
-          magicLevel >= 80 &&
-          Boolean(snapshot.items[sp.requiredItemId]));
-      if (!hasReq) continue;
-    }
+    if (!canCastSpell(sp, magicLevel, ownedSet, progressionMode, snapshot, equippedIds)) continue;
     const baseEffHit = sp.allowDamageModifiers
       ? sp.maxHit * (1 + magicDamageBonus / 100) * (1 + (magicLevel + 1) / 200)
       : sp.maxHit;
@@ -1484,11 +1493,32 @@ export function evaluateDetailedMonsterFight(params: {
   // Ancient Magicks spells with `specialAttack` replace normal weapon attacks; otherwise collect specials across all equipped slots.
   const weaponBleed = { chance: 0, weightedTick: 0 };
   const ringBleed = { chance: 0, weightedTick: 0 };
-  const canBleed = !ignoresBleed(monster);
+  const canBleed = !ignoresDot(monster, "melvorD:BleedDOT");
   const gear = Object.values(loadout.slots);
+  // The virtual builder's Damage Reduction or Diamond Luck potion replaces the saved potion.
+  const potion = loadout.potionChargesPerHour ? undefined : snapshot.activePotions?.["melvorD:Combat"];
+  const potionDot = potion && potion.charges > 0 ? DOT_GEAR[potion.itemId] : undefined;
+  const gearDot = (pick: (effect: NonNullable<typeof potionDot>) => number | undefined): number => {
+    let total = potionDot ? pick(potionDot) ?? 0 : 0;
+    for (const item of gear) {
+      const effect = DOT_GEAR[item.id];
+      if (effect) total += pick(effect) ?? 0;
+    }
+    return total / 100;
+  };
+  const physicalPoison = loadout.style === "magic" ? 0 : gearDot((g) => g.poisonPerPhysicalHit);
+  const noGearPoison = (1 - gearDot((g) => g.poisonPerNormalHit)) * (1 - physicalPoison);
+  const noGearBurn = 1 - (loadout.style === "magic" ? gearDot((g) => g.burnPerMagicHit) : 0);
+  const dragon = (snapshot.combat.dragonBurnChancePct ?? 0) / 100;
+  const dragonSynergy = dragon > 0 ? snapshot.activeSummoningSynergyKey : undefined;
+  const noDragonBurn = (1 - dragon) *
+    (dragonSynergy === "melvorF:Centaur|melvorF:Dragon" && loadout.style === "ranged" ? 0.9 : 1);
+  // PostAttack also fires on a miss. Count one opening opportunity per attack action,
+  // not a roll per summon swing or an unverified roll on each later strike.
+  const normalAttackBurn = 1 - noDragonBurn * (1 - hitChance * (1 - noGearBurn));
   let rendChance = 0;
-  // Chance per attack that the equipped attacks apply Burn or Poison.
   const attackDot = { burn: 0, poison: 0 };
+  let poisonedHitExtraPerCycle = 0;
   const activePlayerSpecs =
     loadout.style === "magic" && loadout.spell?.specialAttack
       ? [loadout.spell.specialAttack]
@@ -1507,7 +1537,9 @@ export function evaluateDetailedMonsterFight(params: {
       const prob = spec.chance / chanceScale;
       if (prob <= 0) continue;
       totalSpecProb += prob;
-      const effHitP = spec.cantMiss ? 1 : hitChance;
+      // These Ancient Magicks use the 20k accuracy requirement in GameData/data3 attacks.
+      const requiresAccuracy = spec.id === "melvorF:Incinerate" || spec.id === "melvorF:SlicingWinds" || spec.id === "melvorF:Gust";
+      const effHitP = spec.cantMiss && (!requiresAccuracy || effPlayerAcc > 20_000) ? 1 : hitChance;
       const specHits = prob * effHitP * spec.attackCount;
       expectedSpecHits += specHits;
       expectedSpecFirstHits += prob * (1 - (1 - effHitP) ** spec.attackCount);
@@ -1530,6 +1562,15 @@ export function evaluateDetailedMonsterFight(params: {
             specDmgSum +=
               (d.fixedValue > 0 ? d.fixedValue : d.maxPct) * numberMultiplier * (1 - monsterDr / 100) +
               baseMaxAfterMods * 0.5;
+          } else if (d.kind === "PoisonMax35") {
+            const damage = (bonus: number) => meanRoll(
+              Math.floor(loadout.minHit * (d.minPct + bonus) / 100),
+              Math.floor(loadout.maxHit * (d.maxPct + bonus) / 100),
+              (hit) => Math.floor(hit * dmgScale)
+            );
+            const plainDamage = damage(0);
+            specDmgSum += plainDamage;
+            poisonedHitExtraPerCycle += prob * effHitP * (damage(35) - plainDamage);
           } else if (d.kind === "MaxHitScaledByHP" || d.kind === "TargetMaxHP") {
             specDmgSum += monster.maxHitpoints * (d.maxPct / 100) * 0.5 * (1 - monsterDr / 100);
           } else {
@@ -1543,8 +1584,13 @@ export function evaluateDetailedMonsterFight(params: {
       const specCycleSec = playerAtkSec + Math.max(0, spec.attackCount - 1) * spec.attackIntervalMs / 1000;
       expectedSpecSec += prob * specCycleSec;
       expectedSpecDmg += prob * effHitP * specDmgSum;
-      attackDot.burn += prob * effHitP * ((DOT_ATTACKS[spec.id ?? ""]?.burn ?? 0) / 100);
-      attackDot.poison += prob * effHitP * ((DOT_ATTACKS[spec.id ?? ""]?.poison ?? 0) / 100);
+      const dot = DOT_ATTACKS[spec.id ?? ""];
+      const spacing = spec.attackIntervalMs / 1000;
+      const burnOnHit = effHitP * (1 - noGearBurn * (1 - (dot?.burn ?? 0) / 100));
+      const poisonOnHit = effHitP * (1 - noGearPoison * (1 - (dot?.poison ?? 0) / 100));
+      const openingBurn = 1 - noDragonBurn * (1 - burnOnHit);
+      attackDot.burn += prob * dotStarts(burnOnHit, spec.attackCount, spacing, DOTS.burn.seconds, 0.25, 0, openingBurn);
+      attackDot.poison += prob * dotStarts(poisonOnHit, spec.attackCount, spacing, DOTS.poison.seconds, 2.5);
       if (spec.id === "melvorF:Rend") rendChance += prob * effHitP;
       if (bleed && canBleed) {
         const chance = prob * effHitP;
@@ -1566,6 +1612,8 @@ export function evaluateDetailedMonsterFight(params: {
       }
     }
     const normalFrac = chanceScale > 100 ? 0 : Math.max(0, 1 - totalSpecProb);
+    attackDot.burn += normalFrac * normalAttackBurn;
+    attackDot.poison += normalFrac * hitChance * (1 - noGearPoison);
     hitsPerCycle = normalFrac * hitChance + expectedSpecHits;
     firstHitsPerCycle = normalFrac * hitChance + expectedSpecFirstHits;
     effectiveCycleSec = Math.max(0.25, normalFrac * playerAtkSec + expectedSpecSec);
@@ -1579,6 +1627,8 @@ export function evaluateDetailedMonsterFight(params: {
         : 1;
   } else {
     effectiveAvgDamagePerHit = Math.max(1, hitChance * afterMods * loadout.specialDamageMultiplier);
+    attackDot.burn = normalAttackBurn;
+    attackDot.poison = hitChance * (1 - noGearPoison);
   }
 
   // Compare complete matchups. A necklace active against one style cannot protect against another.
@@ -1674,15 +1724,9 @@ export function evaluateDetailedMonsterFight(params: {
     );
   };
   const monsterMinHit = Math.min(monster.maxHit, Math.max(1, monster.minHit ?? 1));
-  // Worn gear plus the active Combat potion.
-  const dotGear = [
-    ...gear.map((item) => item.id),
-    snapshot.activePotions?.["melvorD:Combat"]?.itemId ?? "",
-  ].map((id) => DOT_GEAR[id] ?? {});
-  const burnResist = 1 - Math.min(1, dotGear.reduce((s, g) => s + (g.burnIgnore ?? 0), 0) / 100);
-  const poisonResist = 1 - Math.min(1, dotGear.reduce((s, g) => s + (g.poisonIgnore ?? 0), 0) / 100);
-  // Chance per enemy attack that the player is burned or poisoned.
-  const enemyDot = { burn: 0, poison: 0 };
+  const burnIgnore = dragonSynergy === "melvorF:Dragon|melvorF:Yak" ? 1 : Math.min(1, gearDot((g) => g.burnIgnore));
+  const poisonIgnore = Math.min(1, gearDot((g) => g.poisonIgnore));
+  let burnChance = 0;
 
   if (mSpecs && mSpecs.length > 0) {
     const normalAvgHit = (monsterMinHit + monster.maxHit) / 2;
@@ -1709,9 +1753,15 @@ export function evaluateDetailedMonsterFight(params: {
       const bleedingHitP = sp.cantMiss ? protectMitigation : bleedingHitChance;
       enemyExtraSeconds += prob * Math.max(0, sp.attackCount - 1) * sp.attackIntervalMs / 1000;
       // Poisonous Hide and Toxic Needles are distinct chances on a landed strike.
-      const attackPoison = (DOT_ATTACKS[sp.id ?? ""]?.poison ?? 0) / 100;
-      const poisonPerHit = 1 - (1 - hide) * (1 - attackPoison);
-      if (poisonPerHit > 0) poisonChance += prob * (1 - (1 - effHitP * poisonPerHit) ** sp.attackCount);
+      const dot = DOT_ATTACKS[sp.id ?? ""];
+      const poisonPerHit = 1 - (1 - hide) * (1 - (dot?.poison ?? 0) / 100);
+      const spacing = sp.attackIntervalMs / 1000;
+      if (poisonPerHit > 0) poisonChance += prob * dotStarts(
+        effHitP * poisonPerHit * (1 - poisonIgnore), sp.attackCount, spacing, DOTS.poison.seconds, 2.5, poisonIgnore
+      );
+      if (dot?.burn) burnChance += prob * dotStarts(
+        effHitP * dot.burn / 100 * (1 - burnIgnore), sp.attackCount, spacing, DOTS.burn.seconds, 0.25, burnIgnore
+      );
       weightedSpecHits += prob * effHitP * sp.attackCount;
       weightedSpecFirstHits += prob * (1 - (1 - effHitP) ** sp.attackCount);
       let maxRawStrike = 0;
@@ -1747,7 +1797,6 @@ export function evaluateDetailedMonsterFight(params: {
       enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, turnPeak);
       const expectedActualDmg = prob * effHitP * specAvgDmg * incomingFactor;
       weightedSpecDmg += prob * effHitP * specAvgDmg;
-      enemyDot.burn += prob * effHitP * ((DOT_ATTACKS[sp.id ?? ""]?.burn ?? 0) / 100) * burnResist;
       bleedingTurnDamage += prob * bleedingHitP * specAvgDmg;
       const bleed = BLEED_ATTACKS[sp.id ?? ""];
       if (bleed && effHitP > 0 && bleedIgnore < 1) {
@@ -1777,7 +1826,7 @@ export function evaluateDetailedMonsterFight(params: {
       enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, Math.floor(monster.maxHit * stunMult * incomingFactor));
       firstHitBleed(normalFrac * monsterHitChance, monsterMinHit, monster.maxHit, 1);
       bleedingTurnDamage += normalFrac * bleedingHitChance * normalAvgHit;
-      poisonChance += normalFrac * monsterHitChance * hide;
+      poisonChance += normalFrac * monsterHitChance * hide * (1 - poisonIgnore);
     }
     enemyHitsPerTurn = normalFrac * monsterHitChance + weightedSpecHits;
     enemyFirstHitsPerTurn = normalFrac * monsterHitChance + weightedSpecFirstHits;
@@ -1790,7 +1839,7 @@ export function evaluateDetailedMonsterFight(params: {
     enemyMaxHitAfterDr = Math.floor((monster.specialSummary?.peakRawHit ?? monster.maxHit) * specDb * incomingFactor);
     expectedEnemyDmgPerTurn = monster.maxHit * 0.5 * enemySpecMult * monsterHitChance * specDb;
     firstHitBleed(monsterHitChance, monsterMinHit, monster.maxHit, enemySpecMult * specDb);
-    poisonChance = monsterHitChance * hide;
+    poisonChance = monsterHitChance * hide * (1 - poisonIgnore);
   }
 
   enemyTurnHealHp +=
@@ -1800,19 +1849,22 @@ export function evaluateDetailedMonsterFight(params: {
       : 0;
   const enemyAtkSec = Math.max(0.25, monster.attackIntervalMs / 1000) + enemyExtraSeconds;
   const enemyHealPerSec = enemyTurnHealHp / enemyAtkSec;
-  enemyDot.poison = poisonChance * poisonResist;
-  // Auto-eat keeps the player around three quarters of maximum HP, which is what Burn takes a share of.
+  const enemyDot = { burn: burnChance, poison: poisonChance };
   let enemyDotDps = 0;
   for (const kind of ["burn", "poison"] as const) {
     if (enemyDot[kind] <= 0) continue;
     const dot = DOTS[kind];
-    const cycle = dot.seconds + enemyAtkSec / enemyDot[kind];
+    const ignore = kind === "burn" ? burnIgnore : poisonIgnore;
+    const ticks = expectedDotTicks(dot.ticks, ignore);
+    const blocked = blockedTurns(enemyAtkSec, ignore, dot.seconds / dot.ticks, dot.seconds);
+    const cycle = enemyAtkSec / enemyDot[kind] + enemyAtkSec * blocked;
     const basis = kind === "burn" ? maxHp * 0.75 : maxHp;
-    enemyDotDps += (Math.min(dot.cap, (basis * dot.maxHpPct) / 100) * (1 - totalDr / 100)) / cycle;
+    enemyDotDps += dotTick(kind, basis, incomingFactor, numberMultiplier) * ticks / cycle;
+    // An application can occur at full HP. Auto Eat checks individual damage callbacks.
+    enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, dotTick(kind, maxHp, incomingFactor, numberMultiplier));
   }
   if (spikeChance > 0) {
-    const poisonIgnore = 1 - poisonResist;
-    const poisonedTurns = enemyDot.poison * blockedTurns(enemyAtkSec, poisonIgnore, 2.5);
+    const poisonedTurns = poisonChance * blockedTurns(enemyAtkSec, poisonIgnore, 2.5);
     const poisonedShare = poisonedTurns / (1 + poisonedTurns);
     // The Poisoned roll contributes zero without prior poison, but the applied
     // effect still ticks for the DOT minimum. A later poison cannot change it.
@@ -1828,7 +1880,7 @@ export function evaluateDetailedMonsterFight(params: {
   // make an evasion roll; the already-applied bleed never rolls to hit again.
   const occupied = bleedChance > 0 ? bleedChance * blockedTurns(enemyAtkSec, bleedIgnore) : 0;
   const playerBleedingShare = occupied / (1 + occupied);
-  const expectedTicks = bleedIgnore > 0 ? (1 - (1 - bleedIgnore) ** 20) / bleedIgnore : 20;
+  const expectedTicks = expectedDotTicks(20, bleedIgnore);
   const enemyBleedDps = weightedBleedTick * expectedTicks / ((1 + occupied) * enemyAtkSec);
   const savageDamage = savageSpikeChance * SAVAGE_SPIKE_BLEEDING_BONUS * numberMultiplier;
   const directEnemyDps = (
@@ -1856,27 +1908,38 @@ export function evaluateDetailedMonsterFight(params: {
     firstHitsPerCycle *= hitRatio;
   }
   const playerCyclesPerSec = Math.max(0.5, 1 - specSkipRatio) / effectiveCycleSec;
-  const directDps = effectiveAvgDamagePerHit * playerCyclesPerSec;
+  let directDps = effectiveAvgDamagePerHit * playerCyclesPerSec;
   const killSecBeforeBleed = monster.maxHitpoints / Math.max(1, directDps + reflectDps + summonNetDps);
   const bleedDps = outgoingBleedDps(weaponBleed, 1 / playerCyclesPerSec, ringBleed, enemyAtkSec, killSecBeforeBleed);
-  // Burn and Poison on the monster, from attacks, gear, the familiar, and hits taken.
-  const gearDot = (pick: (g: (typeof dotGear)[number]) => number | undefined): number =>
-    dotGear.reduce((s, g) => s + (pick(g) ?? 0), 0) / 100;
-  const dotPerSecond = {
-    burn: attackDot.burn / effectiveCycleSec + gearDot((g) => g.burnPerSummonAttack) / 3,
-    poison:
-      (attackDot.poison + (loadout.style === "magic" ? 0 : gearDot((g) => g.poisonPerAttack) * hitChance)) /
-        effectiveCycleSec +
-      (gearDot((g) => g.poisonWhenHit) * monsterHitChance) / enemyAtkSec,
-  };
+  const shieldPoison = gearDot((g) => g.poisonWhenHit) * enemyFirstHitsPerTurn / enemyAtkSec;
   const monsterDotDps = { burn: 0, poison: 0 };
   for (const kind of ["burn", "poison"] as const) {
-    if (dotPerSecond[kind] <= 0) continue;
+    const group = kind === "burn" ? "melvorD:BurnDOT" : "melvorD:PoisonDOT";
+    const playerProcRate = attackDot[kind] * playerCyclesPerSec;
+    const shieldRate = kind === "poison" ? shieldPoison : 0;
+    const procRate = playerProcRate + shieldRate;
+    if (procRate <= 0 || ignoresDot(monster, group)) continue;
     const dot = DOTS[kind];
-    // Burn takes a share of current HP, about half of the maximum over a whole kill.
+    const tickSeconds = dot.seconds / dot.ticks;
+    const firstOpportunity = Math.min(
+      playerProcRate > 0 ? playerAtkSec : Infinity,
+      shieldRate > 0 ? Math.max(0.25, monster.attackIntervalMs / 1000) : Infinity
+    );
+    const ticks = Math.min(dot.ticks, Math.floor((killSecBeforeBleed - firstOpportunity) / tickSeconds));
+    if (ticks <= 0) continue;
+    const opportunityPeriod = 1 / ((playerProcRate > 0 ? playerCyclesPerSec : 0) + (shieldRate > 0 ? 1 / enemyAtkSec : 0));
+    const blockedSeconds = opportunityPeriod * blockedTurns(opportunityPeriod, 0, tickSeconds, dot.seconds);
+    const cycle = 1 / procRate + blockedSeconds;
+    // Approximate current HP with its midpoint over the kill.
     const basis = kind === "burn" ? monster.maxHitpoints * 0.5 : monster.maxHitpoints;
-    const total = Math.min(dot.cap, (basis * dot.maxHpPct) / 100) * (1 - monsterDr / 100);
-    monsterDotDps[kind] = (total * Math.min(1, killSecBeforeBleed / dot.seconds)) / (dot.seconds + 1 / dotPerSecond[kind]);
+    monsterDotDps[kind] = dotTick(kind, basis, monsterResistance, numberMultiplier) * ticks / cycle;
+    if (kind === "poison" && poisonedHitExtraPerCycle > 0) {
+      // The strike gets the bonus only when an earlier attack or the shield already poisoned the target.
+      const poisonedShare = blockedSeconds / cycle * (1 - firstOpportunity / killSecBeforeBleed);
+      const extra = poisonedHitExtraPerCycle * poisonedShare;
+      effectiveAvgDamagePerHit += extra;
+      directDps += extra * playerCyclesPerSec;
+    }
   }
   const grossDps =
     directDps +
@@ -1911,7 +1974,7 @@ export function evaluateDetailedMonsterFight(params: {
   const lifestealHealPerSec =
     directDps * (loadout.lifestealPct / 100) +
     bleedDps * (bleedLifestealPct / 100) +
-    monsterDotDps.poison * gearDot((g) => g.poisonLifesteal) +
+    (dragonSynergy === "melvorF:Dragon|melvorF:Unicorn" ? monsterDotDps.burn : 0) +
     extraSpecialLifestealPerAttack * playerCyclesPerSec;
   // heal() returns only the HP restored. In a sustained fight, healing cannot exceed damage taken.
   const lifestealPerKill = Math.min(enemyRawDps, lifestealHealPerSec) * activeCombatSec;
@@ -2133,7 +2196,7 @@ function paretoPruneSlot(
     }
   }
   for (const item of items) {
-    if (!seen.has(item.id) && hasBleedEffect(item)) {
+    if (!seen.has(item.id) && hasDotEffect(item)) {
       seen.add(item.id);
       out.push(item);
     }
@@ -2147,16 +2210,20 @@ function isBetterFight(
   allowManualClears: boolean
 ): boolean {
   if (cand.isIdleSafe !== cur.isIdleSafe) return cand.isIdleSafe;
-  if (cand.isIdleSafe) return cand.secondsPerKill < cur.secondsPerKill - 1e-6;
+  // Partial DOT resistance and lifesteal save food, not time or worst-case safety.
+  const faster = cand.secondsPerKill < cur.secondsPerKill - 1e-6;
+  const savesFood = Math.abs(cand.secondsPerKill - cur.secondsPerKill) <= 1e-6 &&
+    cand.foodHpPerHour < cur.foodHpPerHour;
+  if (cand.isIdleSafe) return faster || savesFood;
   if (!allowManualClears) {
     if (cand.enemyMaxHitAfterDr !== cur.enemyMaxHitAfterDr) {
       return cand.enemyMaxHitAfterDr < cur.enemyMaxHitAfterDr;
     }
-    return cand.secondsPerKill < cur.secondsPerKill - 1e-6;
+    return faster || savesFood;
   }
   if (cand.enemyMaxHitAfterDr < cur.enemyMaxHitAfterDr * 0.85) return true;
   if (cur.enemyMaxHitAfterDr < cand.enemyMaxHitAfterDr * 0.85) return false;
-  return cand.secondsPerKill < cur.secondsPerKill - 1e-6;
+  return faster || (cand.enemyMaxHitAfterDr <= cur.enemyMaxHitAfterDr && savesFood);
 }
 
 /**
@@ -2236,10 +2303,12 @@ export function evaluateBestMonsterFight(params: {
   };
 
   let res = tryStyle(preferredStyle, false);
+  let preferDefense = false;
   if (!res.isIdleSafe && monster.combatLevel >= 100) {
     const defRes = tryStyle(preferredStyle, true);
     if (isBetterFight(defRes, res, allowManualClears)) {
       res = defRes;
+      preferDefense = true;
     }
   }
 
@@ -2247,12 +2316,30 @@ export function evaluateBestMonsterFight(params: {
   if (snapshot.combatCatalog) {
     const idx = getCombatIndex(snapshot, preferredStyle);
     const slotMap = progressionMode === "milestone" ? idx.eligibleMilestoneBySlot : idx.eligibleOwnedBySlot;
-    const bleedOnly = res.isIdleSafe && !monster.isBoss && monster.combatLevel < 100;
-    // Keep the quick path for easy fights unless a weapon or reflected bleed can change TTK.
+    const dotOnly = res.isIdleSafe && !monster.isBoss && monster.combatLevel < 100;
+    const optSlots = ["melvorD:Weapon", "melvorD:Shield"];
+    if (!res.isIdleSafe || monster.isBoss) {
+      optSlots.push("melvorD:Helmet", "melvorD:Platebody", "melvorD:Platelegs", "melvorD:Cape");
+    }
+    optSlots.push("melvorD:Ring", "melvorD:Amulet");
+    if (monster.specialAttacks?.some(hasDotAttack) || monster.id === "melvorF:LegaranWurm") {
+      optSlots.push("melvorD:Gloves");
+    }
     if (
-      bleedOnly &&
-      !slotMap.get("melvorD:Weapon")?.some((it) => it.attackType === preferredStyle && hasBleedEffect(it)) &&
-      !slotMap.get("melvorD:Ring")?.some(hasBleedEffect)
+      snapshot.combat.passiveSlotUnlocked ||
+      (snapshot.dungeons["melvorF:Into_the_Mist"]?.completions ?? 0) > 0 ||
+      (progressionMode === "milestone" &&
+        (effectiveOverrides?.["melvorD:Slayer"] ?? snapshot.skills["melvorD:Slayer"]?.level ?? 1) >= 85 &&
+        (effectiveOverrides?.["melvorD:Hitpoints"] ?? snapshot.skills["melvorD:Hitpoints"]?.level ?? 1) >= 95)
+    ) optSlots.push("melvorD:Passive");
+    const spells = preferredStyle === "magic" ? snapshot.combatCatalog.spells : undefined;
+    const dotSpell = (sp: CombatSpellSnapshot) => sp.specialAttack && hasDotAttack(sp.specialAttack);
+    if (
+      dotOnly &&
+      !spells?.some(dotSpell) &&
+      !optSlots.some((slot) => slotMap.get(slot)?.some((it) =>
+        (slot !== "melvorD:Weapon" || it.attackType === preferredStyle) && hasDotEffect(it)
+      ))
     ) {
       fightCache.set(fightKey, res);
       return res;
@@ -2273,26 +2360,27 @@ export function evaluateBestMonsterFight(params: {
     const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"]
       ? Math.max(snapshot.combat.maxHitpoints, effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier)
       : undefined;
-    const curSlots = { ...res.loadout.slots };
-    const reqSlot = requiredSlayerItemId ? snapshot.combatCatalog.equipment[requiredSlayerItemId]?.validSlots[0] : undefined;
-    const optSlots =
-      !res.isIdleSafe || monster.isBoss
-        ? [
-            "melvorD:Weapon",
-            "melvorD:Shield",
-            "melvorD:Helmet",
-            "melvorD:Platebody",
-            "melvorD:Platelegs",
-            "melvorD:Amulet",
-            "melvorD:Ring",
-            "melvorD:Cape",
-          ]
-        : bleedOnly
-          ? ["melvorD:Weapon", "melvorD:Ring"]
-          : ["melvorD:Weapon", "melvorD:Shield", "melvorD:Amulet", "melvorD:Ring"];
-    if (!bleedOnly && monster.specialAttacks?.some((spec) => BLEED_ATTACKS[spec.id ?? ""])) {
-      optSlots.push("melvorD:Gloves");
+    const consider = (slots: VirtualCombatLoadout["slots"], spell: CombatSpellSnapshot | undefined) => {
+      const loadout = assembleLoadoutStats({
+        snapshot, style: preferredStyle, meleeSubStyle: "Strength", progressionMode, effLevels,
+        slots, prayers: res.loadout.prayers, spell, mods, passive, preferDefense,
+      });
+      const fight = evaluateDetailedMonsterFight({
+        snapshot, monster, loadout, mods, maxHpOverride: maxHpOver, allowManualClears, onSlayerTask,
+      });
+      if (isBetterFight(fight, res, allowManualClears)) res = fight;
+    };
+    // One spell pass, not a product of every spell with every gear candidate.
+    if (spells) {
+      const equipped = new Set(Object.values(res.loadout.slots).map((item) => item.id));
+      for (const spell of spells) {
+        if (spell === res.loadout.spell || !dotSpell(spell)) continue;
+        if (canCastSpell(spell, effLevels["melvorD:Magic"]!, idx.ownedSet, progressionMode, snapshot, equipped)) {
+          consider(res.loadout.slots, spell);
+        }
+      }
     }
+    const reqSlot = requiredSlayerItemId ? snapshot.combatCatalog.equipment[requiredSlayerItemId]?.validSlots[0] : undefined;
     let slotCache = PRUNED_SLOT_CACHE.get(snapshot);
     if (!slotCache) {
       slotCache = new Map();
@@ -2301,7 +2389,7 @@ export function evaluateBestMonsterFight(params: {
     const effLvlKey = Object.values(effLevels).join(",");
     for (const slotId of optSlots) {
       if (reqSlot === slotId && !res.loadout.hasSlayerBypass) continue;
-      if (slotId === "melvorD:Shield" && curSlots["melvorD:Weapon"]?.is2H) continue;
+      if (slotId === "melvorD:Shield" && res.loadout.slots["melvorD:Weapon"]?.is2H) continue;
       const pKey = `${progressionMode}|${slotId}|${preferredStyle}|${onSlayerTask ? 1 : 0}|${isDragonbreath ? 1 : 0}|${effLvlKey}`;
       let pruned = slotCache.get(pKey);
       if (!pruned) {
@@ -2314,37 +2402,49 @@ export function evaluateBestMonsterFight(params: {
         slotCache.set(pKey, pruned);
       }
       for (const candItem of pruned) {
+        const curSlots = res.loadout.slots;
         if (curSlots[slotId]?.id === candItem.id || curSlots["melvorD:Passive"]?.id === candItem.id) continue;
-        if (bleedOnly && !hasBleedEffect(candItem)) continue;
+        if ((dotOnly || slotId === "melvorD:Passive") && !hasDotEffect(candItem)) continue;
+        if (slotId === "melvorD:Passive" && Object.values(curSlots).some((it) => it.id === candItem.id)) continue;
         if (slotId === "melvorD:Weapon" && candItem.is2H && reqSlot === "melvorD:Shield" && !res.loadout.hasSlayerBypass) continue;
         const nextSlots = { ...curSlots, [slotId]: candItem };
-        if (slotId === "melvorD:Weapon" && candItem.is2H) delete nextSlots["melvorD:Shield"];
-        const nextLoadout = assembleLoadoutStats({
-          snapshot,
-          style: preferredStyle,
-          meleeSubStyle: "Strength",
-          progressionMode,
-          effLevels,
-          slots: nextSlots,
-          prayers: res.loadout.prayers,
-          spell: res.loadout.spell,
-          mods,
-          passive,
-        });
-        const candFight = evaluateDetailedMonsterFight({
-          snapshot,
-          monster,
-          loadout: nextLoadout,
-          mods,
-          maxHpOverride: maxHpOver,
-          allowManualClears,
-          onSlayerTask,
-        });
-        if (isBetterFight(candFight, res, allowManualClears)) {
-          res = candFight;
-          curSlots[slotId] = candItem;
-          if (slotId === "melvorD:Weapon" && candItem.is2H) delete curSlots["melvorD:Shield"];
+        if (slotId === "melvorD:Weapon") {
+          if (candItem.is2H) {
+            delete nextSlots["melvorD:Shield"];
+          } else if (!nextSlots["melvorD:Shield"]) {
+            // Restore the best ordinary shield when a candidate replaces a two-handed weapon.
+            const shields = (slotMap.get("melvorD:Shield") ?? []).filter((it) =>
+              meetsEquipmentRequirements(it, snapshot, effLevels, progressionMode) &&
+              it.id !== nextSlots["melvorD:Passive"]?.id
+            );
+            const score = (it: CombatEquipmentItemSnapshot) =>
+              scoreItemOffense(it, preferredStyle, "Strength") +
+              (preferDefense ? 4.5 : 0.75) * scoreItemDefense(it, preferredStyle) +
+              (onSlayerTask ? it.damageToSlayerTasksPct * 4 : 0) +
+              (isDragonbreath ? it.dragonBreathReductionPct * 12 : 0) +
+              (it.bypassSlayerItems ? 120 : 0) + it.slayerAreaNegation * 2;
+            let shield: CombatEquipmentItemSnapshot | undefined;
+            for (const candidate of shields) {
+              if (!shield || score(candidate) > score(shield)) shield = candidate;
+            }
+            if (shield) nextSlots["melvorD:Shield"] = shield;
+          }
+          // A Poisoned Shortbow cannot inherit bolts from the previous weapon or fire without arrows.
+          if (candItem.ammoTypeRequired !== undefined && curSlots["melvorD:Quiver"]?.ammoType !== candItem.ammoTypeRequired) {
+            let ammo: CombatEquipmentItemSnapshot | undefined;
+            for (const q of slotMap.get("melvorD:Quiver") ?? []) {
+              if (q.ammoType !== candItem.ammoTypeRequired || !meetsEquipmentRequirements(q, snapshot, effLevels, progressionMode)) continue;
+              if (!ammo || scoreItemOffense(q, preferredStyle, "Strength") > scoreItemOffense(ammo, preferredStyle, "Strength")) ammo = q;
+            }
+            if (!ammo) continue;
+            nextSlots["melvorD:Quiver"] = ammo;
+          } else if (candItem.ammoTypeRequired === undefined) {
+            delete nextSlots["melvorD:Quiver"];
+          }
         }
+        const spell = res.loadout.spell;
+        if (spell?.requiredItemId && !Object.values(nextSlots).some((it) => it.id === spell.requiredItemId)) continue;
+        consider(nextSlots, spell);
       }
     }
   }

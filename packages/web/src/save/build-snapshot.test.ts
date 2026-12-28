@@ -68,6 +68,20 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(unlockedSnap.combat.passiveSlotUnlocked).toBe(true);
   });
 
+  it("applies Dragon Burn only when the selected equipment set has the tablet equipped", () => {
+    const dragon = "melvorF:Summoning_Familiar_Dragon";
+    const save = createSyntheticParsedSave({
+      bankItems: { [dragon]: 100 },
+      equipment: [{ slot: "melvorD:Summon2", item: dragon }],
+    });
+    const player = save.combat.player;
+    player.equipmentSets.push({ equipment: [], spells: {}, prayers: [] });
+    player.equipmentSet = 1;
+    expect(buildSnapshotFromSave(save, catalog).combat.dragonBurnChancePct).toBeUndefined();
+    player.equipmentSet = 0;
+    expect(buildSnapshotFromSave(save, catalog).combat.dragonBurnChancePct).toBe(10);
+  });
+
   it("does not apply Summoning synergy modifiers when mark levels have not unlocked the synergy", () => {
     const lockedSynergySave = createSyntheticParsedSave({
       equipment: [

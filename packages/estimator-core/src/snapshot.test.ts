@@ -668,6 +668,21 @@ describe("snapshot", () => {
     expect(snap.combat.passiveModifiers).toMatchObject({ damageReductionPct: 7, evasionPct: 9 });
   });
 
+  it("retains Dragon's Burn without requiring a synergy and ignores inactive or empty familiar slots", () => {
+    const dragon = { id: "melvorF:Summoning_Familiar_Dragon" };
+    const equipped = { item: dragon, quantity: 1, slot: { id: "melvorD:Summon1" } };
+    const capture = (isEmpty: boolean) => captureCompletionSnapshot({
+      combat: {
+        player: {
+          equipment: { equippedArray: [{ ...equipped, isEmpty }] },
+          equipmentSets: [{ equipment: { equippedArray: [equipped] } }],
+        },
+      },
+    } as unknown as Game);
+    expect(capture(true).combat.dragonBurnChancePct).toBeUndefined();
+    expect(capture(false).combat.dragonBurnChancePct).toBe(10);
+  });
+
   it("retains active Wolf + Unicorn lifesteal without carrying over worn bleed gear into base-game loadouts", () => {
     const bleed = (value: number) => ({ modifier: { id: "melvorD:bleedLifesteal" }, value });
     const normal = { modifiers: [bleed(100)] };

@@ -889,10 +889,170 @@ describe("combat-sim", () => {
 
     expect(fight("melvorF:Poison_Virulence_Ring").secondsPerKill).toBeLessThan(fight().secondsPerKill);
     expect(fight(undefined, "melvorD:Venom").foodHpPerHour).toBeGreaterThan(fight().foodHpPerHour);
-    expect(fight(undefined, "melvorD:Fireball").foodHpPerHour).toBeGreaterThan(fight().foodHpPerHour);
+    expect(fight(undefined, "melvorF:Fireball").foodHpPerHour).toBeGreaterThan(fight().foodHpPerHour);
     expect(fight("melvorF:Poison_Virulence_Gloves", "melvorD:Venom").foodHpPerHour).toBeLessThan(
       fight(undefined, "melvorD:Venom").foodHpPerHour
     );
+  });
+
+  it.each([
+    ["melvorF:Fireball", "melvorF:Burning_Madness_Gloves", 14],
+    ["melvorD:Venom", "melvorF:Poison_Virulence_Gloves", 24],
+  ] as const)("checks the worst %s tick separately from its direct hit", (id, gloves, peak) => {
+    const snapshot = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = {
+      ...base, slots: { ...base.slots, "melvorD:Gloves": makeGear(gloves, "melvorD:Gloves") },
+      flatMaxHitpoints: 0, maxHitpointsPct: 0, damageReductionPct: 0, protectFromStyle: undefined,
+    };
+    const special = coinSpecial({ id, chance: 1, attackCount: 1 });
+    const monster: MonsterSnapshot = {
+      ...snapshot.monsters["melvorF:Aeris"]!, minHit: 5, maxHit: 5, attackType: "melee",
+      specialSummary: undefined, specialAttacks: [special],
+    };
+    const fight = () => evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods });
+    snapshot.combat.autoEatThresholdPct = (peak - 1) / 9.9;
+    expect(fight().enemyMaxHitAfterDr).toBe(peak);
+    expect(fight().isIdleSafe).toBe(false);
+    snapshot.combat.autoEatThresholdPct = (peak + 0.5) / 9.9;
+    expect(fight().isIdleSafe).toBe(true);
+    special.chance = 0;
+    expect(fight().enemyMaxHitAfterDr).toBe(5);
+  });
+
+  it("caps Poison's total damage before resistance and floors the four ticks separately", () => {
+    const snapshot = makeCombatSnapshot();
+    snapshot.numberMultiplier = 10;
+    snapshot.combat.maxHitpoints = 200_000;
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = { ...base, flatMaxHitpoints: 0, maxHitpointsPct: 0, damageReductionPct: 9 };
+    const monster: MonsterSnapshot = {
+      ...snapshot.monsters["melvorF:Aeris"]!, minHit: 5, maxHit: 5, attackType: "melee",
+      specialAttacks: [coinSpecial({ id: "melvorD:Venom", attackCount: 1 })],
+    };
+    expect(evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods }).enemyMaxHitAfterDr).toBe(2275);
+  });
+
+  it("applies the equipped Dragon's Burn on missed player attacks without summon damage", () => {
+    const snapshot = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = { ...base, accuracy: 0, slots: {}, summonDps: 0 };
+    const monster: MonsterSnapshot = {
+      ...snapshot.monsters["melvorF:Aeris"]!, evasionMelee: 1000, maxHitpoints: 30_000,
+    };
+    const fight = () => evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods });
+    const plain = fight();
+    snapshot.combat.dragonBurnChancePct = 10;
+    expect(fight().playerDps).toBeGreaterThan(plain.playerDps);
+    expect(fight().hitChance).toBe(0);
+  });
+
+  it("does not give Incinerate unavoidable strikes below its accuracy requirement", () => {
+    const snapshot = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const loadout = buildVirtualCombatLoadout({ snapshot, style: "magic", mods, progressionMode: "owned" });
+    const monster: MonsterSnapshot = {
+      ...snapshot.monsters["melvorF:Aeris"]!, evasionMagic: 40_000, maxHitpoints: 100_000,
+    };
+    const incinerate = {
+      id: "melvorF:Incinerate", name: "Incinerate", level: 95, maxHit: 63, allowDamageModifiers: false,
+      specialAttack: coinSpecial({ id: "melvorF:Incinerate", attackCount: 14, attackIntervalMs: 150 }),
+      runesPerCast: [],
+    };
+    const fight = (accuracy: number) => evaluateDetailedMonsterFight({
+      snapshot, mods, monster, loadout: { ...loadout, accuracy, spell: incinerate },
+    });
+    expect(fight(20_001).playerDps).toBeGreaterThan(fight(19_999).playerDps);
+  });
+
+  describe("poison application triggers", () => {
+    function setup(style: "melee" | "ranged" | "magic" = "melee") {
+      const snapshot = makeCombatSnapshot();
+      const mods = emptySimModifiers();
+      const loadout = buildVirtualCombatLoadout({ snapshot, style, mods, progressionMode: "owned" });
+      const weapon = makeGear("plain", "melvorD:Weapon");
+      const monster: MonsterSnapshot = {
+        ...snapshot.monsters["melvorF:Aeris"]!, maxHitpoints: 100_000, attackType: "melee",
+        specialSummary: undefined, specialAttacks: undefined,
+      };
+      const dps = (source?: "ring" | "potion" | "shield") => {
+        const slots: Record<string, CombatEquipmentItemSnapshot> = { "melvorD:Weapon": weapon };
+        if (source === "ring") slots["melvorD:Ring"] = makeGear("melvorF:Poison_Virulence_Ring", "melvorD:Ring");
+        if (source === "shield") slots["melvorD:Shield"] = makeGear("melvorF:Scaled_Shield", "melvorD:Shield");
+        const activePotions = source === "potion"
+          ? { "melvorD:Combat": { itemId: "melvorF:Lethal_Toxins_Potion_IV", charges: 100 } }
+          : undefined;
+        return evaluateDetailedMonsterFight({
+          snapshot: { ...snapshot, activePotions }, monster, loadout: { ...loadout, slots }, mods,
+        }).playerDps;
+      };
+      return { loadout, weapon, monster, dps };
+    }
+
+    it.each(["melee", "ranged", "magic"] as const)("distinguishes Normal damage from Lethal Toxins eligibility for %s", (style) => {
+      const { dps } = setup(style);
+      const plain = dps();
+      expect(dps("ring")).toBeGreaterThan(plain);
+      if (style === "magic") expect(dps("potion")).toBe(plain);
+      else expect(dps("potion")).toBeGreaterThan(plain);
+    });
+
+    it("does not stack saved Lethal Toxins with a different virtual combat potion", () => {
+      const { loadout, dps } = setup();
+      expect(dps("potion")).toBeGreaterThan(dps());
+      loadout.potionChargesPerHour = 1000;
+      expect(dps("potion")).toBe(dps());
+    });
+
+    it("does not credit Poison before the first tick can land", () => {
+      const { loadout, monster, dps } = setup();
+      monster.maxHitpoints = 100;
+      monster.evasionMelee = 0;
+      loadout.minHit = loadout.maxHit = 1000;
+      expect(dps("ring")).toBe(dps());
+    });
+
+    it.each(["ring", "potion"] as const)("rolls %s poison on every landed strike of a special", (source) => {
+      const { loadout, weapon, dps } = setup();
+      loadout.accuracy = 0;
+      // Match direct damage and turn length: one hit of 100 vs two hits of 50 in two seconds.
+      const attack = (count: number) => {
+        loadout.minHit = loadout.maxHit = 100 / count;
+        loadout.attackSpeedMs = count === 1 ? 2000 : 1800;
+        weapon.specialAttacks = [coinSpecial({ attackCount: count, attackIntervalMs: 200, cantMiss: true })];
+        return dps(source) - dps();
+      };
+      const single = attack(1);
+      expect(single).toBeGreaterThan(0);
+      expect(attack(2)).toBeGreaterThan(single);
+    });
+
+    it("does not apply Poison to base-game monsters that ignore it", () => {
+      const { dps, monster } = setup();
+      expect(dps("ring")).toBeGreaterThan(dps());
+      for (const id of ["melvorF:LegaranWurm", "melvorF:GiantMoth", "melvorF:NoxiousSerpent", "melvorF:VenomousSnake"]) {
+        monster.id = id;
+        expect(dps("ring")).toBe(dps());
+      }
+    });
+
+    it("rolls Scaled Shield poison once per incoming turn, including unavoidable specials", () => {
+      const { loadout, monster, dps } = setup();
+      monster.accuracy = 0;
+      loadout.evasionMelee = 1000;
+      const plain = dps();
+      expect(dps("shield")).toBe(plain);
+      monster.specialAttacks = [coinSpecial({ attackCount: 1, cantMiss: true })];
+      const single = dps("shield");
+      expect(single).toBeGreaterThan(plain);
+      // The second unavoidable strike adds 200 ms, so keep the whole turn at three seconds.
+      monster.attackIntervalMs = 2800;
+      monster.specialAttacks = [coinSpecial({ attackCount: 2, attackIntervalMs: 200, cantMiss: true })];
+      expect(dps("shield")).toBeCloseTo(single);
+    });
   });
 
   it("applies conditional gear only when its condition holds", () => {
@@ -2422,5 +2582,154 @@ describe("Combat Passive Slot", () => {
     expect(loadout.evasionMelee - control.evasionMelee).toBe((90 + 9) * 7);
     expect(loadout.damageReductionPct).toBe(control.damageReductionPct - 3);
     expect(loadout.attackSpeedMs).toBe(control.attackSpeedMs - 100);
+  });
+});
+
+describe("best-fight DOT candidates", () => {
+  // Equipment, attacks and encounter IDs: wiki GameData/data2 items, data3 attacks and monsters.
+  const weapon = makeGear("melvorD:Dragon_Scimitar", "melvorD:Weapon", {
+    attackType: "melee", attackSpeedMs: 2400, slashAttackBonus: 67, meleeStrengthBonus: 66,
+    skillReqs: [{ skillId: "melvorD:Attack", level: 60 }],
+  });
+  const topaz = makeGear("melvorD:Gold_Topaz_Ring", "melvorD:Ring", {
+    validSlots: ["melvorD:Ring", "melvorD:Passive"],
+  });
+  const ring = makeGear("melvorF:Poison_Virulence_Ring", "melvorD:Ring", {
+    validSlots: ["melvorD:Ring", "melvorD:Passive"], rangedAttackBonus: 17, rangedStrengthBonus: 17,
+    flatMaxHitpoints: -3,
+  });
+  const fighter = makeGear("melvorF:Fighter_Ring", "melvorD:Ring", {
+    slashAttackBonus: 18, meleeStrengthBonus: 18,
+  });
+  const terran = makeGear("melvorF:Terran_God_Gloves", "melvorD:Gloves", {
+    slashAttackBonus: 11, meleeStrengthBonus: 9, meleeDefenceBonus: 11, damageReductionPct: 8,
+  });
+  const poisonGloves = makeGear("melvorF:Poison_Virulence_Gloves", "melvorD:Gloves", {
+    validSlots: ["melvorD:Gloves", "melvorD:Passive"], rangedAttackBonus: 25, rangedStrengthBonus: 6,
+    magicAttackBonus: -10, meleeDefenceBonus: 14, magicDefenceBonus: 25, damageReductionPct: 8,
+    skillReqs: [{ skillId: "melvorD:Ranged", level: 85 }],
+  });
+  const monster = (snapshot: CompletionSnapshot): MonsterSnapshot => ({
+    ...snapshot.monsters["melvorF:Aeris"]!,
+    id: "melvorD:Spider",
+    name: "Spider",
+    isBoss: false,
+    combatLevel: 80,
+    attackType: "ranged",
+    maxHitpoints: 9000,
+    maxHit: 200,
+    attackIntervalMs: 2100,
+    specialSummary: undefined,
+    specialAttacks: [coinSpecial({ id: "melvorD:Venom", chance: 40, attackCount: 1, cantMiss: false })],
+  });
+  const withGear = (gear: CombatEquipmentItemSnapshot[]) => {
+    const snapshot = makeCombatSnapshot();
+    snapshot.combatCatalog!.equipment = Object.fromEntries(gear.map((item) => [item.id, item]));
+    snapshot.combatCatalog!.ownedEquipmentIds = gear.map((item) => item.id);
+    return snapshot;
+  };
+  const best = (snapshot: CompletionSnapshot, target: MonsterSnapshot, style: "melee" | "ranged" | "magic" = "melee") =>
+    evaluateBestMonsterFight({
+      snapshot, monster: target, mods: emptySimModifiers(), progressionMode: "owned", forcedStyle: style,
+    });
+
+  it.each(["owned", "milestone"] as const)("retains a low-score poison ring in the easy-fight search (%s)", (progressionMode) => {
+    const baseline = withGear([weapon, topaz]);
+    const snapshot = withGear([weapon, topaz, ring]);
+    // Two ordinary rings force the Pareto shortlist to choose, rather than keeping every item.
+    for (const id of ["melvorF:Gold_Emerald_Ring", "melvorF:Gold_Diamond_Ring"]) {
+      const item = makeGear(id, "melvorD:Ring", { validSlots: ["melvorD:Ring", "melvorD:Passive"] });
+      baseline.combatCatalog!.equipment[id] = item;
+      baseline.combatCatalog!.ownedEquipmentIds.push(id);
+      snapshot.combatCatalog!.equipment[id] = item;
+      snapshot.combatCatalog!.ownedEquipmentIds.push(id);
+    }
+    if (progressionMode === "milestone") {
+      snapshot.combatCatalog!.ownedEquipmentIds = [weapon.id, topaz.id];
+      baseline.combatCatalog!.ownedEquipmentIds = [weapon.id, topaz.id];
+    }
+    const target = monster(snapshot);
+    const run = (snap: CompletionSnapshot) => evaluateBestMonsterFight({
+      snapshot: snap, monster: target, mods: emptySimModifiers(), progressionMode, forcedStyle: "melee",
+      levelOverrides: { "melvorD:Attack": 92, "melvorD:Strength": 92, "melvorD:Defence": 90,
+        "melvorD:Hitpoints": 95, "melvorD:Ranged": 92, "melvorD:Magic": 92, "melvorD:Prayer": 90,
+        "melvorD:Slayer": 1 },
+    });
+    const control = run(baseline);
+    const selected = run(snapshot);
+    expect(selected.isIdleSafe).toBe(true);
+    expect(selected.loadout.slots["melvorD:Ring"]?.id).toBe(ring.id);
+    expect(selected.secondsPerKill).toBeLessThan(control.secondsPerKill);
+  });
+
+  it("selects poison resistance in the passive slot when it saves food without slowing kills", () => {
+    const baseline = withGear([weapon, fighter, topaz, terran]);
+    const snapshot = withGear([weapon, fighter, topaz, terran, poisonGloves]);
+    baseline.combat.passiveSlotUnlocked = true;
+    snapshot.combat.passiveSlotUnlocked = true;
+    const target = monster(snapshot);
+    const control = best(baseline, target);
+    const selected = best(snapshot, target);
+    expect(control.loadout.slots["melvorD:Passive"]?.id).toBe(topaz.id);
+    expect(selected.loadout.slots["melvorD:Gloves"]?.id).toBe(terran.id);
+    expect(selected.loadout.slots["melvorD:Passive"]?.id).toBe(poisonGloves.id);
+    expect(selected.secondsPerKill).toBeCloseTo(control.secondsPerKill);
+    expect(selected.foodHpPerHour).toBeLessThan(control.foodHpPerHour);
+  });
+
+  it("evaluates unlocked burn spells against the ordinary best spell", () => {
+    const baseline = withGear([makeGear("melvorF:Cloudburst_Staff", "melvorD:Weapon", {
+      attackType: "magic", attackSpeedMs: 2600, magicAttackBonus: 40, magicDamageBonus: 25,
+      is2H: true, occupiesSlots: ["melvorD:Shield"],
+    })]);
+    const fixed = (id: string, damage: number) => coinSpecial({
+      id, attackCount: 1, attackIntervalMs: 50, cantMiss: false,
+      damageEntries: [{ kind: "Fixed", fixedValue: damage, minPct: 0, maxPct: damage, roll: false, character: "Attacker" }],
+    });
+    const frostbite = {
+      id: "melvorF:Frostbite", name: "Frostbite", level: 90, maxHit: 75, allowDamageModifiers: false,
+      specialAttack: fixed("melvorF:Frostbite", 75), runesPerCast: [],
+    };
+    const ignite = {
+      id: "melvorF:Ignite", name: "Ignite", level: 82, maxHit: 68, allowDamageModifiers: false,
+      requiresDungeonId: "melvorD:Volcanic_Cave", requiresDungeonCount: 100,
+      specialAttack: fixed("melvorF:Ignite", 68), runesPerCast: [],
+    };
+    baseline.combatCatalog!.spells = [frostbite, ignite];
+    const unlocked = {
+      ...baseline,
+      dungeons: { ...baseline.dungeons, "melvorD:Volcanic_Cave": {
+        id: "melvorD:Volcanic_Cave", name: "Volcanic Cave", completions: 100, monsterIds: [], isGatekeeper: false,
+      } },
+    };
+    const target = { ...monster(baseline), maxHitpoints: 20_000 };
+    const control = best(baseline, target, "magic");
+    const selected = best(unlocked, target, "magic");
+    expect(control.loadout.spell?.id).toBe(frostbite.id);
+    expect(selected.loadout.spell?.id).toBe(ignite.id);
+    expect(selected.secondsPerKill).toBeLessThan(control.secondsPerKill);
+  });
+
+  it("requires matching arrows when evaluating the Poisoned Shortbow", () => {
+    const crossbow = makeGear("melvorF:Dragon_Crossbow", "melvorD:Weapon", {
+      attackType: "ranged", attackSpeedMs: 3200, ammoTypeRequired: 1,
+      rangedAttackBonus: 65, rangedStrengthBonus: 102,
+    });
+    const bow = makeGear("melvorF:Poisoned_Shortbow", "melvorD:Weapon", {
+      attackType: "ranged", attackSpeedMs: 2600, ammoTypeRequired: 0, is2H: true,
+      occupiesSlots: ["melvorD:Shield"], rangedAttackBonus: 68, rangedStrengthBonus: 50,
+      specialAttacks: [coinSpecial({ id: "melvorF:PoisonedHit", attackCount: 1, cantMiss: false })],
+    });
+    const bolts = makeGear("melvorF:Topaz_Bolts", "melvorD:Quiver", { ammoType: 1, rangedStrengthBonus: 65 });
+    const arrows = makeGear("melvorD:Dragon_Arrows", "melvorD:Quiver", { ammoType: 0, rangedStrengthBonus: 60 });
+    const noArrows = withGear([crossbow, bolts, bow]);
+    const withArrows = withGear([crossbow, bolts, bow, arrows]);
+    const target = monster(noArrows);
+    const control = best(noArrows, target, "ranged");
+    const selected = best(withArrows, target, "ranged");
+    expect(control.loadout.slots["melvorD:Weapon"]?.id).toBe(crossbow.id);
+    expect(selected.loadout.slots["melvorD:Weapon"]?.id).toBe(bow.id);
+    expect(selected.loadout.slots["melvorD:Quiver"]?.id).toBe(arrows.id);
+    expect(selected.secondsPerKill).toBeLessThan(control.secondsPerKill);
   });
 });

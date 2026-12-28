@@ -14,6 +14,7 @@ Use this index to locate static Melvor Idle v1.3.1 game mechanics and data befor
 | Bleed attacks, gear and monster bleeds | [bleed.md](./bleed.md) | Damage groups, tick rounding, exclusivity, ignored effects, conditional gear, and probability estimates |
 | Controlled bleed observations | [bleed-observations.md](./bleed-observations.md) | Reproduction with a synthetic save, damage and resistance order, Shell gear and conflicting tooltips |
 | Burn and poison damage | [burn-and-poison.md](./burn-and-poison.md) | Damage and caps, player and monster sources, resistance, model assumptions |
+| Controlled Burn and Poison observations | [burn-and-poison-observations.md](./burn-and-poison-observations.md) | Dragon's trigger, tick rounding, cap order, and reapplication |
 | Conditional base-game combat gear | [conditional-gear.md](./conditional-gear.md) | HP, attack-style and damage-type conditions and how the estimator treats them |
 | GP from monster kills and dungeon clears | [combat-gp.md](./combat-gp.md) | Which fights pay GP, dungeon final-monster drops, combat GP and per-hit payouts, Slayer Coin payouts |
 | Township Tasks, item reserves, `Bank_Slot_Token` tasks, Casual Tasks | [township-tasks.md](./township-tasks.md) | Full-stack turn-in rule, `Bank_Slot_Token` tasks (`Elite`/`AoD`), item-demand reserve table, verified Casual Tasks |
