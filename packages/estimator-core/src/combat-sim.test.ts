@@ -986,7 +986,8 @@ describe("combat-sim", () => {
 
     it("charges Cyclone reflect to food only while the monster channels", () => {
       const { snapshot, monster, loadout, mods, special } = fixture("melee");
-      snapshot.numberMultiplier = 20;
+      const numberMultiplier = 20;
+      snapshot.numberMultiplier = numberMultiplier;
       snapshot.combat.passiveModifiers = { ...emptyPassive(), reflectDamagePct: 50 };
       const fight = (id: string, attackCount: number, attackSpeedMs = loadout.attackSpeedMs) =>
         evaluateDetailedMonsterFight({
@@ -997,7 +998,9 @@ describe("combat-sim", () => {
         });
       const incomingDps = (result: DetailedMonsterFightResult): number => {
         const activeSec = monster.maxHitpoints / result.playerDps;
-        return result.foodHpPerHour * (result.secondsPerKill / activeSec) / 3_600;
+        // Regeneration covers part of the reflected damage before food is consumed.
+        const foodPerKill = result.foodHpPerHour * result.secondsPerKill / 3_600;
+        return (foodPerKill + result.coinEvents.regenHealing * numberMultiplier) / activeSec;
       };
       const control = fight("melvorF:Plain", 5);
       const noChannel = fight("melvorF:Cyclone", 1);
@@ -1008,6 +1011,7 @@ describe("combat-sim", () => {
       expect(noChannel.foodHpPerHour).toBe(0);
       expect(noChannel.hitChance).toBe(control.hitChance);
       expect(cyclone.hitChance).toBeLessThan(control.hitChance);
+      expect(cyclone.foodHpPerHour).toBeGreaterThan(0);
       expect(incomingDps(cyclone)).toBeCloseTo(30 * 20 * (cyclone.hitChance / 2) * uptime, 8);
       const fast = fight("melvorF:Cyclone", 5, 500);
       expect(incomingDps(fast)).toBeCloseTo(30 * 20 * 0.5 * uptime, 8);
