@@ -1071,7 +1071,9 @@ describe("combat-sim", () => {
         const procWaitSec = 1 / ((chancePct / 100) * affected.hitChance / 2);
         const frostSec = 2 * 3;
         const frostUptime = frostSec / (frostSec + procWaitSec);
-        const burnDps = (maxHitpoints * 0.5 * 0.15 * (1 - netDr / 100)) / (2.5 + procWaitSec);
+        // Ten rounded ticks; a 2.5s Burn blocks only one attempt at a 2s attack interval.
+        const burnTick = Math.floor(maxHitpoints * 0.5 * 0.15 * (1 - netDr / 100) / 10);
+        const burnDps = 10 * burnTick / (2 + procWaitSec);
         const frostDps = (2 * Math.min(200, maxHitpoints * 0.5 * 0.03) * (1 - netDr / 100)) / (frostSec + procWaitSec);
         expect(
           (affected.coinEvents.enemyHits * affected.playerDps) /
@@ -2992,16 +2994,17 @@ describe("best-fight DOT candidates", () => {
       id, attackCount: 1, attackIntervalMs: 50, cantMiss: false,
       damageEntries: [{ kind: "Fixed", fixedValue: damage, minPct: 0, maxPct: damage, roll: false, character: "Attacker" }],
     });
-    const frostbite = {
-      id: "melvorF:Frostbite", name: "Frostbite", level: 90, maxHit: 75, allowDamageModifiers: false,
-      specialAttack: fixed("melvorF:Frostbite", 75), runesPerCast: [],
+    // Isolate Burn's value over direct damage; Frostbite would also introduce a stun.
+    const ordinary = {
+      id: "test:OrdinarySpell", name: "Ordinary spell", level: 90, maxHit: 75, allowDamageModifiers: false,
+      specialAttack: fixed("test:OrdinaryHit", 75), runesPerCast: [],
     };
     const ignite = {
       id: "melvorF:Ignite", name: "Ignite", level: 82, maxHit: 68, allowDamageModifiers: false,
       requiresDungeonId: "melvorD:Volcanic_Cave", requiresDungeonCount: 100,
       specialAttack: fixed("melvorF:Ignite", 68), runesPerCast: [],
     };
-    baseline.combatCatalog!.spells = [frostbite, ignite];
+    baseline.combatCatalog!.spells = [ordinary, ignite];
     const unlocked = {
       ...baseline,
       dungeons: { ...baseline.dungeons, "melvorD:Volcanic_Cave": {
@@ -3011,7 +3014,7 @@ describe("best-fight DOT candidates", () => {
     const target = { ...monster(baseline), maxHitpoints: 20_000 };
     const control = best(baseline, target, "magic");
     const selected = best(unlocked, target, "magic");
-    expect(control.loadout.spell?.id).toBe(frostbite.id);
+    expect(control.loadout.spell?.id).toBe(ordinary.id);
     expect(selected.loadout.spell?.id).toBe(ignite.id);
     expect(selected.secondsPerKill).toBeLessThan(control.secondsPerKill);
   });
