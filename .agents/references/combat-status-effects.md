@@ -63,4 +63,11 @@ Slows are listed above. All of these last the rest of the fight once applied.
 - Combos and the two monster debuffs that stack are taken at half their cap.
 - Hit-dependent rates use the fight's values before status effects, then apply the changes once.
 
+## Not modelled
+
+- Monster self-healing from the `IntotheMist1` and `MistWalk1` regeneration effects.
+- `Cyclone`'s flat reflect damage (30 per hit taken).
+- `IntotheMist0`'s stacking resistance.
+- The Burn and Frostburn thirds of the `Burning_Madness_Ring` and `Shield_Of_Magic_Power` tables.
+
 Source: wiki `Module:GameData/data`, `data2`, `data3` (combat effect definitions, templates and attacks), `Combat/Boosts`.
