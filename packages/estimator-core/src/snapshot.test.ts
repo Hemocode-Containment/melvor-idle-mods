@@ -6,6 +6,42 @@ import {
 } from "./snapshot.ts";
 
 describe("snapshot", () => {
+  it("captures Frostburn as damage over time rather than a stun", () => {
+    const frostburnAttack = {
+      attack: {
+        id: "melvorD:Frostburn",
+        defaultChance: 30,
+        attackCount: 1,
+        attackInterval: 50,
+        cantMiss: false,
+        lifesteal: 0,
+        onhitEffects: [{ effectID: "melvorD:Frostburn" }],
+        damage: [{ damageType: "Normal", amplitude: 100 }],
+      },
+    };
+    const snap = captureCompletionSnapshot({
+      items: {
+        equipment: {
+          allObjects: [
+            {
+              id: "melvorF:FrozenMammoth",
+              namespace: "melvorF",
+              name: "Frozen Mammoth",
+              validSlots: [{ id: "melvorD:Weapon" }],
+              equipmentStats: [],
+              specialAttacks: [frostburnAttack],
+            },
+          ],
+        },
+      },
+    } as unknown as Game);
+    // Stun-like effects are recorded with their chance; Frostburn must not be one of them.
+    expect(snap.combatCatalog?.equipment["melvorF:FrozenMammoth"]?.specialAttacks?.[0]).toMatchObject({
+      stunChance: 0,
+      chance: 30,
+    });
+  });
+
   it("asks the live game for realm-scoped skill modifiers", () => {
     class ModifierQuery {
       constructor(public scope: { realm?: unknown }) {}

@@ -858,6 +858,87 @@ describe("combat-sim", () => {
     });
   });
 
+  it("models stuns, slows, monster self-buffs and their debuffs on you", () => {
+    const snap = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    // Aeris's own specials are replaced below, so its captured summary of them must go too.
+    const monster = {
+      ...snap.monsters["melvorF:Aeris"]!,
+      maxHitpoints: 100_000,
+      specialAttacks: undefined,
+      specialSummary: undefined,
+    };
+    const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const weapon = base.slots["melvorD:Weapon"]!;
+    // Each special is a normal-damage attack, so only its status effect differs between fights.
+    const spec = (id: string, chance = 50) => ({
+      id,
+      chance,
+      attackCount: 1,
+      attackIntervalMs: 0,
+      cantMiss: true,
+      lifestealPct: 0,
+      isDragonbreath: false,
+      stunChance: 0,
+      stunTurns: 0,
+      healPct: 0,
+      damageEntries: [{ kind: "MaxHit", minPct: 100, maxPct: 100, fixedValue: 0, roll: true, character: "Attacker" }],
+    });
+    const fight = (yourAttack?: string, monsterAttack?: string) =>
+      evaluateDetailedMonsterFight({
+        snapshot: snap,
+        monster: { ...monster, specialAttacks: monsterAttack ? [spec(monsterAttack)] : undefined },
+        loadout: {
+          ...base,
+          slots: { ...base.slots, "melvorD:Weapon": { ...weapon, specialAttacks: yourAttack ? [spec(yourAttack)] : undefined } },
+          lifestealPct: 0,
+        },
+        mods,
+      });
+
+    // Both sides fight with a plain 50% special, so only the added effect differs.
+    const plain = fight("melvorD:Plain");
+    // Stun and Slow both keep the monster from attacking as often, so each costs you less food.
+    expect(fight("melvorF:IcePrison").foodHpPerHour).toBeLessThan(plain.foodHpPerHour);
+    expect(fight("melvorF:FrozenWind").foodHpPerHour).toBeLessThan(plain.foodHpPerHour);
+    // A stunned monster cannot evade, so more of your attacks land.
+    expect(fight("melvorF:IcePrison").secondsPerKill).toBeLessThan(fight("melvorF:FrozenWind").secondsPerKill);
+    // Hunter Expertise makes the monster faster and more accurate; Crushing Claws lowers your defence.
+    expect(fight(undefined, "melvorF:HunterExpertise").foodHpPerHour).toBeGreaterThan(plain.foodHpPerHour);
+    expect(fight(undefined, "melvorF:CrushingClaws").foodHpPerHour).toBeGreaterThan(plain.foodHpPerHour);
+    // A slow on you costs food without changing the monster.
+    expect(fight(undefined, "melvorF:CrushingClaws").secondsPerKill).toBeGreaterThan(plain.secondsPerKill);
+  });
+
+  it("treats Frostburn as damage over time, not a stun", () => {
+    const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:Aeris"]!;
+    const live = { ...monster, maxHitpoints: 100_000, specialAttacks: undefined, specialSummary: undefined } as typeof monster;
+    const spec = {
+      id: "melvorD:Frostburn",
+      chance: 100,
+      attackCount: 1,
+      attackIntervalMs: 0,
+      cantMiss: true,
+      lifestealPct: 0,
+      isDragonbreath: false,
+      stunChance: 0,
+      stunTurns: 0,
+      healPct: 0,
+      damageEntries: [],
+    };
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const fight = (attackId: string) =>
+      evaluateDetailedMonsterFight({
+        snapshot: snap,
+        monster: { ...live, specialAttacks: [{ ...spec, id: attackId }] },
+        loadout: { ...base, lifestealPct: 0 },
+        mods,
+      });
+    expect(fight("melvorD:Frostburn").foodHpPerHour).toBeGreaterThan(fight("melvorD:Plain").foodHpPerHour);
+  });
+
   it("models burn and poison on both sides", () => {
     const snap = makeCombatSnapshot();
     const mods = emptySimModifiers();

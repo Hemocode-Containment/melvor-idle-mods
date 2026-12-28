@@ -137,11 +137,14 @@ export const DOTS = {
 
 export type DotKind = keyof typeof DOTS;
 
+/** Frostburn damages and slows its target for two of the target's turns. */
+export const FROSTBURN = { turns: 2, maxHpPct: 3, cap: 200, slowPct: 10 };
+
 /**
- * Percent chance per landed strike that a base-game attack applies Burn or Poison. Every strike of a
- * multi-hit attack rolls (`data3` `attacks`).
+ * Percent chance per landed strike that a base-game attack applies Burn, Poison or Frostburn.
+ * Every strike of a multi-hit attack can roll Burn or Poison (`data3` `attacks`).
  */
-export const DOT_ATTACKS: Record<string, { burn?: number; poison?: number }> = {
+export const DOT_ATTACKS: Record<string, { burn?: number; poison?: number; frostburn?: number }> = {
   // The Golbin Raid crate equipment is excluded from the normal completion catalog.
   "melvorF:PoisonedHit": { poison: 20 },
   // Spells.
@@ -164,6 +167,170 @@ export const DOT_ATTACKS: Record<string, { burn?: number; poison?: number }> = {
   "melvorF:NoxiousPowder": { poison: 100 },
   "melvorF:ToxicNeedles": { poison: 20 },
   "melvorF:CursedTether": { poison: 100 },
+  "melvorD:Frostburn": { frostburn: 100 },
+  "melvorF:CursedFrostShards": { frostburn: 100 },
+  "melvorF:ElementalImpactFrostburn": { frostburn: 100 },
+};
+
+/** A stat change an attack applies. Percent values unless noted; `*Flat` values are rating points. */
+export interface AppliedEffect {
+  /** Who it lands on: `self` is the attacker, `target` the one hit. */
+  on: "self" | "target";
+  /** It lasts this many turns of the one it lands on. */
+  turns: number;
+  attackIntervalPct?: number;
+  accuracyPct?: number;
+  evasionPct?: number;
+  meleeEvasionPct?: number;
+  rangedEvasionPct?: number;
+  magicEvasionPct?: number;
+  damageReductionPct?: number;
+  maxHitPct?: number;
+  accuracyFlat?: number;
+  /** Builds one stack per landed hit, up to `stacks`; values are per stack. */
+  stacks?: number;
+}
+
+/**
+ * Stats that base-game monster attacks apply, by attack id (wiki attack definitions). Stun, Freeze, Sleep,
+ * Burn, Poison and Bleed are modelled separately.
+ */
+export const MONSTER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
+  Agility: [{ on: "self", turns: 2, attackIntervalPct: -20 }],
+  BoneCrush: [{ on: "self", turns: 2, attackIntervalPct: -10, accuracyPct: 10 }],
+  BurningTrail: [{ on: "self", turns: 5, evasionPct: 40 }],
+  Burrow: [{ on: "self", turns: 2, evasionPct: 50 }],
+  StoneWall: [{ on: "self", turns: 2, damageReductionPct: 20 }],
+  Cyclone: [{ on: "self", turns: 0, evasionPct: 10 }],
+  Elusiveness: [{ on: "self", turns: 2, evasionPct: 30, attackIntervalPct: -30, damageReductionPct: 30 }],
+  Fleetness: [{ on: "self", turns: 0, attackIntervalPct: -10 }],
+  HunterExpertise: [{ on: "self", turns: 3, attackIntervalPct: -40 }],
+  MistWalk: [{ on: "self", turns: 5, evasionPct: 30 }],
+  RapidFire: [{ on: "self", turns: 3, attackIntervalPct: -10 }],
+  CrushingClaws: [{ on: "target", turns: 2, meleeEvasionPct: -30 }],
+  CurseofFear: [{ on: "target", turns: 2, magicEvasionPct: -30 }],
+  CurseoftheDeep: [{ on: "target", turns: 2, magicEvasionPct: -60 }],
+  FragileMind: [
+    { on: "target", turns: 3, accuracyPct: -30, evasionPct: -30, damageReductionPct: -30 },
+  ],
+  SpikedTailWhip: [{ on: "target", turns: 3, damageReductionPct: -10 }],
+  // Stack for the rest of the fight: taken at ten and five stacks.
+  Affliction: [{ on: "target", turns: 0, stacks: 10, maxHitPct: -1 }],
+  ShadowBurst: [{ on: "target", turns: 0, stacks: 5, accuracyFlat: -1 }],
+};
+
+/** Monster attacks that slow you: magnitude in percent, and turns of your attacks it lasts. */
+export const MONSTER_SLOWS: Record<string, { magnitude: number; turns: number }> = {
+  Winterland: { magnitude: 20, turns: 3 },
+  GraspingRoots: { magnitude: 33, turns: 2 },
+};
+
+/**
+ * Stats that base-game weapon specials and spells apply, by attack id (wiki attack definitions).
+ */
+export const PLAYER_ATTACK_EFFECTS: Record<string, AppliedEffect[]> = {
+  ImpairingShot: [{ on: "target", turns: 0, rangedEvasionPct: -30 }],
+  Quicksand: [{ on: "target", turns: 0, meleeEvasionPct: -10 }],
+  Sandblast: [{ on: "target", turns: 0, accuracyPct: -10 }],
+  TidalWave: [{ on: "target", turns: 0, meleeEvasionPct: -30 }],
+  OceanSong: [{ on: "target", turns: 0, magicEvasionPct: -30 }],
+  Shockwave: [{ on: "target", turns: 0, rangedEvasionPct: -30 }],
+  SwiftAttack: [{ on: "self", turns: 2, evasionPct: 15 }],
+  // Combos build a stack per landed hit and lose it on a miss; taken near their cap.
+  OnTheHunt: [{ on: "self", turns: 0, stacks: 2, attackIntervalPct: 0 }],
+  Onslaught: [{ on: "self", turns: 0, stacks: 3 }],
+  Flurry: [{ on: "self", turns: 0, stacks: 3, maxHitPct: 20 }],
+  BarragePlayer: [{ on: "self", turns: 0, stacks: 3 }],
+};
+
+/** Per-stack changes of the combos above (flat values are rating points or milliseconds). */
+export const COMBO_STACK: Record<string, { attackIntervalMs?: number; accuracyPct?: number; maxHitPct?: number }> = {
+  OnTheHunt: { attackIntervalMs: -100 },
+  Onslaught: { attackIntervalMs: -200, accuracyPct: -3, maxHitPct: -3 },
+  Flurry: { maxHitPct: 20 },
+  BarragePlayer: { attackIntervalMs: -150, accuracyPct: -10, maxHitPct: -2 },
+};
+
+export interface StunOrSlow {
+  chance: number;
+  turns: number;
+  kind: "stun" | "slow";
+  magnitude?: number;
+  meleeOnly?: boolean;
+  magicOnly?: boolean;
+  /** Applies when the monster hits you, rather than when you hit it. */
+  whenHit?: boolean;
+}
+
+/** An attack's entries in the table below: most attacks have one. */
+export const entriesOf = (entry: StunOrSlow | StunOrSlow[] | undefined): StunOrSlow[] =>
+  Array.isArray(entry) ? entry : entry ? [entry] : [];
+
+/**
+ * Your attacks and gear that stun or slow the monster. Stun, Freeze and Sleep share one slot, each lasts
+ * `turns` of the monster's attacks, and a stunned monster cannot attack or evade and takes +30% damage.
+ */
+export const PLAYER_STUNS_AND_SLOWS: Record<string, StunOrSlow | StunOrSlow[]> = {
+  PebbleShot: { chance: 5, turns: 1, kind: "stun" },
+  IcePrison: { chance: 100, turns: 2, kind: "stun" },
+  DrowsySpores: { chance: 100, turns: 1, kind: "stun" },
+  Shockwave: { chance: 100, turns: 1, kind: "stun" },
+  Gust: { chance: 10, turns: 1, kind: "stun" },
+  Frostbite: { chance: 30, turns: 2, kind: "stun" },
+  FrozenWind: { chance: 100, turns: 3, kind: "slow", magnitude: 30 },
+  FrozenShot: { chance: 100, turns: 3, kind: "slow", magnitude: 10 },
+  FreezeRay: { chance: 100, turns: 2, kind: "slow", magnitude: 15 },
+  IcicleVolley: { chance: 100, turns: 3, kind: "slow", magnitude: 20 },
+  Quake: { chance: 100, turns: 1, kind: "slow", magnitude: 50 },
+  // Nature's Call: 15% split between Stun (1 turn) and Slow (15%, 2 turns). Nature's Wrath: 25% split four
+  // ways between Freeze, Burn, Frostburn and Sleep, so 6.25% to stun.
+  NaturesCall: [
+    { chance: 7.5, turns: 1, kind: "stun" },
+    { chance: 7.5, turns: 2, kind: "slow", magnitude: 15 },
+  ],
+  NaturesWrath: { chance: 6.25, turns: 1, kind: "stun" },
+  "melvorF:Shield_Of_Melee_Power": { chance: 10, turns: 1, kind: "stun", meleeOnly: true },
+  // Each is a third of the table's 10% and 20%; the other thirds are Burn and Frostburn.
+  "melvorF:Shield_Of_Magic_Power": { chance: 10 / 3, turns: 2, kind: "stun", magicOnly: true },
+  "melvorF:Burning_Madness_Ring": { chance: 20 / 3, turns: 2, kind: "stun", magicOnly: true },
+  "melvorF:Relentless_Fury_Ring": { chance: 15, turns: 1, kind: "stun", meleeOnly: true },
+  // Stuns the monster when it hits you for more than 30% of your maximum HP.
+  "melvorF:Fighter_Amulet": { chance: 100, turns: 2, kind: "stun", meleeOnly: true, whenHit: true },
+  "melvorF:Hinder_Potion_I": { chance: 100, turns: 2, kind: "slow", magnitude: 5 },
+  "melvorF:Hinder_Potion_II": { chance: 100, turns: 2, kind: "slow", magnitude: 10 },
+  "melvorF:Hinder_Potion_III": { chance: 100, turns: 2, kind: "slow", magnitude: 15 },
+  "melvorF:Hinder_Potion_IV": { chance: 100, turns: 2, kind: "slow", magnitude: 20 },
+};
+
+/** Rend's bonus to you while the monster bleeds. */
+export const REND_SELF_BUFF = { maxHitPct: 20, attackIntervalPct: -20, accuracyPct: 20 };
+
+/** Effects of base-game gear, potions and scrolls on the monster, by item id; percentages unless noted. */
+export const GEAR_EFFECTS: Record<
+  string,
+  {
+    /** Always active while worn. */
+    enemyDrPct?: number;
+    /** Evasion the monster loses against your style, in rating points. */
+    enemyEvasionFlat?: number;
+    /** Only while on a Slayer task. */
+    onTaskOnly?: boolean;
+    enemyAccuracyPct?: number;
+    /** Stacks gained per landed hit, up to five. */
+    stackPerHit?: { accuracyPct?: number; evasionPct?: number; maxHitPct?: number };
+  }
+> = {
+  "melvorF:Shield_Of_Melee_Power": { enemyDrPct: -5 },
+  "melvorF:Shield_Of_Ranged_Power": { enemyDrPct: -5 },
+  "melvorF:Shield_Of_Magic_Power": { enemyDrPct: -5 },
+  "melvorF:Ring_Of_Power": { enemyDrPct: -5 },
+  "melvorF:Melee_Hinder_Scroll": { enemyEvasionFlat: 10 },
+  "melvorF:Ranged_Hinder_Scroll": { enemyEvasionFlat: 10 },
+  "melvorF:Magic_Hinder_Scroll": { enemyEvasionFlat: 10 },
+  "melvorF:Slayer_Binding_Scroll": { enemyAccuracyPct: -10, onTaskOnly: true },
+  "melvorF:Undead_Enhancement_Superior": { stackPerHit: { accuracyPct: 4 } },
+  "melvorF:Magic_Enhancement_Superior": { stackPerHit: { evasionPct: 4 } },
+  "melvorF:Gods_Enhancement_Superior": { stackPerHit: { maxHitPct: 4 } },
 };
 
 /** Base-game gear and Combat potions that apply or resist Burn and Poison (percentages). */

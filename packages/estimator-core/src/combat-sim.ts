@@ -17,8 +17,17 @@ import {
   SAVAGE_SPIKE_BLEEDING_BONUS,
   DOTS,
   DOT_ATTACKS,
+  FROSTBURN,
   DOT_GEAR,
+  MONSTER_ATTACK_EFFECTS,
+  MONSTER_SLOWS,
+  PLAYER_ATTACK_EFFECTS,
+  PLAYER_STUNS_AND_SLOWS,
+  GEAR_EFFECTS,
+  COMBO_STACK,
+  entriesOf,
   computeHitChance,
+  type AppliedEffect,
   effectivePreservationRatio,
   meanMonsterDropGp,
   xpForLevel,
@@ -1453,17 +1462,132 @@ export function evaluateDetailedMonsterFight(params: {
       Math.max(1, calcStdMaxHit(rangedLvl, baseRangedStr, numberMultiplier));
   }
 
+  // --- Status effects -------------------------------------------------------------------------------
+  // Each effect is averaged over the share of the fight it is active. A non-stacking effect lasts `turns`
+  // turns of the one it lands on, then waits for the next application: uptime = d / (d + 1 / rate). Rates use
+  // the fight's values before status effects, and the multipliers are applied once afterwards.
+  const shortId = (id: string | undefined): string => id?.split(":").pop() ?? "";
+  // Ancient Magicks spells with a special replace normal weapon attacks.
+  const activePlayerSpecs =
+    loadout.style === "magic" && loadout.spell?.specialAttack
+      ? [loadout.spell.specialAttack]
+      : Object.values(loadout.slots).flatMap((slot) => slot.specialAttacks ?? []);
+  const gear = Object.values(loadout.slots);
+  // The virtual builder's Damage Reduction or Diamond Luck potion replaces the saved potion.
+  const potion = loadout.potionChargesPerHour ? undefined : snapshot.activePotions?.["melvorD:Combat"];
+  const potionId = potion && potion.charges > 0 ? potion.itemId : "";
+  const wornIds = [...gear.map((item) => item.id), potionId];
+  const styleOk = (e: { meleeOnly?: boolean; magicOnly?: boolean }): boolean =>
+    !(e.meleeOnly && loadout.style !== "melee") && !(e.magicOnly && loadout.style !== "magic");
+  const styleEvasion = (e: AppliedEffect): number | undefined =>
+    loadout.style === "melee" ? e.meleeEvasionPct : loadout.style === "ranged" ? e.rangedEvasionPct : e.magicEvasionPct;
+  const effectUptime = (turns: number, turnSec: number, procsPerSec: number): number => {
+    const duration = turns * turnSec;
+    return duration > 0 && procsPerSec > 0 ? Math.min(1, duration / (duration + 1 / procsPerSec)) : 0;
+  };
+  const monsterTurnSec = Math.max(0.25, monster.attackIntervalMs / 1000);
+  const playerTurnSec = Math.max(0.25, (loadout.attackSpeedMs * areaIntMult) / 1000);
+  const specChance = (attackId: string): number =>
+    activePlayerSpecs.reduce((sum, spec) => (shortId(spec.id) === attackId ? sum + spec.chance / 100 : sum), 0);
+  const yourAttackEffects = activePlayerSpecs.flatMap((spec) =>
+    (PLAYER_ATTACK_EFFECTS[shortId(spec.id)] ?? []).map((e) => ({ e, chance: spec.chance / 100 }))
+  );
+  const monsterAttackEffects = (monster.specialAttacks ?? []).flatMap((sp) =>
+    (MONSTER_ATTACK_EFFECTS[shortId(sp.id)] ?? []).map((e) => ({ e, chance: sp.chance / 100 }))
+  );
+  const wornStunsAndSlows = wornIds.flatMap((id) => entriesOf(PLAYER_STUNS_AND_SLOWS[id]).filter(styleOk));
+  // Weighted sum of what a list of effects changes: stacking ones at their average stacks.
+  const weighted = (
+    effects: Array<{ e: AppliedEffect; chance: number }>,
+    on: "self" | "target",
+    turnSec: number,
+    rate: (chance: number) => number,
+    pick: (e: AppliedEffect) => number | undefined
+  ): number =>
+    effects.reduce((sum, { e, chance }) => {
+      const value = e.on === on ? pick(e) : undefined;
+      if (value === undefined) return sum;
+      return sum + (e.stacks ? e.stacks * value : effectUptime(e.turns, turnSec, rate(chance)) * value);
+    }, 0);
+  const basePlayerTurnRate = 1 / playerTurnSec;
+  const yourStuns = [
+    ...wornStunsAndSlows.filter((e) => e.kind === "stun"),
+    ...Object.keys(PLAYER_STUNS_AND_SLOWS).flatMap((id) =>
+      entriesOf(PLAYER_STUNS_AND_SLOWS[id])
+        .filter((e) => e.kind === "stun" && specChance(id) > 0)
+        .map((e) => ({ ...e, chance: e.chance * specChance(id) }))
+    ),
+  ];
+  const yourSlows = [
+    ...wornStunsAndSlows.filter((e) => e.kind === "slow"),
+    ...Object.keys(PLAYER_STUNS_AND_SLOWS).flatMap((id) =>
+      entriesOf(PLAYER_STUNS_AND_SLOWS[id])
+        .filter((e) => e.kind === "slow" && specChance(id) > 0)
+        .map((e) => ({ ...e, chance: e.chance * specChance(id) }))
+    ),
+  ];
+  // Combos build one stack per landed hit up to their cap and lose it on a miss; taken at half the cap.
+  const combos = activePlayerSpecs.flatMap((spec) => {
+    const perStack = COMBO_STACK[shortId(spec.id)];
+    const definition = PLAYER_ATTACK_EFFECTS[shortId(spec.id)]?.[0];
+    return perStack && definition ? [{ perStack, avgStacks: (definition.stacks ?? 0) / 2 }] : [];
+  });
+  const comboAvg = (pick: (perStack: (typeof combos)[number]["perStack"]) => number): number =>
+    combos.reduce((sum, c) => sum + c.avgStacks * pick(c.perStack), 0);
+  const gearSum = (pick: (g: NonNullable<(typeof GEAR_EFFECTS)[string]>) => number | undefined): number =>
+    wornIds.reduce((sum, id) => {
+      const g = GEAR_EFFECTS[id];
+      return g && (!g.onTaskOnly || onSlayerTask) ? sum + (pick(g) ?? 0) : sum;
+    }, 0);
+
   // Curses lower the MONSTER's evasion against the player's style.
-  const targetEvasion =
+  const targetEvasion = Math.max(
+    1,
     (loadout.style === "melee"
       ? monster.evasionMelee
       : loadout.style === "ranged"
         ? monster.evasionRanged
         : monster.evasionMagic) *
-    Math.max(0, 1 - (loadout.curseEvasionReductionPct ?? 0) / 100);
+      Math.max(0, 1 - (loadout.curseEvasionReductionPct ?? 0) / 100) -
+      gearSum((g) => g.enemyEvasionFlat)
+  );
   const rawHitChance = computeHitChance(effPlayerAcc, targetEvasion);
   // Diamond Luck Potion rolls hit chance twice and takes the better outcome.
-  const hitChance = loadout.diamondLuckActive ? 1 - (1 - rawHitChance) * (1 - rawHitChance) : rawHitChance;
+  const baseHitChance = loadout.diamondLuckActive ? 1 - (1 - rawHitChance) * (1 - rawHitChance) : rawHitChance;
+  // Your specials' changes to the monster and to you, by how often you land them.
+  const landedRate = (chance: number): number => chance * baseHitChance * basePlayerTurnRate;
+  const monsterAccuracyDebuff = weighted(yourAttackEffects, "target", monsterTurnSec, landedRate, (e) => e.accuracyPct);
+  const monsterEvasionDebuff = weighted(yourAttackEffects, "target", monsterTurnSec, landedRate, styleEvasion);
+  const monsterDrDebuff =
+    weighted(yourAttackEffects, "target", monsterTurnSec, landedRate, (e) => e.damageReductionPct) - gearSum((g) => g.enemyDrPct);
+  const yourAccuracyBuff = weighted(yourAttackEffects, "self", playerTurnSec, landedRate, (e) => e.accuracyPct);
+  const yourEvasionBuff = weighted(yourAttackEffects, "self", playerTurnSec, landedRate, (e) => e.evasionPct);
+  // Stun, Freeze and Sleep share one slot on the monster: it cannot attack or evade, and takes +30% damage.
+  const monsterHitRateBase = computeHitChance(monster.accuracy, loadout.evasionMelee) / monsterTurnSec;
+  const monsterStunPerSec =
+    baseHitChance * basePlayerTurnRate * yourStuns.filter((e) => !e.whenHit).reduce((sum, e) => sum + e.chance / 100, 0) +
+    (yourStuns.some((e) => e.whenHit) ? monsterHitRateBase : 0);
+  const monsterStunUptime =
+    yourStuns.length > 0 ? effectUptime(Math.max(...yourStuns.map((e) => e.turns)), monsterTurnSec, monsterStunPerSec) : 0;
+  // Accuracy and max hit the monster's attacks take from you (non-stacking ones by uptime).
+  const monsterProcRate = (chance: number): number =>
+    (chance * computeHitChance(monster.accuracy, loadout.evasionMelee)) / monsterTurnSec;
+  const yourAccuracyDebuff = weighted(monsterAttackEffects, "target", playerTurnSec, monsterProcRate, (e) => e.accuracyPct);
+  const yourMaxHitDebuff = weighted(monsterAttackEffects, "target", playerTurnSec, monsterProcRate, (e) => e.maxHitPct);
+  const playerAccuracyMult = Math.max(
+    0.1,
+    1 + (yourAccuracyBuff + comboAvg((c) => c.accuracyPct ?? 0) - yourAccuracyDebuff) / 100
+  );
+  const playerMaxHitMult = Math.max(0.1, 1 - yourMaxHitDebuff / 100);
+  const playerEvasionMult = Math.max(0.1, 1 + yourEvasionBuff / 100);
+  const hitChance = Math.min(
+    1,
+    baseHitChance * playerAccuracyMult * Math.max(0.1, 1 + monsterEvasionDebuff / 100) + monsterStunUptime * (1 - baseHitChance)
+  );
+  const monsterSlowPct = yourSlows.reduce(
+    (sum, e) => sum + effectUptime(e.turns, monsterTurnSec, baseHitChance * basePlayerTurnRate * (e.chance / 100)) * (e.magnitude ?? 0),
+    0
+  );
   const triMult = resolveTriangleDamage(snapshot, loadout.style, monster.attackType);
 
   const slayerAreaBonus = monster.inSlayerArea ? loadout.damageToMonstersInAreaPct : 0;
@@ -1471,15 +1595,16 @@ export function evaluateDetailedMonsterFight(params: {
   const bossBonus = monster.isBoss ? (loadout.damageDealtToBossesPct ?? 0) : 0;
   const dmgDealtMult = Math.max(0.1, 1 + (loadout.damageDealtPct ?? 0) / 100);
   const curseMult = 1 + Math.max(0, loadout.curseDamageTakenPct ?? 0) / 100;
-  const rawAvg = (loadout.minHit + loadout.maxHit * stormsnapMaxHitScale) / 2;
-  const monsterDr = Math.max(0, Math.min(95, monster.damageReductionPct));
+  const rawAvg =
+    (loadout.minHit + loadout.maxHit * (1 + comboAvg((c) => c.maxHitPct ?? 0) / 100) * playerMaxHitMult * stormsnapMaxHitScale) / 2;
+  const monsterDr = Math.max(0, Math.min(95, monster.damageReductionPct - monsterDrDebuff));
   const monsterResistance = 1 - monsterDr / 100;
   const outgoingScale = triMult * dmgDealtMult * curseMult * (1 + (slayerAreaBonus + slayerTaskBonus + bossBonus) / 100);
   const dmgScale = outgoingScale * monsterResistance;
-  const afterMods = rawAvg * dmgScale;
+  const afterMods = rawAvg * dmgScale * (1 + 0.3 * monsterStunUptime);
   const baseMaxAfterMods = loadout.maxHit * stormsnapMaxHitScale * dmgScale;
 
-  const playerAtkSec = Math.max(0.25, (loadout.attackSpeedMs * areaIntMult) / 1000);
+  const playerAtkSec = Math.max(0.25, playerTurnSec + comboAvg((c) => c.attackIntervalMs ?? 0) / 1000);
   let effectiveAvgDamagePerHit: number;
   let effectiveCycleSec = playerAtkSec;
   let hitsPerCycle = hitChance;
@@ -1494,10 +1619,7 @@ export function evaluateDetailedMonsterFight(params: {
   const weaponBleed = { chance: 0, weightedTick: 0 };
   const ringBleed = { chance: 0, weightedTick: 0 };
   const canBleed = !ignoresDot(monster, "melvorD:BleedDOT");
-  const gear = Object.values(loadout.slots);
-  // The virtual builder's Damage Reduction or Diamond Luck potion replaces the saved potion.
-  const potion = loadout.potionChargesPerHour ? undefined : snapshot.activePotions?.["melvorD:Combat"];
-  const potionDot = potion && potion.charges > 0 ? DOT_GEAR[potion.itemId] : undefined;
+  const potionDot = DOT_GEAR[potionId];
   const gearDot = (pick: (effect: NonNullable<typeof potionDot>) => number | undefined): number => {
     let total = potionDot ? pick(potionDot) ?? 0 : 0;
     for (const item of gear) {
@@ -1519,10 +1641,6 @@ export function evaluateDetailedMonsterFight(params: {
   let rendChance = 0;
   const attackDot = { burn: 0, poison: 0 };
   let poisonedHitExtraPerCycle = 0;
-  const activePlayerSpecs =
-    loadout.style === "magic" && loadout.spell?.specialAttack
-      ? [loadout.spell.specialAttack]
-      : gear.flatMap((s) => s.specialAttacks ?? []);
 
   if (activePlayerSpecs.length > 0) {
     let totalSpecProb = 0;
@@ -1658,9 +1776,20 @@ export function evaluateDetailedMonsterFight(params: {
   const areaEvPct = area ? mitigate(area.evasionPct) : 0;
   const areaMagEvPct =
     area && loadout.style !== "magic" ? mitigate(area.magicEvasionIfNotMagicPct) : 0;
-  const evMultMelee = Math.max(0.25, 1 + areaEvPct / 100);
-  const evMultRanged = Math.max(0.25, 1 + areaEvPct / 100);
-  const evMultMagic = Math.max(0.25, 1 + (areaEvPct + areaMagEvPct) / 100);
+  // Debuffs the monster's attacks put on you: lower evasion, and a slower attack (applied to your turn below).
+  const yourEvasionDebuff = weighted(monsterAttackEffects, "target", playerTurnSec, monsterProcRate, (e) =>
+    e.evasionPct !== undefined ? e.evasionPct : styleEvasion(e)
+  );
+  const playerSlowPct = (monster.specialAttacks ?? []).reduce((sum, sp) => {
+    const slow = MONSTER_SLOWS[shortId(sp.id)];
+    return slow ? sum + effectUptime(slow.turns, playerTurnSec, monsterProcRate(sp.chance / 100)) * slow.magnitude : sum;
+  }, 0);
+  const evMultMelee = Math.max(0.25, (1 + areaEvPct / 100) * playerEvasionMult * Math.max(0.1, 1 + yourEvasionDebuff / 100));
+  const evMultRanged = Math.max(0.25, (1 + areaEvPct / 100) * playerEvasionMult * Math.max(0.1, 1 + yourEvasionDebuff / 100));
+  const evMultMagic = Math.max(
+    0.25,
+    (1 + (areaEvPct + areaMagEvPct) / 100) * playerEvasionMult * Math.max(0.1, 1 + yourEvasionDebuff / 100)
+  );
   const playerEvForMonster =
     monster.attackType === "melee"
       ? loadout.evasionMelee * evMultMelee
@@ -1681,7 +1810,15 @@ export function evaluateDetailedMonsterFight(params: {
     loadout.protectFromStyle === monster.attackType
       ? Math.max(0, 1 - (loadout.protectChancePct ?? 85) / 100)
       : 1;
-  const monsterHitChance = baseMonsterHitChance * protectMitigation;
+  // The monster's self-buffs (accuracy, attack speed, damage reduction), and the stun it is under.
+  const monsterSelf = (pick: (e: AppliedEffect) => number | undefined): number =>
+    weighted(monsterAttackEffects, "self", monsterTurnSec, (chance) => chance / monsterTurnSec, pick);
+  const monsterSelfAttackSpeed = monsterSelf((e) => e.attackIntervalPct);
+  const monsterSelfAccuracy = monsterSelf((e) => e.accuracyPct);
+  const monsterHitChance =
+    protectMitigation *
+    computeHitChance(monsterAccuracy * Math.max(0.1, 1 + (monsterSelfAccuracy - monsterAccuracyDebuff) / 100), playerEvForMonster) *
+    (1 - monsterStunUptime);
 
   const mSpecs = monster.specialAttacks;
   let specSkipRatio = monster.specialSummary?.playerSkipRatio ?? 0;
@@ -1703,7 +1840,9 @@ export function evaluateDetailedMonsterFight(params: {
   const reflectChance = canBleed ? shellRingChance : 0;
   const shellSet = shellRingChance > 0 && gear.some((it) => it.id === "melvorF:Spiked_Shell_Gloves");
   const bleedingFactor = shellSet ? 1 - matchupDr(5) / 100 : incomingFactor;
-  const bleedingHitChance = shellSet ? computeHitChance(monsterAccuracy, playerEvForMonster * 1.3) * protectMitigation : monsterHitChance;
+  const bleedingHitChance = shellSet
+    ? computeHitChance(monsterAccuracy * Math.max(0.1, 1 + (monsterSelfAccuracy - monsterAccuracyDebuff) / 100), playerEvForMonster * 1.3) * protectMitigation * (1 - monsterStunUptime)
+    : monsterHitChance;
   let bleedingTurnDamage = 0;
   let enemyExtraSeconds = 0;
   let bleedChance = 0;
@@ -1727,6 +1866,7 @@ export function evaluateDetailedMonsterFight(params: {
   const burnIgnore = dragonSynergy === "melvorF:Dragon|melvorF:Yak" ? 1 : Math.min(1, gearDot((g) => g.burnIgnore));
   const poisonIgnore = Math.min(1, gearDot((g) => g.poisonIgnore));
   let burnChance = 0;
+  let frostburnChance = 0;
 
   if (mSpecs && mSpecs.length > 0) {
     const normalAvgHit = (monsterMinHit + monster.maxHit) / 2;
@@ -1762,6 +1902,7 @@ export function evaluateDetailedMonsterFight(params: {
       if (dot?.burn) burnChance += prob * dotStarts(
         effHitP * dot.burn / 100 * (1 - burnIgnore), sp.attackCount, spacing, DOTS.burn.seconds, 0.25, burnIgnore
       );
+      frostburnChance += prob * effHitP * ((dot?.frostburn ?? 0) / 100);
       weightedSpecHits += prob * effHitP * sp.attackCount;
       weightedSpecFirstHits += prob * (1 - (1 - effHitP) ** sp.attackCount);
       let maxRawStrike = 0;
@@ -1847,7 +1988,7 @@ export function evaluateDetailedMonsterFight(params: {
       ? monster.maxHitpoints *
         (Math.max(0, area.enemyHealEveryNTurns.pct - neg) / 100 / Math.max(1, area.enemyHealEveryNTurns.turns))
       : 0;
-  const enemyAtkSec = Math.max(0.25, monster.attackIntervalMs / 1000) + enemyExtraSeconds;
+  const enemyAtkSec = monsterTurnSec * Math.max(0.1, 1 + (monsterSlowPct - monsterSelfAttackSpeed) / 100) + enemyExtraSeconds;
   const enemyHealPerSec = enemyTurnHealHp / enemyAtkSec;
   const enemyDot = { burn: burnChance, poison: poisonChance };
   let enemyDotDps = 0;
@@ -1862,6 +2003,11 @@ export function evaluateDetailedMonsterFight(params: {
     enemyDotDps += dotTick(kind, basis, incomingFactor, numberMultiplier) * ticks / cycle;
     // An application can occur at full HP. Auto Eat checks individual damage callbacks.
     enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, dotTick(kind, maxHp, incomingFactor, numberMultiplier));
+  }
+  if (frostburnChance > 0) {
+    const duration = FROSTBURN.turns * effectiveCycleSec;
+    const damage = FROSTBURN.turns * Math.min(FROSTBURN.cap, maxHp * 0.75 * FROSTBURN.maxHpPct / 100);
+    enemyDotDps += damage * (1 - totalDr / 100) / (duration + enemyAtkSec / frostburnChance);
   }
   if (spikeChance > 0) {
     const poisonedTurns = poisonChance * blockedTurns(enemyAtkSec, poisonIgnore, 2.5);
@@ -1899,7 +2045,8 @@ export function evaluateDetailedMonsterFight(params: {
   if (rendChance > 0 && hitChance > 0) {
     const share = 1 - (1 - rendChance) ** 2;
     const accuracy = computeHitChance(effPlayerAcc * 1.2, targetEvasion);
-    const buffedHit = loadout.diamondLuckActive ? 1 - (1 - accuracy) ** 2 : accuracy;
+    const buffedBase = loadout.diamondLuckActive ? 1 - (1 - accuracy) ** 2 : accuracy;
+    const buffedHit = Math.min(1, buffedBase * playerAccuracyMult * Math.max(0.1, 1 + monsterEvasionDebuff / 100) + monsterStunUptime * (1 - buffedBase));
     const hitRatio = 1 + share * (buffedHit / hitChance - 1);
     const damageRatio = (loadout.minHit + loadout.maxHit * 1.2) / (loadout.minHit + loadout.maxHit);
     effectiveAvgDamagePerHit *= 1 - share + share * damageRatio * buffedHit / hitChance;
@@ -1907,7 +2054,7 @@ export function evaluateDetailedMonsterFight(params: {
     hitsPerCycle *= hitRatio;
     firstHitsPerCycle *= hitRatio;
   }
-  const playerCyclesPerSec = Math.max(0.5, 1 - specSkipRatio) / effectiveCycleSec;
+  const playerCyclesPerSec = Math.max(0.5, 1 - specSkipRatio) / (effectiveCycleSec * (1 + playerSlowPct / 100));
   let directDps = effectiveAvgDamagePerHit * playerCyclesPerSec;
   const killSecBeforeBleed = monster.maxHitpoints / Math.max(1, directDps + reflectDps + summonNetDps);
   const bleedDps = outgoingBleedDps(weaponBleed, 1 / playerCyclesPerSec, ringBleed, enemyAtkSec, killSecBeforeBleed);

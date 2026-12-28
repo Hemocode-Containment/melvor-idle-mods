@@ -7,6 +7,8 @@ Read this file when modeling Burn or Poison in normal base-game combat.
 | Burn | Current HP | 15% | 10 | 250 ms |
 | Poison | Maximum HP | 10% | 4 | 2.5 s |
 
+Frostburn is separate: it deals 3% of current HP (capped at 200 displayed HP) on each of two target turns and increases the target's attack interval by 10%.
+
 [Burn](https://wiki.melvoridle.com/w/Burn) documents a 10,000 total cap in Standard and 100,000 in Adventure, then resistance. [Poison](https://wiki.melvoridle.com/w/Poison) documents the maximum-HP basis. Both [`data3` `combatEffects`](https://wiki.melvoridle.com/index.php?title=Module:GameData/data3&action=raw) entries put `damageCap: 1000` on the `total` damage group, in unscaled HP. `combatEffectTemplates` → `melvorD:DOT` snapshots `max(floor(total / procs), 1)` at application. The [controlled observations](./burn-and-poison-observations.md) confirmed the Poison cap applies before resistance (2,500 per tick at zero resistance, 2,275 at 9%), and that attempting to apply either effect while it is active neither stacks nor refreshes it. A partial ignore can prevent application or terminate the effect on a tick that still deals damage (see [controlled bleed observations](./bleed-observations.md) for the shared timer behavior).
 
 For idle safety, compare the largest possible tick with Auto Eat on its own, not added to the attack. Burn uses full HP as the upper bound; Poison always uses maximum HP. Partial ignore changes uptime, not the bound. See the [damage callback control](./bleed-observations.md#observed).
