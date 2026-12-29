@@ -139,6 +139,23 @@ function buildVirtualAction(template: SkillActionStaticTemplate, realm: { id: st
       ? { seedCost: { item: { id: template.seedItemId }, quantity: template.seedCostQty ?? 1 } }
       : {}),
     itemCosts: template.itemCosts.map((c) => ({ item: { id: c.itemId }, quantity: c.quantity })),
+    ...(template.alternativeCosts !== undefined
+      ? {
+          alternativeCosts: template.alternativeCosts.map((alternative) => ({
+            itemCosts: alternative.itemCosts.map((cost) => ({
+              item: { id: cost.itemId },
+              quantity: cost.quantity,
+            })),
+            quantityMultiplier: alternative.quantityMultiplier,
+          })),
+        }
+      : {}),
+    ...(template.nonShardOptions !== undefined
+      ? { nonShardOptions: template.nonShardOptions.map((option) => ({ ...option })) }
+      : {}),
+    ...(template.currencyCosts !== undefined ? {
+      currencyCosts: template.currencyCosts.map(({ currencyId, quantity }) => ({ currency: { id: currencyId }, quantity })),
+    } : {}),
     potions: template.potionIds.map((id) => ({ id })),
     currencyDrops: template.currencyDrops.map((d) => ({ currency: { id: d.currencyId }, quantity: d.quantity })),
     ...(template.categoryId ? { category: { id: template.categoryId } } : {}),
@@ -242,6 +259,20 @@ function buildVirtualSkills(
         ...(typeof actionId === "string" ? { actionId } : {}),
       };
     };
+
+    /** Builds the same action-scoped query the game uses for Summoning cost reductions. */
+    const getActionModifierQuery = (action: unknown): ModifierQuery => {
+      const actionRecord = asRecord(action);
+      const actionId = actionRecord?.id;
+      const categoryId = asRecord(actionRecord?.category)?.id;
+      return {
+        skillId: template.id,
+        realmId: realm.id,
+        ...(typeof actionId === "string" ? { actionId } : {}),
+        ...(typeof categoryId === "string" ? { categoryId } : {}),
+      };
+    };
+
     const virtualSkill: Record<string, unknown> = {
       id: template.id,
       namespace: template.id.split(":")[0],
@@ -260,16 +291,9 @@ function buildVirtualSkills(
         : {}),
       modQuery: { skillId: template.id, realmId: realm.id } satisfies ModifierQuery,
       getCurrencyModifierQuery,
+      getActionModifierQuery,
       modifyInterval: (baseIntervalMs: number, action: unknown) => {
-        const actionRecord = asRecord(action);
-        const actionId = actionRecord?.id;
-        const categoryId = asRecord(actionRecord?.category)?.id;
-        const query: ModifierQuery = {
-          skillId: template.id,
-          realmId: realm.id,
-          ...(typeof actionId === "string" ? { actionId } : {}),
-          ...(typeof categoryId === "string" ? { categoryId } : {}),
-        };
+        const query = getActionModifierQuery(action);
         return modifyInterval(
           baseIntervalMs,
           modifiers.getValue("melvorD:skillInterval", query) as number,
@@ -622,6 +646,9 @@ function buildFishing(
   const areas = (catalog.fishingAreas ?? []).map((area) => ({
     ...area,
     namespace: area.id.split(":")[0] ?? "melvorD",
+    fish: (area.fishIds ?? []).map((id) => ({ id })),
+    isSecret: Boolean(area.isSecret),
+    ...(area.requiredItemId ? { requiredItem: { id: area.requiredItemId } } : {}),
   }));
   const getAreaChances = (area: unknown) => {
     const areaId = asRecord(area)?.id;

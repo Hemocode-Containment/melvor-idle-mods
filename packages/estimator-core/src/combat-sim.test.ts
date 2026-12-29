@@ -15,6 +15,10 @@ import { emptyPassive, monsterCoinGp } from "./combat-sim.ts";
 import type { CombatGpBonuses } from "./types.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import { captureCompletionSnapshot } from "./snapshot.ts";
+import { currentCombatMethods } from "./current-combat-methods.ts";
+import { buildCurrentMethods } from "./current-methods.ts";
+import { createCapeLedger } from "./skillcape-ledger.ts";
+import { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
 import type {
   CombatCurseSpellSnapshot,
   CombatEquipmentItemSnapshot,
@@ -436,6 +440,116 @@ describe("weapon special combos", () => {
     expect(fight.playerDps).toBeCloseTo(damage / intervalSec);
   });
 });
+
+function makeSafeTargetSnapshot(): CompletionSnapshot {
+  const snap = makeCombatSnapshot();
+  snap.dungeons = {};
+  snap.strongholds = {};
+  const base = snap.monsters["melvorF:Aeris"]!;
+  snap.monsters = {
+    "melvorF:Target": {
+      ...base,
+      id: "melvorF:Target",
+      name: "Target",
+      combatLevel: 20,
+      isBoss: false,
+      canSlayer: false,
+      maxHitpoints: 1_000,
+      maxHit: 30,
+      attackIntervalMs: 5_000,
+      evasionMelee: 0,
+      evasionRanged: 0,
+      evasionMagic: 0,
+      accuracy: 50_000,
+      damageReductionPct: 0,
+      slayerLevelReq: 0,
+      inSlayerArea: false,
+      specialSummary: {
+        expectedDamageMultiplier: 1,
+        peakRawHit: 30,
+        hasDragonbreath: false,
+        healPerTurnPct: 0,
+        playerSkipRatio: 0,
+      },
+      dropItems: [],
+    },
+  };
+  snap.skills["melvorD:Cooking"] = {
+    ...makeSkill("melvorD:Cooking", "Cooking", 95, 9_000_000, false),
+    hasMastery: true,
+    masteryActions: [
+      {
+        id: "melvorD:Whale",
+        name: "Whale",
+        levelReq: 95,
+        masteryLevel: 99,
+        masteryXp: 14_000_000,
+        baseIntervalMs: 3000,
+        baseXp: 200,
+        productId: "melvorD:Whale",
+        productQty: 1,
+        healsFor: 48,
+        inputs: [],
+      },
+    ],
+  };
+  snap.items["melvorD:Whale"] = {
+    id: "melvorD:Whale",
+    name: "Whale",
+    discovered: true,
+    bankQty: 1000,
+    equipped: false,
+    sellsForGp: 100,
+    type: "Food",
+    category: "Cooking",
+    sources: [],
+  };
+  return snap;
+}
+
+function addOptionalCombatSupplies(snap: CompletionSnapshot): void {
+  snap.items["melvorD:Bones"] = {
+    id: "melvorD:Bones",
+    name: "Bones",
+    discovered: true,
+    bankQty: 1000,
+    equipped: false,
+    sellsForGp: 5,
+    type: "Bones",
+    category: "Misc",
+    sources: [],
+  };
+  snap.items["melvorF:Diamond_Luck_Potion_IV"] = {
+    id: "melvorF:Diamond_Luck_Potion_IV",
+    name: "Diamond Luck Potion IV",
+    discovered: true,
+    bankQty: 100,
+    equipped: false,
+    sellsForGp: 100,
+    type: "Potion",
+    category: "Herblore",
+    sources: [],
+  };
+  snap.skills["melvorD:Summoning"] = makeSkill(
+    "melvorD:Summoning",
+    "Summoning",
+    99,
+    13_500_000,
+    false
+  );
+  snap.summoningMarkCounts["melvorF:Minotaur"] = 1;
+  snap.items["melvorF:Summoning_Familiar_Minotaur"] = {
+    id: "melvorF:Summoning_Familiar_Minotaur",
+    name: "Minotaur",
+    discovered: true,
+    bankQty: 100,
+    equipped: false,
+    sellsForGp: 0,
+    type: "Familiar",
+    category: "Summoning",
+    sources: [],
+  };
+}
 
 describe("combat-sim", () => {
    it("counts every guaranteed special hit, but first-hit bonuses only once per attack on each side", () => {
@@ -2876,6 +2990,1100 @@ describe("combat-sim", () => {
       mods,
     });
     expect(scaledFight.xpPerKill.strength).toBe(baseFight.xpPerKill.strength);
+  });
+
+  it("enumerates owned combat sources with item-keyed consumables, drops and source lookup", () => {
+    const snap = makeCombatSnapshot();
+    snap.dungeons = {};
+    snap.strongholds = {};
+    snap.monsters = { "melvorF:Aeris": snap.monsters["melvorF:Aeris"]! };
+    snap.monsters["melvorF:Aeris"]!.gpDrop = { min: 100, max: 100 };
+    snap.monsters["melvorF:Aeris"]!.dropItems = [
+      { itemId: "melvorF:Test_Drop", probability: 0.5, quantity: 2 },
+    ];
+    snap.globalModifiers.combatLootDoublingPct = 50;
+    snap.skills["melvorD:Cooking"] = {
+      ...makeSkill("melvorD:Cooking", "Cooking", 95, 9_000_000, false),
+      hasMastery: true,
+      masteryActions: [
+        {
+          id: "melvorD:Whale",
+          name: "Whale",
+          levelReq: 95,
+          masteryLevel: 99,
+          masteryXp: 14_000_000,
+          baseIntervalMs: 3000,
+          baseXp: 200,
+          productId: "melvorD:Whale",
+          productQty: 1,
+          healsFor: 48,
+          inputs: [],
+        },
+      ],
+    };
+    snap.items["melvorD:Whale"] = {
+      id: "melvorD:Whale",
+      name: "Whale",
+      discovered: true,
+      bankQty: 1000,
+      equipped: false,
+      sellsForGp: 100,
+      type: "Food",
+      category: "Cooking",
+      sources: [],
+    };
+    snap.items["melvorD:Bones"] = {
+      id: "melvorD:Bones",
+      name: "Bones",
+      discovered: true,
+      bankQty: 1000,
+      equipped: false,
+      sellsForGp: 5,
+      type: "Bones",
+      category: "Misc",
+      sources: [],
+    };
+    snap.items["melvorF:Diamond_Luck_Potion_IV"] = {
+      id: "melvorF:Diamond_Luck_Potion_IV",
+      name: "Diamond Luck Potion IV",
+      discovered: true,
+      bankQty: 100,
+      equipped: false,
+      sellsForGp: 100,
+      type: "Potion",
+      category: "Herblore",
+      sources: [],
+    };
+    snap.skills["melvorD:Summoning"] = makeSkill(
+      "melvorD:Summoning",
+      "Summoning",
+      99,
+      13_500_000,
+      false
+    );
+    snap.summoningMarkCounts["melvorF:Minotaur"] = 1;
+    snap.items["melvorF:Summoning_Familiar_Minotaur"] = {
+      id: "melvorF:Summoning_Familiar_Minotaur",
+      name: "Minotaur",
+      discovered: true,
+      bankQty: 100,
+      equipped: false,
+      sellsForGp: 0,
+      type: "Familiar",
+      category: "Summoning",
+      sources: [],
+    };
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    const methods = [...currentCombatMethods(snap, config)];
+    const monsterMethods = methods.filter(
+      (method) => method.sourceKind === "monster" && method.sourceId === "melvorF:Aeris"
+    );
+    const attack = monsterMethods.find((method) => method.id.includes(":attack:"));
+    expect(attack).toBeDefined();
+    expect(attack!.hours).toBeGreaterThan(0);
+    expect(attack!.setup.length).toBeGreaterThan(0);
+    expect(attack!.xp["melvorD:Attack"]).toBeGreaterThan(0);
+    expect(attack!.xp["melvorD:Strength"]).toBeUndefined();
+    const attackRolls = attack!.skillPetRolls ?? [];
+    expect(attackRolls.some((roll) => roll.skillId === "melvorD:Attack" && roll.rolls > 0)).toBe(true);
+    expect(attackRolls.some((roll) => roll.skillId === "melvorD:Hitpoints" && roll.rolls > 0)).toBe(true);
+    expect(attackRolls.some((roll) => roll.skillId === "melvorD:Prayer" && roll.rolls > 0)).toBe(true);
+    expect(attackRolls.some((roll) => roll.skillId === "melvorD:Slayer")).toBe(false);
+    expect(attack!.outputs["melvorF:Test_Drop"]).toBeCloseTo(1.5, 8);
+    expect(attack!.gp).toBeGreaterThan(0);
+    expect(attack!.inputs["melvorD:Whale"]).toBeGreaterThan(0);
+    expect(attack!.inputs["melvorD:Bones"]).toBeGreaterThan(0);
+    expect(attack!.inputs["melvorF:Summoning_Familiar_Minotaur"]).toBeGreaterThan(0);
+    expect(attack!.xp["melvorD:Summoning"]).toBeGreaterThan(0);
+    expect(
+      monsterMethods.some((method) => (method.inputs["melvorF:Diamond_Luck_Potion_IV"] ?? 0) > 0)
+    ).toBe(true);
+
+    const ranged = monsterMethods.find((method) => method.id.includes(":ranged:"));
+    expect(ranged?.inputs["melvorD:Ancient_Arrows"]).toBeGreaterThan(0);
+    const magic = monsterMethods.find((method) => method.id.includes(":magic:"));
+    expect(magic?.inputs["melvorD:Blood_Rune"]).toBeGreaterThan(0);
+
+    const boostedMods = emptySimModifiers();
+    boostedMods.globalSkillXpPct = 100;
+    const boosted = [...currentCombatMethods(snap, config, boostedMods)].find(
+      (method) => method.id === attack!.id
+    );
+    expect(boosted).toBeDefined();
+    expect(boosted!.xp["melvorD:Attack"]).toBeCloseTo(attack!.xp["melvorD:Attack"]! * 2, 6);
+  });
+
+  it("uses renewable current Fishing/Cooking food in combat and keeps a distinct bank-food variant", () => {
+    const snap = makeCombatSnapshot();
+    snap.dungeons = {};
+    snap.strongholds = {};
+    snap.skills["melvorD:Fishing"] = {
+      ...makeSkill("melvorD:Fishing", "Fishing", 80, 1_000_000, false),
+      hasMastery: true,
+      masteryActions: [
+        {
+          id: "melvorD:Raw_Shark",
+          name: "Raw Shark",
+          levelReq: 70,
+          masteryLevel: 1,
+          masteryXp: 0,
+          baseIntervalMs: 11000,
+          baseXp: 110,
+          productId: "melvorD:Raw_Shark",
+          productQty: 1,
+          inputs: [],
+        },
+      ],
+    };
+    snap.skills["melvorD:Cooking"] = {
+      ...makeSkill("melvorD:Cooking", "Cooking", 90, 5_000_000, false),
+      hasMastery: true,
+      masteryActions: [
+        {
+          id: "melvorD:Whale",
+          name: "Whale",
+          levelReq: 1,
+          masteryLevel: 1,
+          masteryXp: 0,
+          baseIntervalMs: 3000,
+          baseXp: 100,
+          productId: "melvorD:Whale",
+          productQty: 1,
+          healsFor: 48,
+          inputs: [{ itemId: "melvorD:Raw_Whale", quantity: 1 }],
+        },
+        {
+          id: "melvorD:Shark",
+          name: "Shark",
+          levelReq: 70,
+          masteryLevel: 1,
+          masteryXp: 0,
+          baseIntervalMs: 3000,
+          baseXp: 100,
+          productId: "melvorD:Shark",
+          productQty: 1,
+          healsFor: 20,
+          inputs: [{ itemId: "melvorD:Raw_Shark", quantity: 1 }],
+        },
+      ],
+    };
+    snap.skillCatalog = {
+      fishingAreas: [
+        {
+          id: "melvorD:Test_Ocean",
+          name: "Test Ocean",
+          isSecret: false,
+          fishChance: 100,
+          junkChance: 0,
+          specialChance: 0,
+          fishIds: ["melvorD:Raw_Shark", "melvorD:Raw_Whale"],
+        },
+      ],
+      fishingSpecialWeights: [],
+      miningGemWeights: [],
+      herbloreTierMasteryLevels: [1, 20, 50, 90],
+      summoningMarkLevels: [1, 6, 16, 31, 46, 61],
+    };
+    snap.items["melvorD:Whale"] = {
+      id: "melvorD:Whale",
+      name: "Whale",
+      discovered: true,
+      bankQty: 1000,
+      equipped: false,
+      sellsForGp: 100,
+      type: "Food",
+      category: "Cooking",
+      sources: [],
+    };
+    snap.items["melvorD:Raw_Shark"] = {
+      id: "melvorD:Raw_Shark",
+      name: "Raw Shark",
+      discovered: false,
+      bankQty: 0,
+      equipped: false,
+      sellsForGp: 50,
+      type: "Fish",
+      category: "Fishing",
+      sources: [],
+    };
+    snap.items["melvorD:Shark"] = {
+      id: "melvorD:Shark",
+      name: "Shark",
+      discovered: false,
+      bankQty: 0,
+      equipped: false,
+      sellsForGp: 600,
+      type: "Food",
+      category: "Cooking",
+      sources: [],
+    };
+    snap.monsters["melvorF:Aeris"] = {
+      ...snap.monsters["melvorF:Aeris"]!,
+      maxHit: 300,
+      specialSummary: {
+        ...snap.monsters["melvorF:Aeris"]!.specialSummary!,
+        peakRawHit: 300,
+      },
+    };
+    const methods = [...currentCombatMethods(snap, DEFAULT_ESTIMATOR_CONFIG)].filter(
+      (method) => method.sourceKind === "monster" && method.sourceId === "melvorF:Aeris"
+    );
+    const attack = methods.find(
+      (method) => method.id.includes(":attack:") && !method.id.includes(":bank-food")
+    );
+    expect(attack).toBeDefined();
+    expect(attack!.inputs["melvorD:Shark"]).toBeGreaterThan(0);
+    expect(attack!.inputs["melvorD:Whale"]).toBeUndefined();
+    const bank = methods.find(
+      (method) => method.id.includes(":attack:") && method.id.includes(":bank-food")
+    );
+    expect(bank).toBeDefined();
+    expect(bank!.inputs["melvorD:Whale"]).toBeGreaterThan(0);
+    expect(bank!.inputs["melvorD:Shark"]).toBeUndefined();
+  });
+
+  it("emits a distinct owned baseline preset only when optional supplies change consumption or setup", () => {
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    const snap = makeSafeTargetSnapshot();
+    addOptionalCombatSupplies(snap);
+    const methods = [...currentCombatMethods(snap, config)];
+    const optimized = methods.find(
+      (method) => method.id === "combat:monster:melvorF:Target:attack:safe"
+    );
+    expect(optimized).toBeDefined();
+    expect(optimized!.inputs["melvorD:Bones"]).toBeGreaterThan(0);
+    expect(optimized!.inputs["melvorF:Diamond_Luck_Potion_IV"]).toBeGreaterThan(0);
+    expect(optimized!.inputs["melvorF:Summoning_Familiar_Minotaur"]).toBeGreaterThan(0);
+
+    const baseline = methods.find(
+      (method) => method.id === "combat:monster:melvorF:Target:attack:safe:baseline"
+    );
+    expect(baseline).toBeDefined();
+    expect(baseline!.id).not.toBe(optimized!.id);
+    expect(baseline!.inputs["melvorD:Bones"]).toBeUndefined();
+    expect(baseline!.inputs["melvorF:Diamond_Luck_Potion_IV"]).toBeUndefined();
+    expect(baseline!.inputs["melvorF:Summoning_Familiar_Minotaur"]).toBeUndefined();
+    expect(baseline!.inputs["melvorD:Whale"]).toBeGreaterThan(0);
+    expect(baseline!.setup.some((line) => line.startsWith("Prayers:"))).toBe(false);
+    expect(baseline!.setup.some((line) => line.startsWith("Potion:"))).toBe(false);
+    expect(baseline!.setup.some((line) => line.startsWith("Familiar:"))).toBe(false);
+
+    const plain = makeSafeTargetSnapshot();
+    const plainMethods = [...currentCombatMethods(plain, config)];
+    expect(
+      plainMethods.some((method) => method.id === "combat:monster:melvorF:Target:attack:safe")
+    ).toBe(true);
+    expect(plainMethods.some((method) => method.id.includes(":baseline"))).toBe(false);
+  });
+
+  it("preserves each monster's methods when encounters share owned combat presets", () => {
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    const snap = makeSafeTargetSnapshot();
+    addOptionalCombatSupplies(snap);
+    const target = snap.monsters["melvorF:Target"]!;
+    const tougherTarget = {
+      ...target,
+      id: "melvorF:Tougher_Target",
+      name: "Tougher Target",
+      maxHitpoints: target.maxHitpoints * 2,
+    };
+    snap.monsters[tougherTarget.id] = tougherTarget;
+
+    const methods = [...currentCombatMethods(snap, config)];
+    for (const monster of [target, tougherTarget]) {
+      const together = methods.filter(
+        (method) => method.sourceKind === "monster" && method.sourceId === monster.id
+      );
+      const alone = [
+        ...currentCombatMethods({ ...snap, monsters: { [monster.id]: monster } }, config),
+      ].filter((method) => method.sourceKind === "monster");
+
+      expect(together.some((method) => (method.xp["melvorD:Attack"] ?? 0) > 0), monster.id).toBe(true);
+      expect(together, monster.id).toEqual(alone);
+    }
+  });
+
+  it("emits a basic ownable Prayer preset using renewable safe ordinary bones and allowed prayers only", () => {
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    const snap = makeSafeTargetSnapshot();
+    addOptionalCombatSupplies(snap);
+    const target = snap.monsters["melvorF:Target"]!;
+    snap.monsters["melvorF:Cow"] = {
+      ...target,
+      id: "melvorF:Cow",
+      name: "Cow",
+      combatLevel: 2,
+      maxHitpoints: 100,
+      maxHit: 1,
+      dropItems: [{ itemId: "melvorD:Bones", probability: 1, quantity: 1 }],
+    };
+    snap.items["melvorD:Bones"] = {
+      ...snap.items["melvorD:Bones"]!,
+      discovered: false,
+      bankQty: 0,
+      sources: [
+        {
+          kind: "monster",
+          sourceId: "melvorF:Cow",
+          sourceName: "Cow",
+          probability: 1,
+          quantity: 1,
+        },
+      ],
+    };
+    snap.items["melvorD:Dragon_Bones"] = {
+      ...snap.items["melvorD:Bones"]!,
+      id: "melvorD:Dragon_Bones",
+      name: "Dragon Bones",
+      discovered: true,
+      bankQty: 0,
+      sources: [],
+    };
+    snap.combatCatalog!.prayers.push({
+      ...snap.combatCatalog!.prayers[0]!,
+      id: "melvorD:Forbidden_Prayer",
+      name: "Forbidden Prayer",
+      level: 95,
+      meleeMaxHitPct: 100,
+    });
+
+    const methods = [...currentCombatMethods(snap, config)];
+    const optimized = methods.find(
+      (method) => method.id === "combat:monster:melvorF:Target:attack:safe"
+    );
+    expect(optimized?.inputs["melvorD:Dragon_Bones"]).toBeGreaterThan(0);
+    const baseline = methods.find(
+      (method) => method.id === "combat:monster:melvorF:Target:attack:safe:baseline"
+    );
+    expect(baseline?.inputs["melvorD:Bones"]).toBeUndefined();
+    const basic = methods.find(
+      (method) => method.id === "combat:monster:melvorF:Target:attack:safe:basic-prayer"
+    );
+    expect(basic).toBeDefined();
+    expect(basic!.inputs["melvorD:Bones"]).toBeGreaterThan(0);
+    expect(basic!.inputs["melvorD:Dragon_Bones"]).toBeUndefined();
+    expect(basic!.inputs["melvorF:Diamond_Luck_Potion_IV"]).toBeUndefined();
+    expect(basic!.inputs["melvorF:Summoning_Familiar_Minotaur"]).toBeUndefined();
+    expect(basic!.setup.some((line) => line === "Prayers: Piety")).toBe(true);
+    expect(basic!.setup.some((line) => line.includes("Forbidden Prayer"))).toBe(false);
+    expect(basic!.setup.some((line) => line.startsWith("Potion:"))).toBe(false);
+    expect(basic!.setup.some((line) => line.startsWith("Familiar:"))).toBe(false);
+
+    snap.monsters["melvorF:Giant"] = {
+      ...target,
+      id: "melvorF:Giant",
+      name: "Giant",
+      combatLevel: 30,
+      maxHitpoints: 500,
+      maxHit: 10,
+      dropItems: [{ itemId: "melvorD:Big_Bones", probability: 1, quantity: 1 }],
+    };
+    snap.items["melvorD:Big_Bones"] = {
+      ...snap.items["melvorD:Bones"]!,
+      id: "melvorD:Big_Bones",
+      name: "Big Bones",
+      sources: [
+        {
+          kind: "monster",
+          sourceId: "melvorF:Giant",
+          sourceName: "Giant",
+          probability: 1,
+          quantity: 1,
+        },
+      ],
+    };
+    const upgraded = [...currentCombatMethods(snap, config)].find(
+      (method) => method.id === "combat:monster:melvorF:Target:attack:safe:basic-prayer"
+    );
+    expect(upgraded?.inputs["melvorD:Big_Bones"]).toBeGreaterThan(0);
+    expect(upgraded?.inputs["melvorD:Bones"]).toBeUndefined();
+  });
+
+  it("uses a basic owned spell variant with exact rune inputs when the optimized spell is unrenewable", () => {
+    const snap = makeSafeTargetSnapshot();
+    snap.items["melvorD:Blood_Rune"] = {
+      id: "melvorD:Blood_Rune",
+      name: "Blood Rune",
+      discovered: true,
+      bankQty: 50,
+      equipped: false,
+      sellsForGp: 50,
+      type: "Rune",
+      category: "Runecrafting",
+      sources: [],
+    };
+    snap.skills["melvorD:Runecrafting"] = makeSkill(
+      "melvorD:Runecrafting",
+      "Runecrafting",
+      99,
+      13_000_000,
+      false
+    );
+    for (const [id, name] of [
+      ["melvorD:Air_Rune", "Air Rune"],
+      ["melvorD:Mind_Rune", "Mind Rune"],
+    ] as const) {
+      snap.items[id] = {
+        id,
+        name,
+        discovered: false,
+        bankQty: 0,
+        equipped: false,
+        sellsForGp: 1,
+        type: "Rune",
+        category: "Runecrafting",
+        sources: [
+          {
+            kind: "skill",
+            sourceId: "melvorD:Runecrafting",
+            sourceName: `Runecrafting: ${name}`,
+            probability: 1,
+            quantity: 1,
+            requiresSkillId: "melvorD:Runecrafting",
+            requiresLevel: 1,
+          },
+        ],
+      };
+    }
+    snap.combatCatalog!.spells.push({
+      id: "melvorD:WindStrike",
+      name: "Wind Strike",
+      level: 1,
+      maxHit: 5,
+      allowDamageModifiers: true,
+      runesPerCast: [
+        { itemId: "melvorD:Air_Rune", quantity: 2 },
+        { itemId: "melvorD:Mind_Rune", quantity: 1 },
+      ],
+    });
+
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    const magicMethods = [...currentCombatMethods(snap, config)].filter(
+      (method) =>
+        method.sourceKind === "monster" &&
+        method.sourceId === "melvorF:Target" &&
+        method.id.includes(":magic:")
+    );
+    const optimized = magicMethods.find(
+      (method) => method.id === "combat:monster:melvorF:Target:magic:safe"
+    );
+    expect(optimized).toBeDefined();
+    expect(optimized!.setup).toContain("Spell: Water Surge");
+    expect(optimized!.inputs["melvorD:Blood_Rune"]).toBeGreaterThan(0);
+
+    const basic = magicMethods.find(
+      (method) => method.id === "combat:monster:melvorF:Target:magic:safe:baseline"
+    );
+    expect(basic).toBeDefined();
+    expect(basic!.setup).toContain("Spell: Wind Strike");
+    expect(basic!.inputs["melvorD:Air_Rune"]).toBeGreaterThan(0);
+    expect(basic!.inputs["melvorD:Mind_Rune"]).toBeGreaterThan(0);
+    expect(basic!.inputs["melvorD:Blood_Rune"]).toBeUndefined();
+    expect(basic!.inputs["unresolved:runes"]).toBeUndefined();
+    expect(basic!.inputs["melvorD:Air_Rune"]).toBeCloseTo(
+      2 * basic!.inputs["melvorD:Mind_Rune"]!,
+      8
+    );
+  });
+
+  it("refreshes a basic spell alternative when a noncombat rune-source level crosses and leaves unrelated skill updates alone", () => {
+    const snap = makeSafeTargetSnapshot();
+    snap.items["melvorD:Blood_Rune"] = {
+      id: "melvorD:Blood_Rune",
+      name: "Blood Rune",
+      discovered: true,
+      bankQty: 50,
+      equipped: false,
+      sellsForGp: 50,
+      type: "Rune",
+      category: "Runecrafting",
+      sources: [],
+    };
+    snap.skills["melvorD:Runecrafting"] = makeSkill(
+      "melvorD:Runecrafting",
+      "Runecrafting",
+      9,
+      xpForLevel(9),
+      false
+    );
+    snap.skills["melvorD:Smithing"] = makeSkill("melvorD:Smithing", "Smithing", 1, 0, false);
+    for (const [id, name] of [
+      ["melvorD:Air_Rune", "Air Rune"],
+      ["melvorD:Mind_Rune", "Mind Rune"],
+    ] as const) {
+      snap.items[id] = {
+        id,
+        name,
+        discovered: false,
+        bankQty: 0,
+        equipped: false,
+        sellsForGp: 1,
+        type: "Rune",
+        category: "Runecrafting",
+        sources: [
+          {
+            kind: "skill",
+            sourceId: "melvorD:Runecrafting",
+            sourceName: `Runecrafting: ${name}`,
+            probability: 1,
+            quantity: 1,
+            requiresSkillId: "melvorD:Runecrafting",
+            requiresLevel: 10,
+          },
+        ],
+      };
+    }
+    snap.combatCatalog!.spells.push({
+      id: "melvorD:WindStrike",
+      name: "Wind Strike",
+      level: 1,
+      maxHit: 5,
+      allowDamageModifiers: true,
+      runesPerCast: [
+        { itemId: "melvorD:Air_Rune", quantity: 2 },
+        { itemId: "melvorD:Mind_Rune", quantity: 1 },
+      ],
+    });
+
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    const factory = createCapeLedger(snap, buildCurrentMethods(snap, config), config);
+    const state = factory.initial();
+    const basicId = "combat:monster:melvorF:Target:magic:safe:baseline";
+    expect(state.rate.methods.candidates.find((method) => method.id === basicId)).toBeUndefined();
+    expect(
+      state.rate.methods.candidates.find(
+        (method) => method.id === "combat:monster:melvorF:Target:magic:safe"
+      )?.setup
+    ).toContain("Spell: Water Surge");
+
+    state.xp["melvorD:Runecrafting"] = xpForLevel(10);
+    for (const _ of factory.refresh(state, undefined, false)) {
+      // Resume the current-methods job until completion.
+    }
+    const basic = state.rate.methods.candidates.find((method) => method.id === basicId);
+    expect(basic?.setup).toContain("Spell: Wind Strike");
+    expect(basic?.inputs["melvorD:Air_Rune"]).toBeGreaterThan(0);
+    expect(basic?.inputs["melvorD:Mind_Rune"]).toBeGreaterThan(0);
+    expect(basic?.inputs["melvorD:Blood_Rune"]).toBeUndefined();
+    expect(state.rate.levels["melvorD:Runecrafting"]).toBe(10);
+
+    const combatBefore = state.rate.methods.candidates.find((method) => method.id === basicId);
+    state.xp["melvorD:Smithing"] = xpForLevel(99);
+    for (const _ of factory.refresh(state, undefined, false)) {
+      // Resume the current-methods job until completion.
+    }
+    expect(state.rate.levels["melvorD:Smithing"]).toBe(99);
+    expect(state.rate.methods.candidates.find((method) => method.id === basicId)).toBe(combatBefore);
+  });
+
+  it("adds modeled earned gear to owned loadouts while stock remains and drops it when consumed", () => {
+    const snap = makeSafeTargetSnapshot();
+    snap.dungeons = {
+      "melvorD:Volcanic_Cave": {
+        id: "melvorD:Volcanic_Cave",
+        name: "Volcanic Cave",
+        completions: 1,
+        monsterIds: [],
+        isGatekeeper: true,
+      },
+    };
+    snap.combatCatalog!.equipment["melvorD:Gate_Blade"] = makeGear(
+      "melvorD:Gate_Blade",
+      "melvorD:Weapon",
+      {
+        name: "Gate Blade",
+        attackType: "melee",
+        attackSpeedMs: 2000,
+        stabAttackBonus: 400,
+        slashAttackBonus: 400,
+        meleeStrengthBonus: 800,
+      }
+    );
+    snap.items["melvorD:Gate_Blade"] = {
+      id: "melvorD:Gate_Blade",
+      name: "Gate Blade",
+      discovered: false,
+      bankQty: 0,
+      equipped: false,
+      sellsForGp: 0,
+      type: "Weapon",
+      category: "Combat",
+      sources: [],
+    };
+    snap.combatCatalog!.equipment["melvorD:Dungeon_Blade"] = makeGear(
+      "melvorD:Dungeon_Blade",
+      "melvorD:Weapon",
+      {
+        name: "Dungeon Blade",
+        attackType: "melee",
+        attackSpeedMs: 2000,
+        stabAttackBonus: 500,
+        slashAttackBonus: 500,
+        meleeStrengthBonus: 1200,
+        dungeonReqId: "melvorD:Volcanic_Cave",
+        dungeonReqCount: 2,
+      }
+    );
+    snap.combatCatalog!.ownedEquipmentIds.push("melvorD:Dungeon_Blade");
+    const originalOwned = [...snap.combatCatalog!.ownedEquipmentIds];
+
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    const factory = createCapeLedger(snap, buildCurrentMethods(snap, config), config);
+    const state = factory.initial();
+    const attackId = "combat:monster:melvorF:Target:attack:safe";
+    expect(
+      state.rate.methods.candidates.find((method) => method.id === attackId)?.setup.join("\n")
+    ).not.toContain("Dungeon Blade");
+    expect(
+      state.rate.methods.candidates.find((method) => method.id === attackId)?.setup.join("\n")
+    ).not.toContain("Gate Blade");
+
+    state.stock["melvorD:Gate_Blade"] = 1;
+    for (const _ of factory.refresh(state, undefined, false)) {
+      // Resume the current-methods job until completion.
+    }
+    expect(
+      state.rate.methods.candidates.find((method) => method.id === attackId)?.setup
+    ).toContain("Weapon: Gate Blade");
+    expect(state.rate.snapshot.combatCatalog?.ownedEquipmentIds).toEqual([
+      ...originalOwned,
+      "melvorD:Gate_Blade",
+    ]);
+
+    state.stock["melvorD:Gate_Blade"] = 0;
+    for (const _ of factory.refresh(state, undefined, false)) {
+      // Resume the current-methods job until completion.
+    }
+    expect(
+      state.rate.methods.candidates.find((method) => method.id === attackId)?.setup.join("\n")
+    ).not.toContain("Gate Blade");
+    expect(state.rate.snapshot.combatCatalog?.ownedEquipmentIds).toEqual(originalOwned);
+
+    state.clears["melvorD:Volcanic_Cave"] = 2;
+    for (const _ of factory.refresh(state, undefined, false)) {
+      // Resume the current-methods job until completion.
+    }
+    expect(
+      state.rate.methods.candidates.find((method) => method.id === attackId)?.setup
+    ).toContain("Weapon: Dungeon Blade");
+    expect(state.rate.snapshot.dungeons["melvorD:Volcanic_Cave"]?.completions).toBe(2);
+  });
+
+  it("keeps unknown positive food consumption out of free inputs", () => {
+    const snap = makeCombatSnapshot();
+    snap.dungeons = {};
+    snap.strongholds = {};
+    snap.skills = Object.fromEntries(
+      Object.entries(snap.skills).filter(([id]) => id !== "melvorD:Cooking")
+    );
+    snap.items = {};
+    const monster = snap.monsters["melvorF:Aeris"]!;
+    snap.monsters = {
+      "melvorF:Aeris": {
+        ...monster,
+        maxHit: 700,
+        specialSummary: { ...monster.specialSummary!, peakRawHit: 700 },
+      },
+    };
+    const methods = [...currentCombatMethods(snap, { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true })];
+    const attack = methods.find(
+      (method) => method.sourceId === "melvorF:Aeris" && method.id.includes(":attack:")
+    );
+    expect(attack).toBeDefined();
+    expect(attack!.inputs["unresolved:foodHp"]).toBeGreaterThan(0);
+    expect(Object.values(attack!.inputs).some((quantity) => quantity > 0)).toBe(true);
+  });
+
+  it("emits distinct idle-safe and viable manual owned variants for the same source", () => {
+    const snap = makeCombatSnapshot();
+    snap.dungeons = {};
+    snap.strongholds = {};
+    snap.combatCatalog!.equipment = {
+      "melvorD:Offense_Blade": makeGear("melvorD:Offense_Blade", "melvorD:Weapon", {
+        attackType: "melee",
+        is2H: true,
+        occupiesSlots: ["melvorD:Shield"],
+        attackSpeedMs: 2200,
+        slashAttackBonus: 300,
+        meleeStrengthBonus: 1500,
+      }),
+      "melvorD:Defense_Blade": makeGear("melvorD:Defense_Blade", "melvorD:Weapon", {
+        attackType: "melee",
+        attackSpeedMs: 3000,
+        slashAttackBonus: 10,
+        meleeStrengthBonus: 20,
+        damageReductionPct: 55,
+      }),
+      "melvorD:Defense_Board": makeGear("melvorD:Defense_Board", "melvorD:Shield", {
+        meleeDefenceBonus: 60,
+        damageReductionPct: 25,
+      }),
+    };
+    snap.combatCatalog!.ownedEquipmentIds = [
+      "melvorD:Offense_Blade",
+      "melvorD:Defense_Blade",
+      "melvorD:Defense_Board",
+    ];
+    const monster = snap.monsters["melvorF:Aeris"]!;
+    snap.monsters = {
+      "melvorF:TestFoe": {
+        ...monster,
+        id: "melvorF:TestFoe",
+        name: "Test Foe",
+        combatLevel: 300,
+        maxHitpoints: 5000,
+        maxHit: 500,
+        attackType: "melee",
+        evasionMelee: 5000,
+        evasionRanged: 5000,
+        evasionMagic: 5000,
+        accuracy: 12000,
+        specialSummary: {
+          expectedDamageMultiplier: 1,
+          peakRawHit: 500,
+          hasDragonbreath: false,
+          healPerTurnPct: 0,
+          playerSkipRatio: 0,
+        },
+        dropItems: [],
+      },
+    };
+    const variants = [...currentCombatMethods(snap, { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true })]
+      .filter((method) => method.sourceId === "melvorF:TestFoe" && method.id.includes(":attack:"));
+    const safe = variants.find((method) => method.idleSafe);
+    const manual = variants.find((method) => !method.idleSafe);
+    expect(safe).toBeDefined();
+    expect(manual).toBeDefined();
+    expect(manual!.manualReason).toBeTruthy();
+    expect(manual!.id).not.toBe(safe!.id);
+    expect(manual!.hours).toBeLessThan(safe!.hours);
+    expect(
+      [...currentCombatMethods(snap, { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: false })]
+        .some((method) => method.sourceId === "melvorF:TestFoe" && !method.idleSafe)
+    ).toBe(false);
+  });
+
+  it("matches dungeon and stronghold source ids to drops, pet lookup and verified gates", () => {
+    const snap = makeCombatSnapshot();
+    snap.strongholds = {};
+    const monster = snap.monsters["melvorF:Aeris"]!;
+    snap.monsters = {
+      "melvorF:Foe": {
+        ...monster,
+        id: "melvorF:Foe",
+        name: "Foe",
+        combatLevel: 150,
+        isBoss: false,
+        canSlayer: false,
+        maxHitpoints: 2000,
+        maxHit: 120,
+        evasionMelee: 4000,
+        evasionRanged: 4000,
+        evasionMagic: 4000,
+        accuracy: 6000,
+        specialSummary: {
+          expectedDamageMultiplier: 1,
+          peakRawHit: 120,
+          hasDragonbreath: false,
+          healPerTurnPct: 0,
+          playerSkipRatio: 0,
+        },
+        dungeonId: "melvorD:Test_Dungeon",
+        dropItems: [],
+      },
+    };
+    snap.dungeons = {
+      "melvorD:Test_Dungeon": {
+        id: "melvorD:Test_Dungeon",
+        name: "Test Dungeon",
+        completions: 0,
+        monsterIds: ["melvorF:Foe"],
+        rewardChestId: "melvorF:Test_Chest",
+        isGatekeeper: false,
+      },
+      "melvorF:Air_God_Dungeon": {
+        id: "melvorF:Air_God_Dungeon",
+        name: "Air God Dungeon",
+        completions: 0,
+        monsterIds: ["melvorF:Foe"],
+        isGatekeeper: true,
+      },
+    };
+    snap.strongholds = {
+      "melvorF:Test_Stronghold": {
+        id: "melvorF:Test_Stronghold",
+        name: "Test Stronghold",
+        monsterIds: ["melvorF:Foe"],
+        tierRequiredItems: {
+          standard: [],
+          augmented: [],
+          superior: ["melvorF:Test_Requirement"],
+        },
+      },
+    };
+    snap.items["melvorF:Test_Chest"] = {
+      id: "melvorF:Test_Chest",
+      name: "Test Chest",
+      discovered: false,
+      bankQty: 0,
+      equipped: false,
+      sellsForGp: 0,
+      type: "Chest",
+      category: "Misc",
+      sources: [
+        {
+          kind: "dungeon",
+          sourceId: "melvorD:Test_Dungeon",
+          sourceName: "Dungeon: Test Dungeon",
+          probability: 1,
+          quantity: 1,
+        },
+      ],
+    };
+    snap.items["melvorF:Test_Reward"] = {
+      id: "melvorF:Test_Reward",
+      name: "Test Reward",
+      discovered: false,
+      bankQty: 0,
+      equipped: false,
+      sellsForGp: 0,
+      type: "Misc",
+      category: "Misc",
+      sources: [
+        {
+          kind: "stronghold",
+          sourceId: "melvorF:Test_Stronghold",
+          sourceName: "Stronghold (Superior): Test Stronghold",
+          probability: 0.1,
+          quantity: 1,
+        },
+      ],
+    };
+    snap.pets["melvorF:TestPet"] = {
+      id: "melvorF:TestPet",
+      name: "Test Pet",
+      unlocked: false,
+      acquiredBy: "Test Stronghold",
+      sourceKind: "stronghold",
+      sourceId: "melvorF:Test_Stronghold",
+      weight: 250,
+    };
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    let methods = [...currentCombatMethods(snap, config)];
+    const dungeonMethods = methods.filter(
+      (method) => method.sourceKind === "dungeon" && method.sourceId === "melvorD:Test_Dungeon"
+    );
+    expect(dungeonMethods.length).toBeGreaterThan(0);
+    expect(dungeonMethods[0]!.outputs["melvorF:Test_Chest"]).toBeGreaterThan(0);
+    expect(
+      methods.some((method) => method.sourceKind === "monster" && method.sourceId === "melvorF:Foe")
+    ).toBe(false);
+    expect(methods.some((method) => method.sourceId === "melvorF:Air_God_Dungeon")).toBe(false);
+    expect(
+      methods.some(
+        (method) => method.sourceKind === "stronghold" && method.sourceId === "melvorF:Test_Stronghold"
+      )
+    ).toBe(false);
+
+    snap.dungeons["melvorD:Volcanic_Cave"] = {
+      id: "melvorD:Volcanic_Cave",
+      name: "Volcanic Cave",
+      completions: 1,
+      monsterIds: ["melvorF:Foe"],
+      isGatekeeper: false,
+    };
+    snap.items["melvorF:Test_Requirement"] = {
+      id: "melvorF:Test_Requirement",
+      name: "Test Requirement",
+      discovered: true,
+      bankQty: 1,
+      equipped: false,
+      sellsForGp: 0,
+      type: "Misc",
+      category: "Misc",
+      sources: [],
+    };
+    methods = [...currentCombatMethods(snap, config)];
+    const strongholdMethods = methods.filter(
+      (method) => method.sourceKind === "stronghold" && method.sourceId === "melvorF:Test_Stronghold"
+    );
+    expect(strongholdMethods.length).toBeGreaterThan(0);
+    expect(strongholdMethods[0]!.outputs["melvorF:Test_Reward"]).toBeGreaterThan(0);
+    const airGod = methods.filter(
+      (method) => method.sourceKind === "dungeon" && method.sourceId === "melvorF:Air_God_Dungeon"
+    );
+    expect(airGod.length).toBeGreaterThan(0);
+    expect(snap.pets["melvorF:TestPet"]!.sourceKind).toBe(strongholdMethods[0]!.sourceKind);
+    expect(snap.pets["melvorF:TestPet"]!.sourceId).toBe(strongholdMethods[0]!.sourceId);
+  });
+
+  it("gates Slayer area requirements and excludes lethal manual fights", () => {
+    const snap = makeCombatSnapshot();
+    snap.dungeons = {};
+    snap.strongholds = {};
+    const baseMonster = snap.monsters["melvorF:Aeris"]!;
+    snap.monsters = {
+      "melvorF:SlayerFoe": {
+        ...baseMonster,
+        id: "melvorF:SlayerFoe",
+        name: "Slayer Foe",
+        inSlayerArea: true,
+        slayerLevelReq: 60,
+        slayerAreaItemReq: "melvorD:Mirror_Shield",
+        maxHitpoints: 2000,
+        maxHit: 120,
+        specialSummary: {
+          expectedDamageMultiplier: 1,
+          peakRawHit: 120,
+          hasDragonbreath: false,
+          healPerTurnPct: 0,
+          playerSkipRatio: 0,
+        },
+        dropItems: [],
+      },
+    };
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    let methods = [...currentCombatMethods(snap, config)];
+    expect(methods.some((method) => method.sourceId === "melvorF:SlayerFoe")).toBe(true);
+
+    snap.combatCatalog!.ownedEquipmentIds = snap.combatCatalog!.ownedEquipmentIds.filter(
+      (id) => id !== "melvorD:Mirror_Shield"
+    );
+    methods = [...currentCombatMethods(snap, config)];
+    expect(methods.some((method) => method.sourceId === "melvorF:SlayerFoe")).toBe(false);
+
+    snap.combatCatalog!.equipment["melvorF:Slayer_Skillcape"] = makeGear(
+      "melvorF:Slayer_Skillcape",
+      "melvorD:Cape",
+      { bypassSlayerItems: true }
+    );
+    snap.combatCatalog!.ownedEquipmentIds.push("melvorF:Slayer_Skillcape");
+    methods = [...currentCombatMethods(snap, config)];
+    expect(methods.some((method) => method.sourceId === "melvorF:SlayerFoe")).toBe(true);
+
+    snap.monsters["melvorF:SlayerFoe"] = {
+      ...snap.monsters["melvorF:SlayerFoe"]!,
+      maxHit: 5000,
+      specialSummary: {
+        ...snap.monsters["melvorF:SlayerFoe"]!.specialSummary!,
+        peakRawHit: 5000,
+      },
+    };
+    methods = [...currentCombatMethods(snap, config)];
+    expect(methods.some((method) => method.sourceId === "melvorF:SlayerFoe")).toBe(false);
+  });
+
+  it("enumerates Slayer task tiers as random-target distributions with on-task XP, coins, costs and pet rolls", () => {
+    const snap = makeCombatSnapshot();
+    snap.dungeons = {};
+    snap.strongholds = {};
+    snap.skills["melvorD:Slayer"] = makeSkill("melvorD:Slayer", "Slayer", 60, xpForLevel(60));
+    const baseMonster = snap.monsters["melvorF:Aeris"]!;
+    const taskMonster = (id: string, name: string, hp: number): MonsterSnapshot => ({
+      ...baseMonster,
+      id,
+      name,
+      canSlayer: true,
+      maxHitpoints: hp,
+      maxHit: 100,
+      attackType: "melee",
+      evasionMelee: 4000,
+      evasionRanged: 4000,
+      evasionMagic: 4000,
+      accuracy: 6000,
+      inSlayerArea: false,
+      specialSummary: {
+        expectedDamageMultiplier: 1,
+        peakRawHit: 100,
+        hasDragonbreath: false,
+        healPerTurnPct: 0,
+        playerSkipRatio: 0,
+      },
+      dropItems: [{ itemId: "melvorF:TaskDrop", probability: 1, quantity: 1 }],
+    });
+    snap.monsters = {
+      "melvorF:FoeA": taskMonster("melvorF:FoeA", "Foe A", 2000),
+      "melvorF:FoeB": taskMonster("melvorF:FoeB", "Foe B", 4000),
+    };
+    snap.combatCatalog!.slayerCategories = [
+      {
+        id: "melvorF:Normal",
+        name: "Normal",
+        levelReq: 25,
+        currencyPercent: 10,
+        monsterIds: ["melvorF:FoeA", "melvorF:FoeB"],
+      },
+      {
+        id: "melvorF:Hard",
+        name: "Hard",
+        levelReq: 50,
+        currencyPercent: 10,
+        monsterIds: ["melvorF:FoeA"],
+      },
+      {
+        id: "melvorF:Master",
+        name: "Master",
+        levelReq: 85,
+        currencyPercent: 10,
+        monsterIds: ["melvorF:FoeA"],
+      },
+      {
+        id: "melvorF:Broken",
+        name: "Broken",
+        levelReq: 1,
+        currencyPercent: 10,
+        monsterIds: ["melvorF:FoeA"],
+        filterUnavailable: true,
+      },
+    ];
+    snap.items["melvorD:Bones"] = {
+      id: "melvorD:Bones",
+      name: "Bones",
+      discovered: true,
+      bankQty: 1000,
+      equipped: false,
+      sellsForGp: 5,
+      type: "Bones",
+      category: "Misc",
+      sources: [],
+    };
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+    const methods = [...currentCombatMethods(snap, config)];
+    const normal = methods.filter(
+      (method) => method.sourceKind === "special" && method.sourceId === "melvorF:Normal"
+    );
+    const base = normal.find(
+      (method) => method.id === "combat:slayer-task:melvorF:Normal:attack:safe"
+    );
+    expect(base).toBeDefined();
+    expect(base!.name).toContain("random target");
+    expect(base!.name).not.toContain("Foe A");
+    expect(base!.setup.some((line) => line.includes("random target"))).toBe(true);
+    expect(base!.setup.some((line) => line.includes("New task cost: 2000 Slayer Coins"))).toBe(true);
+    expect(base!.firstBatchInputs?.["melvorD:SlayerCoins"]).toBe(2000);
+    expect(base!.inputs["melvorD:SlayerCoins"]).toBeUndefined();
+    expect(base!.outputs["melvorD:SlayerCoins"]).toBeCloseTo(42600, 4);
+    expect(base!.xp["melvorD:Slayer"]).toBeCloseTo(42600, 4);
+    expect(base!.outputs["melvorF:TaskDrop"]).toBeCloseTo(142, 4);
+    expect(base!.skillPetRolls?.some((roll) => roll.skillId === "melvorD:Slayer" && roll.rolls > 0)).toBe(
+      true
+    );
+    expect(
+      base!.skillPetRolls?.some((roll) => roll.skillId === "melvorD:Prayer" && roll.rolls > 0)
+    ).toBe(true);
+
+    const extended = normal.find(
+      (method) => method.id === "combat:slayer-task:melvorF:Normal:attack:extended:safe"
+    );
+    expect(extended).toBeDefined();
+    expect(extended!.inputs["melvorD:SlayerCoins"]).toBe(800);
+    expect(extended!.firstBatchInputs?.["melvorD:SlayerCoins"]).toBe(2800);
+    expect(extended!.xp["melvorD:Slayer"]).toBeCloseTo(55800, 4);
+    expect(methods.some((method) => method.sourceId === "melvorF:Master")).toBe(false);
+    expect(methods.some((method) => method.sourceId === "melvorF:Broken")).toBe(false);
+    expect(
+      methods.some((method) => method.sourceId === "melvorF:Hard" && method.skillPetRolls?.some((roll) => roll.skillId === "melvorD:Slayer"))
+    ).toBe(true);
   });
 
   it("uses the flat cooking success fallback regardless of recipe mastery and honours a captured chance", () => {

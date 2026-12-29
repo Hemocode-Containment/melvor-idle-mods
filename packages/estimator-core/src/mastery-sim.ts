@@ -369,13 +369,57 @@ export function effectiveActionIntervalMs(
 }
 
 
-function preservationRatio(skill: SkillSnapshot, mods: SimModifiers, dynamicPct = 0): number {
+/** Effective input-preservation ratio for an ordinary action at the current setup. */
+export function preservationRatio(skill: SkillSnapshot, mods: SimModifiers, dynamicPct = 0): number {
   const pct =
     skill.preservationPct +
     mods.globalPreservationPct +
     sumRecord(mods.skillPreservationBonusPct, skill.id) +
     dynamicPct;
   return effectivePreservationRatio(pct, skill.preservationCapPct - BASE_PRESERVATION_CAP_PCT, false);
+}
+
+/** Item-doubling multiplier for one ordinary action, including skill-specific mastery bonuses. */
+export function actionDoublingMultiplier(
+  skill: SkillSnapshot,
+  act: MasteryActionSnapshot,
+  mods: SimModifiers,
+  masteryLevel: number = act.masteryLevel
+): number {
+  const masteryDblBonus =
+    skill.id === WOODCUTTING_ID || skill.id === MINING_ID || skill.id === FISHING_ID
+      ? masteryLevel * 0.4
+      : skill.id === SMITHING_ID
+        ? Math.floor(masteryLevel / 5) * 0.25 + (masteryLevel >= 99 ? 5 : 0)
+        : 0;
+  const dblPct =
+    skill.doublingPct +
+    mods.globalDoublingPct +
+    (mods.skillDoublingBonusPct[skill.id] ?? 0) +
+    masteryDblBonus;
+  return effectiveDoublingMultiplier(dblPct, false) * (mods.skillDoubleItemsFlag[skill.id] ? 2 : 1);
+}
+
+/**
+ * Expected primary-product quantity from one ordinary action, including mastery, doubling,
+ * quantity bonuses and the live skill state already captured on the snapshot.
+ */
+export function actionOutputQuantity(
+  skill: SkillSnapshot,
+  act: MasteryActionSnapshot,
+  mods: SimModifiers,
+  masteryLevel: number = act.masteryLevel
+): number {
+  const rcMasteryExtra =
+    skill.id === "melvorD:Runecrafting" ? Math.floor(masteryLevel / 15) : 0;
+  const baseOut =
+    Math.max(1, act.productQty) +
+    rcMasteryExtra +
+    skill.flatPrimaryQty +
+    (mods.skillFlatBasePrimaryQty[skill.id] ?? 0);
+  const qtyScale = 1 + (skill.primaryQtyPct + (mods.skillAdditionalProductPct[skill.id] ?? 0)) / 100;
+  const extraFlat = mods.skillFlatAdditionalPrimaryQty[skill.id] ?? 0;
+  return Math.max(0, (baseOut * qtyScale + extraFlat) * actionDoublingMultiplier(skill, act, mods, masteryLevel));
 }
 
 /**
@@ -1240,30 +1284,14 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
       markHerbloreTiers(tg.s, fromLevel, tg.s.level);
       const coveredNow = covered(tg.r);
       if (tg.s.act.productId) {
-        const masteryDblBonus =
-          skill.id === WOODCUTTING_ID || skill.id === MINING_ID || skill.id === FISHING_ID
-            ? tg.s.level * 0.4
-            : skill.id === SMITHING_ID
-              ? Math.floor(tg.s.level / 5) * 0.25 + (tg.s.level >= 99 ? 5 : 0)
-              : 0;
-        const rcMasteryExtra =
-          skill.id === "melvorD:Runecrafting" ? Math.floor(tg.s.level / 15) : 0;
-        const dblPct =
-          skill.doublingPct +
-          mods.globalDoublingPct +
-          (mods.skillDoublingBonusPct[skill.id] ?? 0) +
-          dyn.doublingPct +
-          masteryDblBonus;
-        const dblMult =
-          effectiveDoublingMultiplier(dblPct, false) * (mods.skillDoubleItemsFlag[skill.id] ? 2 : 1);
-        const baseOut =
-          Math.max(1, tg.s.act.productQty) +
-          rcMasteryExtra +
-          skill.flatPrimaryQty +
-          (mods.skillFlatBasePrimaryQty[skill.id] ?? 0);
-        const qtyScale = 1 + (skill.primaryQtyPct + (mods.skillAdditionalProductPct[skill.id] ?? 0)) / 100;
-        const extraFlat = mods.skillFlatAdditionalPrimaryQty[skill.id] ?? 0;
-        const outUnits = actions * (baseOut * qtyScale + extraFlat) * dblMult;
+        const outUnits =
+          actions *
+          actionOutputQuantity(
+            skill,
+            tg.s.act,
+            { ...mods, globalDoublingPct: mods.globalDoublingPct + dyn.doublingPct },
+            tg.s.level
+          );
         if (outUnits > 0) {
           produced.set(tg.s.act.productId, (produced.get(tg.s.act.productId) ?? 0) + outUnits);
         }
@@ -1674,6 +1702,10 @@ export function affectedMasterySkills(mods: SimModifiers, snapshot?: CompletionS
     if (v !== 0 && (!snapshot || (snapshot.skills[id]?.level ?? 1) < 99)) {
       out.add(id);
     }
+  }
+  // Special catches displace fish and change Fishing's pre-99 leveling credit.
+  if (mods.fishingSpecialBonusPct !== 0 && (!snapshot || (snapshot.skills[FISHING_ID]?.level ?? 99) < 99)) {
+    out.add(FISHING_ID);
   }
   if (
     (mods.miningNodeRespawnIntervalPct ?? 0) !== 0 ||

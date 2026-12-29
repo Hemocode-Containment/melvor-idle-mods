@@ -639,6 +639,99 @@ export function simulateFarmingMastery(params: {
   };
 }
 
+/** Per-batch wall time, inputs, expected outputs and XP for one crop across the available plots. */
+export interface FarmingCropBatch {
+  plots: number;
+  growthHours: number;
+  baseGrowthHours: number;
+  harvestQty: number;
+  xpPerHarvest: number;
+  actionMxpPerHarvest: number;
+  poolMxpPerHarvest: number;
+  seedItemId?: string;
+  seedCostQty: number;
+  netSeedsPerHarvest: number;
+}
+
+/** Current harvest outputs, XP, seed need and elapsed growth time for one crop across available plots. */
+export function currentFarmingCropBatch(
+  snapshot: CompletionSnapshot,
+  skill: SkillSnapshot,
+  act: MasteryActionSnapshot,
+  mods: SimModifiers,
+  dailyUptimeHours = 24
+): FarmingCropBatch | undefined {
+  const cat = inferFarmCategory(act);
+  const plots = plotsAvailableForCategory(snapshot, cat, skill.level);
+  if (!(plots > 0)) return undefined;
+  const metrics = harvestMetricsForCrop({
+    snapshot,
+    skill,
+    act,
+    cat,
+    mods,
+    masteryLevel: act.masteryLevel,
+    poolXp: skill.masteryPoolXp,
+    dailyUptimeHours,
+  });
+  const catMeta = snapshot.farmingCatalog?.categories?.[cat];
+  const returnSeeds = catMeta?.returnSeeds ?? cat !== "melvorD:Tree";
+  const seedCostQty = Math.max(1, act.seedCostQty ?? act.inputs[0]?.quantity ?? 1);
+  const seedItemId = act.seedItemId ?? act.inputs[0]?.itemId;
+  const netSeedsPerHarvest = expectedNetSeedsPerHarvest(seedCostQty, act.masteryLevel, returnSeeds);
+  return {
+    plots,
+    growthHours: metrics.growthHours,
+    baseGrowthHours: metrics.baseGrowthHours,
+    harvestQty: metrics.harvestQty,
+    xpPerHarvest: metrics.xpPerHarvest,
+    actionMxpPerHarvest: metrics.actionMxpPerHarvest,
+    poolMxpPerHarvest: metrics.poolMxpPerHarvest,
+    ...(seedItemId ? { seedItemId } : {}),
+    seedCostQty,
+    netSeedsPerHarvest,
+  };
+}
+
+/** Shared Township XP multiplier from live skill, Education, health and halving modifiers. */
+export function townshipXpMultiplier(
+  snapshot: CompletionSnapshot,
+  skill: SkillSnapshot,
+  mods: SimModifiers
+): number {
+  const eduScale = 1 + Math.max(0, snapshot.townshipCatalog?.educationPct ?? 0) / 100;
+  const healthScale = Math.max(0.25, Math.min(1, (snapshot.townshipCatalog?.healthPct ?? 100) / 100));
+  const rawXpPct =
+    skill.xpModPct +
+    mods.globalSkillXpPct +
+    mods.nonCombatSkillXpPct +
+    (mods.skillXpBonusPct[TOWNSHIP_ID] ?? 0);
+  return (
+    Math.max(0.25, 1 + rawXpPct / 100) *
+    (snapshot.globalModifiers.halveSkillXp ? 0.5 : 1) *
+    eduScale *
+    healthScale
+  );
+}
+
+/** Current hourly Township tick XP, tax GP and passive attention. */
+export function currentTownshipTick(
+  snapshot: CompletionSnapshot,
+  skill: SkillSnapshot,
+  mods: SimModifiers
+): { xp: number; gp: number; activityHours: number } {
+  const population = Math.max(
+    400,
+    snapshot.townshipPopulation ??
+      (skill.level >= 90 ? 22_000 : Math.max(800, skill.level * 240))
+  );
+  return {
+    xp: population * townshipXpMultiplier(snapshot, skill, mods),
+    gp: Math.max(0, snapshot.townshipGpPerHour ?? 0),
+    activityHours: 0.0005,
+  };
+}
+
 /**
  * Township progression using live population, Education, Happiness, Health, and Skill XP modifiers.
  */
@@ -656,18 +749,7 @@ export function simulateTownshipProgression(
     snapshot.townshipPopulation ??
       (skill.level >= 90 ? 22_000 : Math.max(800, skill.level * 240))
   );
-  const eduScale = 1 + Math.max(0, snapshot.townshipCatalog?.educationPct ?? 0) / 100;
-  const healthScale = Math.max(0.25, Math.min(1, (snapshot.townshipCatalog?.healthPct ?? 100) / 100));
-  const rawXpPct =
-    skill.xpModPct +
-    mods.globalSkillXpPct +
-    mods.nonCombatSkillXpPct +
-    (mods.skillXpBonusPct[TOWNSHIP_ID] ?? 0);
-  const xpMult =
-    Math.max(0.25, 1 + rawXpPct / 100) *
-    (snapshot.globalModifiers.halveSkillXp ? 0.5 : 1) *
-    eduScale *
-    healthScale;
+  const xpMult = townshipXpMultiplier(snapshot, skill, mods);
   const housing = snapshot.townshipCatalog?.housingBuildings;
   const brackets = [1, 20, 40, 60, 80, 99];
   let cursorXp = skill.xp;

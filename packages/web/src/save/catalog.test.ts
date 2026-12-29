@@ -28,12 +28,28 @@ interface CatalogSpecial {
   stunTurns?: number;
 }
 
+interface CatalogSummoningAction {
+  id: string;
+  itemCosts: Array<{ itemId: string; quantity: number }>;
+  alternativeCosts?: Array<{
+    itemCosts: Array<{ itemId: string; quantity: number }>;
+    quantityMultiplier: number;
+  }>;
+  nonShardOptions?: Array<{ itemId: string; quantity: number }>;
+  currencyCosts?: Array<{ currencyId: string; quantity: number }>;
+}
+
 interface CatalogShape {
   format: string;
   allItemModifiers?: Record<string, unknown>;
   itemStatModifiers?: Record<string, unknown>;
+  skillTemplates?: Array<{
+    id: string;
+    actions: CatalogSummoningAction[];
+    poolBonuses: unknown[];
+  }>;
   data: {
-    items: Array<{ id: string }>;
+    items: Array<{ id: string; sellsForGp?: number }>;
     monsters: Array<{ base: CatalogMonsterBase }>;
     combatCatalog: {
       equipment: Record<string, { specialAttacks?: CatalogSpecial[] }>;
@@ -60,7 +76,16 @@ describe("committed static catalog", () => {
     const catalog = JSON.parse(raw) as {
       format: string;
       data: { items: unknown[]; monsters: unknown[]; pets: unknown[] };
-      skillTemplates: Array<{ id: string; actions: unknown[]; poolBonuses: unknown[] }>;
+      skillTemplates: Array<{
+        id: string;
+        actions: Array<{
+          id: string;
+          itemCosts: Array<{ itemId: string; quantity: number }>;
+          nonShardOptions?: Array<{ itemId: string; quantity: number }>;
+          currencyCosts?: Array<{ currencyId: string; quantity: number }>;
+        }>;
+        poolBonuses: unknown[];
+      }>;
       petModifiers: Record<string, unknown>;
     };
 
@@ -145,5 +170,73 @@ describe("committed static catalog", () => {
       playerAttacks: playerAttackKeys.filter((id) => !playerAttackIds.has(id) && !playerAttackIds.has(short(id))),
       items: itemKeys.filter((id) => !itemIds.has(id)),
     }).toEqual({ monsterAttacks: [], playerAttacks: [], items: [] });
+  });
+
+  it("stores neutral full-base Summoning recipe alternatives and separate fixed currencies", () => {
+    const catalog = readCatalog();
+    const summoning = catalog.skillTemplates?.find((s) => s.id === "melvorD:Summoning");
+    expect(summoning).toBeDefined();
+    const actionById = new Map<string, CatalogSummoningAction>((summoning?.actions ?? []).map((a) => [a.id, a]));
+    const expectedOptionCounts: Record<string, number> = {
+      "melvorF:GolbinThief": 8, "melvorF:Occultist": 1, "melvorF:Wolf": 32, "melvorF:Ent": 9,
+      "melvorF:Mole": 10, "melvorF:Octopus": 19, "melvorF:Minotaur": 8, "melvorF:Centaur": 14,
+      "melvorF:Witch": 14, "melvorF:Pig": 32, "melvorF:Crow": 6, "melvorF:Leprechaun": 0,
+      "melvorF:Cyclops": 0, "melvorF:Yak": 8, "melvorF:Unicorn": 1, "melvorF:Dragon": 1,
+      "melvorF:Monkey": 20, "melvorF:Salamander": 9, "melvorF:Bear": 8, "melvorF:Devil": 5,
+    };
+    expect(Object.keys(expectedOptionCounts).sort()).toEqual([...actionById.keys()].sort());
+    const sellsFor = new Map(catalog.data.items.map((item) => [item.id, item.sellsForGp]));
+    for (const [id, count] of Object.entries(expectedOptionCounts)) {
+      const action = actionById.get(id);
+      expect(action?.nonShardOptions, id).toHaveLength(count);
+      for (const option of action?.nonShardOptions ?? []) {
+        expect(option.quantity, option.itemId).toBe(Math.ceil(1000 / Math.max(20, sellsFor.get(option.itemId) ?? 0)));
+      }
+    }
+    expect(actionById.get("melvorF:Monkey")?.nonShardOptions).toContainEqual({
+      itemId: "melvorF:Silver_Topaz_Ring",
+      quantity: 6,
+    });
+    expect(actionById.get("melvorF:Monkey")?.itemCosts).toHaveLength(3);
+    expect(actionById.get("melvorF:Leprechaun")?.nonShardOptions).toEqual([]);
+    expect(actionById.get("melvorF:Leprechaun")?.currencyCosts).toEqual([{ currencyId: "melvorD:GP", quantity: 1000 }]);
+    expect(actionById.get("melvorF:Cyclops")?.currencyCosts).toEqual([{ currencyId: "melvorD:SlayerCoins", quantity: 1000 }]);
+  });
+
+  it("stores Fishing area fish IDs and access metadata for current rate evaluation", () => {
+    const catalog = readCatalog() as CatalogShape & {
+      fishingAreas: Array<{
+        id: string;
+        fishIds?: string[];
+        isSecret?: boolean;
+        requiredItemId?: string;
+      }>;
+    };
+    const byId = new Map(catalog.fishingAreas.map((area) => [area.id, area]));
+    expect(byId.get("melvorD:ShallowShores")?.fishIds).toEqual([
+      "melvorD:Raw_Shrimp", "melvorD:Raw_Lobster", "melvorD:Raw_Crab",
+    ]);
+    expect(byId.get("melvorD:BarbarianFishing")?.requiredItemId).toBe("melvorD:Barbarian_Gloves");
+    expect(byId.get("melvorD:SecretArea")).toMatchObject({
+      isSecret: true,
+      fishIds: ["melvorD:Raw_Seahorse", "melvorD:Raw_Skeleton_Fish", "melvorD:Raw_Magic_Fish"],
+    });
+  });
+
+  it("stores verified base-game Arrow Shaft alternatives with their output multipliers", () => {
+    const catalog = readCatalog();
+    const fletching = catalog.skillTemplates?.find((s) => s.id === "melvorD:Fletching");
+    const action = fletching?.actions.find((a) => a.id === "melvorF:Arrow_Shafts");
+    expect(action?.alternativeCosts).toEqual([
+      { itemCosts: [{ itemId: "melvorD:Normal_Logs", quantity: 1 }], quantityMultiplier: 1 },
+      { itemCosts: [{ itemId: "melvorD:Oak_Logs", quantity: 1 }], quantityMultiplier: 2 },
+      { itemCosts: [{ itemId: "melvorD:Willow_Logs", quantity: 1 }], quantityMultiplier: 3 },
+      { itemCosts: [{ itemId: "melvorD:Teak_Logs", quantity: 1 }], quantityMultiplier: 4 },
+      { itemCosts: [{ itemId: "melvorD:Maple_Logs", quantity: 1 }], quantityMultiplier: 5 },
+      { itemCosts: [{ itemId: "melvorD:Mahogany_Logs", quantity: 1 }], quantityMultiplier: 6 },
+      { itemCosts: [{ itemId: "melvorD:Yew_Logs", quantity: 1 }], quantityMultiplier: 7 },
+      { itemCosts: [{ itemId: "melvorD:Magic_Logs", quantity: 1 }], quantityMultiplier: 8 },
+      { itemCosts: [{ itemId: "melvorD:Redwood_Logs", quantity: 1 }], quantityMultiplier: 9 },
+    ]);
   });
 });

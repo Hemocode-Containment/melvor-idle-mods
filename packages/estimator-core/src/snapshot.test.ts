@@ -1342,4 +1342,120 @@ describe("snapshot", () => {
     const topazSrc2 = snap2.items["melvorD:Topaz"]?.sources.find((s) => s.sourceName === "Mining: Gem drop");
     expect(topazSrc2?.probability).toBeCloseTo(0.055, 6);
   });
+
+  it("keeps Summoning alternatives and currencies separate from shards and captures live reductions", () => {
+    const monkeyQuery = {
+      skillId: "melvorD:Summoning",
+      actionId: "melvorF:Monkey",
+      categoryId: "melvorD:TabletsFamiliars",
+      realmId: "melvorD:Melvor",
+    };
+    const mockGame = {
+      defaultRealm: { id: "melvorD:Melvor" },
+      skills: {
+        allObjects: [{
+          id: "melvorD:Summoning",
+          namespace: "melvorD",
+          name: "Summoning",
+          level: 99,
+          virtualLevel: 99,
+          xp: 13_034_431,
+          isCombat: false,
+          hasMastery: true,
+          isUnlocked: true,
+          baseInterval: 5000,
+          actions: {
+            allObjects: [{
+              id: "melvorF:Monkey",
+              namespace: "melvorF",
+              name: "Monkey",
+              level: 55,
+              baseQuantity: 25,
+              baseExperience: 26,
+              product: { id: "melvorF:Monkey_Tablet" },
+              itemCosts: [
+                { item: { id: "melvorF:Summoning_Shard_Green" }, quantity: 10 },
+                { item: { id: "melvorF:Summoning_Shard_Silver" }, quantity: 8 },
+                { item: { id: "melvorF:Summoning_Shard_Black" }, quantity: 6 },
+              ],
+              nonShardOptions: [{ itemId: "melvorF:Silver_Topaz_Ring", quantity: 6 }],
+              currencyCosts: [],
+              category: { id: "melvorD:TabletsFamiliars" },
+              tier: 3,
+            }, {
+              id: "melvorF:Leprechaun",
+              namespace: "melvorF",
+              name: "Leprechaun",
+              level: 45,
+              baseQuantity: 25,
+              baseExperience: 23,
+              product: { id: "melvorF:Leprechaun_Tablet" },
+              itemCosts: [
+                { item: { id: "melvorF:Summoning_Shard_Green" }, quantity: 8 },
+                { item: { id: "melvorF:Summoning_Shard_Silver" }, quantity: 6 },
+              ],
+              nonShardOptions: [],
+              currencyCosts: [{ currency: { id: "melvorD:GP" }, quantity: 1000 }],
+              category: { id: "melvorD:TabletsFamiliars" },
+              tier: 2,
+            }],
+          },
+          actionMastery: new Map(),
+          getActionModifierQuery: (action: unknown) => {
+            if (action && typeof action === "object" && "id" in action && action.id === "melvorF:Monkey") {
+              return monkeyQuery;
+            }
+            return undefined;
+          },
+        }],
+      },
+      items: {
+        allObjects: [
+          { id: "melvorF:Silver_Topaz_Ring", namespace: "melvorF", name: "Silver Topaz Ring", sellsFor: { quantity: 180 }, type: "Ring", category: "Combat" },
+          { id: "melvorF:Summoning_Shard_Green", namespace: "melvorF", name: "Green Shard", sellsFor: { quantity: 0 }, type: "Shard", category: "Summoning" },
+          { id: "melvorF:Summoning_Shard_Silver", namespace: "melvorF", name: "Silver Shard", sellsFor: { quantity: 0 }, type: "Shard", category: "Summoning" },
+          { id: "melvorF:Summoning_Shard_Black", namespace: "melvorF", name: "Black Shard", sellsFor: { quantity: 0 }, type: "Shard", category: "Summoning" },
+        ],
+        equipment: { allObjects: [] },
+        getObjectByID: () => undefined,
+      },
+      modifiers: {
+        getValue: (id: string, query?: unknown) => {
+          if (id === "melvorD:skillCostReduction") return query === monkeyQuery ? 10 : 0;
+          if (id === "melvorD:nonShardSummoningCostReduction") return query === monkeyQuery ? 5 : 0;
+          if (id === "melvorD:flatSummoningShardCost") return query === monkeyQuery ? -1 : 0;
+          if (id === "melvorD:flatTier3SummoningShardCost") return -1;
+          return 0;
+        },
+      },
+      monsters: { allObjects: [] },
+      dungeons: { allObjects: [] },
+      combatAreas: { allObjects: [] },
+      slayerAreas: { allObjects: [] },
+      pets: { allObjects: [] },
+      shop: { purchases: { allObjects: [] }, upgradesPurchased: new Map() },
+      bank: { getQty: () => 0 },
+      stats: { itemFindCount: () => 0, monsterKillCount: () => 0 },
+      combat: { player: { stats: { maxHitpoints: 100 }, equipment: { equippedArray: [] } } },
+      completion: {},
+    } as unknown as Game;
+    const snap = captureCompletionSnapshot(mockGame);
+    const actions = snap.skills["melvorD:Summoning"]?.masteryActions ?? [];
+    const monkey = actions.find((a) => a.id === "melvorF:Monkey");
+    const leprechaun = actions.find((a) => a.id === "melvorF:Leprechaun");
+    expect(monkey?.inputs).toEqual([
+      { itemId: "melvorF:Summoning_Shard_Green", quantity: 10 },
+      { itemId: "melvorF:Summoning_Shard_Silver", quantity: 8 },
+      { itemId: "melvorF:Summoning_Shard_Black", quantity: 6 },
+    ]);
+    expect(monkey?.nonShardOptions).toEqual([{ itemId: "melvorF:Silver_Topaz_Ring", quantity: 6 }]);
+    expect(monkey?.currencyCosts).toEqual([]);
+    expect(monkey?.summoningCostModifiers).toEqual({
+      shardCostReductionPct: 10,
+      nonShardCostReductionPct: 15,
+      flatShardCost: -2,
+    });
+    expect(leprechaun?.nonShardOptions).toEqual([]);
+    expect(leprechaun?.currencyCosts).toEqual([{ currencyId: "melvorD:GP", quantity: 1000 }]);
+  });
 });

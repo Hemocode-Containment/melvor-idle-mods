@@ -446,6 +446,10 @@ label {
   color: var(--accent-fg);
 }
 
+.tab-btn .section-spinner {
+  margin-right: 0;
+}
+
 .tab-panel {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -512,6 +516,10 @@ label {
 .filterable-table .table-wrap {
   max-height: min(70vh, 640px);
   overflow-y: auto;
+}
+
+.gp-skill-comparison td:nth-child(2) {
+  white-space: pre-line;
 }
 
 table {
@@ -584,7 +592,61 @@ details.skill-details summary {
   padding: 4px 0;
 }
 
+.section-spinner {
+  display: inline-block;
+  width: 0.9em;
+  height: 0.9em;
+  margin-right: 0.4em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  box-sizing: border-box;
+  vertical-align: -0.1em;
+  animation: section-spin 0.8s linear infinite;
+}
+
+@keyframes section-spin {
+  to { transform: rotate(1turn); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .section-spinner { animation: none; }
+}
+
+.skillcape-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px 12px;
+  margin: 10px 0;
+}
+
+.skillcape-row > details {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.analysis-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.skillcape-row > .analysis-action {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
 @media (max-width: 640px) {
+  .skillcape-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .skillcape-row > .analysis-action {
+    flex-direction: row;
+    align-items: center;
+  }
   body {
     padding: 10px max(10px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
   }

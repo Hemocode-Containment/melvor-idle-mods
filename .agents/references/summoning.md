@@ -29,6 +29,13 @@ Read this file when planning Summoning tablet crafting, shard budgeting, mark un
 - **Tier 3 `Bear` & `Devil` shard cost**: `10` Green + `8` Silver + `6` Black Shards per craft.
 - **Bear herb quantities (base)**: `50` Garum / Sourweed / Mantalyme, `25` Lemontyle, `12` Oxilyme, `6` Poraxx, `4` Pigtayle, or `3` Barrentoe.
 
+## Recipe Inputs (Melvor Idle v1.3.1)
+
+- **Authoritative base list**: [Module:GameData/data revision 86471](https://wiki.melvoridle.com/index.php?title=Module:GameData/data&oldid=86471) (`gameVersion: "1.3.1"`, `fileVersion: "12094"`) provides all 20 full-base recipes and their `nonShardItemCosts` (205 alternatives). All option prices match the committed catalog's item `sellsForGp`; official client build 12097 confirms the formulas below (`summoning.js`, `artisanSkill.js`, `skill.js`).
+- **Neutral quantities**: Target 1,000 GP per batch divided by `max(20, item.sellsForGp)`, rounded up, floored at 1. Changes to `25` tablets per craft come from Mastery, Skillcape, potions and gear, not the base recipe.
+- **Alternative selection**: Each recipe chooses **one** non-shard option per batch; fixed shard costs still always apply. `Leprechaun` has no item alternatives and costs `1,000 GP`; `Cyclops` also has no item alternatives and costs `1,000 Slayer Coins`. Their fixed currencies are separate from shard `itemCosts`. `Monkey` has 20 ring alternatives (`Silver_Topaz_Ring` starts at 6).
+- **Reductions when crafting**: Generic `skillCostReduction` and `nonShardSummoningCostReduction` apply to non-shard items and currencies (Summoning caps combined reduction at 80%); generic reduction applies to shards. `Salamander` ignores non-shard item reduction when `disableSalamanderItemReduction` is active. Mastery gives +5% at levels 10–90 and +5% at 99 (non-shard only); level 50 and 99 each give -1 shard, and Mastery Pool 25%/95% give -1 shard for tiers 1+2 / tier 3. Apply percentage to the **unrounded** base price-derived quantity, `ceil`, subtract flat cost (shards only), floor at 1. Capture/catalog stores neutral inputs and applies character reductions at use, not capture.
+
 ## XP Formula & Key Skilling Synergies
 
 - **Usage XP**: Most Summoning XP comes from *using* tablets rather than crafting them:

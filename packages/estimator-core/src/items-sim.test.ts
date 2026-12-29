@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { evaluateBestMonsterFight } from "./combat-sim.ts";
+import { indexCurrentMethods } from "./current-methods.ts";
+import type { CurrentMethod } from "./current-method-model.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import type { BaseItemSnapshot, CompletionSnapshot, SkillSnapshot } from "./types.ts";
@@ -148,6 +150,45 @@ function makeSnapshot(items: Record<string, BaseItemSnapshot>, overrides: Partia
     },
     ...overrides,
   };
+}
+
+/** One sellable fish with a catalog area and no competing profit beyond the milestone Mining fallback. */
+function makeFishingSaleSnapshot(): CompletionSnapshot {
+  const fishId = "melvorD:Raw_Fish";
+  const snapshot = makeSnapshot(
+    { [fishId]: { ...makeItem(fishId), sellsForGp: 10_000 } },
+    {
+      skillCatalog: {
+        fishingAreas: [{
+          id: "test:SaleArea",
+          name: "Sale Area",
+          isSecret: false,
+          fishChance: 75,
+          junkChance: 15,
+          specialChance: 10,
+          fishIds: [fishId],
+        }],
+        fishingSpecialWeights: [],
+        miningGemWeights: [],
+        herbloreTierMasteryLevels: [],
+        summoningMarkLevels: [],
+      },
+    },
+  );
+  snapshot.skills = { "melvorD:Fishing": snapshot.skills["melvorD:Fishing"]! };
+  snapshot.skills["melvorD:Fishing"]!.masteryActions = [{
+    id: fishId,
+    name: "Fish",
+    levelReq: 1,
+    masteryLevel: 99,
+    masteryXp: 13_034_431,
+    baseIntervalMs: 1000,
+    baseXp: 10,
+    productId: fishId,
+    productQty: 1,
+    inputs: [],
+  }];
+  return snapshot;
 }
 
 describe("items-sim", () => {
@@ -525,7 +566,7 @@ describe("items-sim", () => {
       const snapshot = course(1);
       const mods = emptySimModifiers();
       const owned = estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "owned" });
-      expect(owned.bestMethodName).toBe("Agility Course");
+      expect(owned.bestMethodName).toBe("Agility: Built obstacle course");
       // 9250 GP per 1450 + 400 ms; the live skill modifiers are already included.
       expect(owned.activeGpPerHour).toBeCloseTo(18_000_000);
 
@@ -754,6 +795,79 @@ describe("items-sim", () => {
     expect(unlockedGp.townHallBreakEvenHours!).toBeLessThan(250);
   });
 
+  it("values raw fish sales after live and simulated special shifts and junk removal", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const mods = emptySimModifiers();
+    const run = () => estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
+    const fullCatchRate = 10_000 * 3600;
+
+    expect(run().activeGpPerHour).toBeCloseTo(0.75 * fullCatchRate);
+    snapshot.globalModifiers.fishingSpecialShiftPct = 5;
+    expect(run().activeGpPerHour).toBeCloseTo(0.70 * fullCatchRate);
+    mods.fishingSpecialBonusPct = 10;
+    expect(run().activeGpPerHour).toBeCloseTo(0.60 * fullCatchRate);
+    snapshot.globalModifiers.cannotFishJunk = true;
+    expect(run().activeGpPerHour).toBeCloseTo(0.75 * fullCatchRate);
+  });
+
+  it("uses the Fishing fallback only without modeled fish areas, not when specials cap out", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const mods = emptySimModifiers();
+    mods.fishingSpecialBonusPct = 100;
+    const run = () => estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
+
+    expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });
+
+    delete snapshot.skillCatalog;
+    snapshot.skills["melvorD:Fishing"]!.masteryActions = [];
+    expect(run()).toMatchObject({
+      bestMethodName: "Fishing (Whales / Magic Fish)",
+      activeGpPerHour: 1_350_000,
+    });
+  });
+
+  it("excludes modeled fish behind a secret or required-equipment lock", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const area = snapshot.skillCatalog!.fishingAreas[0]!;
+    const bottle = makeItem("melvorD:Message_In_A_Bottle");
+    const gear = { ...makeItem("test:FishingGear"), equipped: true };
+    snapshot.items[bottle.id] = bottle;
+    snapshot.items[gear.id] = gear;
+    area.isSecret = true;
+    area.requiredItemId = gear.id;
+    const run = () => estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "milestone" });
+
+    expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });
+    bottle.discovered = true;
+    expect(run().bestMethodName).toBe("Fishing (Fish)");
+    gear.equipped = false;
+    expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });
+  });
+
+  it("pays Pig+Octopus on successful fish catches but charges upkeep on every attempt", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const cooking = makeSkill("melvorD:Cooking", "Cooking", 99, 13_500_000);
+    const raw = snapshot.skills["melvorD:Fishing"]!.masteryActions[0]!;
+    const cookedId = "melvorD:Cooked_Fish";
+    cooking.masteryActions = [{
+      ...raw,
+      id: cookedId,
+      productId: cookedId,
+      inputs: [{ itemId: raw.productId!, quantity: 1 }],
+    }];
+    snapshot.skills[cooking.id] = cooking;
+    snapshot.items[cookedId] = { ...makeItem(cookedId), sellsForGp: 10_000 };
+    snapshot.unlockedSummoningSynergies = ["melvorF:Octopus|melvorF:Pig"];
+    snapshot.globalModifiers.fishingSpecialShiftPct = 5;
+    const mods = emptySimModifiers();
+    mods.fishingSpecialBonusPct = 10;
+
+    const economy = estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
+    expect(economy.bestMethodName).toBe("Fishing (Fish, Pig+Octopus)");
+    // Without a Summoning skill fixture, tablet overhead is 180 GP and 0.00008 h per attempt.
+    expect(economy.activeGpPerHour).toBeCloseTo((0.6 * (10_000 + 0.75 * 10_000) - 180) / (1 / 3600 + 0.00008));
+  });
+
   it("does not invent cooked GP for Pig+Octopus when a fish has no cooking recipe", () => {
     const fish = makeSkill("melvorD:Fishing", "Fishing", 99, 13_500_000);
     fish.masteryActions = [
@@ -813,7 +927,7 @@ describe("items-sim", () => {
       mods: emptySimModifiers(),
       progressionMode: "milestone",
     });
-    expect(owned.bestMethodName).toBe("Thieving (Near)");
+    expect(owned.bestMethodName).toBe("Thieving: Near");
     expect(milestone.bestMethodName).toBe("Thieving (Far)");
   });
 
@@ -823,6 +937,7 @@ describe("items-sim", () => {
       id: `melvorF:${name}`,
       productId: `melvorF:${name}`,
       productQty: 25,
+      nonShardOptions: [],
     });
     const snap = makeSnapshot({});
     snap.skills = {
@@ -837,13 +952,14 @@ describe("items-sim", () => {
     };
     snap.unlockedSummoningSynergies = ["melvorF:Leprechaun|melvorF:Monkey"];
     const met = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
-    expect(met.bestMethodName).toBe("Thieving (Knight, Leprechaun+Monkey)");
-    expect(met.bestMethodSetup).toEqual(["Craft and equip Leprechaun and Monkey tablets"]);
+    expect(met.bestMethodName).toBe("Thieving: Knight (Leprechaun+Monkey)");
+    expect(met.bestMethodSetup).toContain("Craft and equip Leprechaun and Monkey tablets");
+    expect(met.bestMethodSetup.some((step) => step.startsWith("Resupply: Summoning:"))).toBe(true);
 
     snap.skills["melvorD:Summoning"]!.level = 79;
     const short = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
-    expect(short.bestMethodName).toBe("Thieving (Knight)");
-    expect(short.bestMethodSetup).toEqual([]);
+    expect(short.bestMethodName).toBe("Thieving: Knight");
+    expect(short.bestMethodSetup).toEqual(["Knight"]);
   });
 
   it("keeps global GP and doubling off the Leprechaun+Monkey auto-sale", () => {
@@ -938,6 +1054,37 @@ describe("items-sim", () => {
     const eco = estimateDynamicGpEconomy({ snapshot: makeSnapshot({}), mods: emptySimModifiers() });
     expect(eco.activeGpPerHour).toBe(0);
     expect(eco.bestMethodName).toBe("");
+  });
+
+  it("Step 2 reports owned GP metadata from supplied current methods without selling bank stock", () => {
+    const snap = makeSnapshot({
+      "melvorD:Controlled_Fish": { ...makeItem("melvorD:Controlled_Fish"), bankQty: 100, sellsForGp: 1000 },
+    });
+    const method: CurrentMethod = {
+      id: "controlled:fishing-sale",
+      name: "Controlled Fishing Sale",
+      setup: ["Catch and sell one fish"],
+      leadSkillIds: ["melvorD:Fishing"],
+      hours: 1,
+      lane: "active",
+      xp: { "melvorD:Fishing": 10 },
+      outputs: { "melvorD:Controlled_Fish": 1 },
+      inputs: {},
+      gp: 0,
+      gpCost: 0,
+      idleSafe: true,
+    };
+    const methods = indexCurrentMethods(snap, [method]);
+    const eco = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      methods,
+    });
+    expect(eco.bestMethodName).toBe("Controlled Fishing Sale");
+    expect(eco.bestMethodSetup).toEqual(["Catch and sell one fish"]);
+    expect(eco.activeGpPerHour).toBeCloseTo(1000, 9);
+    expect(eco.townshipPassiveGpPerHour).toBe(0);
+    expect(eco.townHallAdvice).toBeUndefined();
   });
 
   it("classifies Town Hall advice with the Cape projection's payback test", () => {

@@ -51,6 +51,26 @@ export type CombatStyle = "melee" | "ranged" | "magic";
 export type MeleeSubStyle = "Attack" | "Strength" | "Defence";
 export type LoadoutProgressionMode = "owned" | "milestone";
 
+/** Optional consumable effects whose costs are accounted for by the current-save method. */
+export interface OwnedCombatSupplies {
+  usePrayer?: boolean;
+  potion?: { itemId: string; resistancePct?: number; diamondLuck?: boolean };
+  familiar?: {
+    itemId: string;
+    level: number;
+    maxHit: number;
+    resistancePct?: number;
+    accuracyPct?: number;
+    maxHitPct?: number;
+  };
+  /**
+   * Optional baseline spell policy. `best` (default) preserves optimized high-tier
+   * spell selection; `basic` prefers a spell whose unprovided runes have an accessible
+   * current source, falling back to the ordinary selector only if none exists.
+   */
+  spellPolicy?: "best" | "basic";
+}
+
 export interface VirtualCombatLoadout {
   style: CombatStyle;
   meleeSubStyle?: MeleeSubStyle;
@@ -101,6 +121,7 @@ export interface VirtualCombatLoadout {
   usesAmmo?: boolean;
   potionChargesPerHour?: number;
   summonTabletsPerHour?: number;
+  ownedSupplies?: OwnedCombatSupplies;
 }
 
 export interface DetailedMonsterFightResult {
@@ -126,6 +147,12 @@ export interface DetailedMonsterFightResult {
     /** Worst reachable stacks, capped at 50, used for the idle-safety HP floor. */
     reachable: number;
   };
+  isViable: boolean;
+  attackCyclesPerKill: number;
+  damagingHitsPerKill: number;
+  /** Expected landed single-attack hits eligible for Prayer XP/pet rolls on each kill. */
+  prayerRollsPerKill: number;
+  activeCombatSeconds: number;
   /** XP gained per kill before global skill XP multipliers are applied again (already includes style base XP). */
   xpPerKill: {
     attack: number;
@@ -744,19 +771,82 @@ function canCastSpell(
   return !sp.requiredItemId || equippedIds.has(sp.requiredItemId);
 }
 
+function sourceHasAccessibleRequirements(
+  snapshot: CompletionSnapshot,
+  source: { probability: number; quantity: number; requiresSlayerTasks?: number; requiresSkillId?: string; requiresLevel?: number; requiresDungeonId?: string; requiresDungeonCount?: number; requiresTownshipTasks?: number; requiresTownshipBuildings?: number; kind?: string; sourceId?: string }
+): boolean {
+  if (!(source.probability > 0) || !(source.quantity > 0)) return false;
+  if (source.requiresSlayerTasks) return false;
+  if (source.requiresSkillId) {
+    const skill = snapshot.skills[source.requiresSkillId];
+    if (!skill?.unlocked || skill.level < (source.requiresLevel ?? 1)) return false;
+  }
+  if (
+    source.requiresDungeonId &&
+    (snapshot.dungeons[source.requiresDungeonId]?.completions ?? 0) < (source.requiresDungeonCount ?? 1)
+  ) {
+    return false;
+  }
+  if ((snapshot.townshipTasksCompleted ?? 0) < (source.requiresTownshipTasks ?? 0)) return false;
+  if ((snapshot.townshipBuildingCount ?? 0) < (source.requiresTownshipBuildings ?? 0)) return false;
+  if (source.kind === "monster") {
+    const monster = snapshot.monsters[source.sourceId ?? ""];
+    if (!monster) return false;
+    if (monster.slayerLevelReq > (snapshot.skills["melvorD:Slayer"]?.level ?? 1)) return false;
+    if (
+      monster.slayerAreaRequiresDungeonId &&
+      (snapshot.dungeons[monster.slayerAreaRequiresDungeonId]?.completions ?? 0) < 1
+    ) {
+      return false;
+    }
+  } else if (source.kind === "dungeon") {
+    if (!snapshot.dungeons[source.sourceId ?? ""]) return false;
+  }
+  return true;
+}
+
+function itemHasAccessibleRenewableSource(snapshot: CompletionSnapshot, itemId: string): boolean {
+  const item = snapshot.items[itemId];
+  if (!item) return false;
+  return item.sources.some((source) => sourceHasAccessibleRequirements(snapshot, source));
+}
+
+function spellHasRenewableRunes(
+  snapshot: CompletionSnapshot,
+  spell: CombatSpellSnapshot,
+  slots?: Record<string, CombatEquipmentItemSnapshot>
+): boolean {
+  const infiniteProvided = new Set<string>();
+  const providedQty = new Map<string, number>();
+  for (const equipped of Object.values(slots ?? {})) {
+    for (const runeId of equipped.providedRunes ?? []) infiniteProvided.add(runeId);
+    for (const rune of equipped.providedRuneQuantities ?? []) {
+      providedQty.set(rune.itemId, (providedQty.get(rune.itemId) ?? 0) + rune.quantity);
+    }
+  }
+  for (const rune of spell.runesPerCast) {
+    if (infiniteProvided.has(rune.itemId)) continue;
+    const remaining = Math.max(0, rune.quantity - (providedQty.get(rune.itemId) ?? 0));
+    if (remaining > 0 && !itemHasAccessibleRenewableSource(snapshot, rune.itemId)) return false;
+  }
+  return true;
+}
+
 function selectBestSpell(
   spells: readonly CombatSpellSnapshot[],
   magicLevel: number,
   progressionMode: LoadoutProgressionMode,
   snapshot: CompletionSnapshot,
   slots: VirtualCombatLoadout["slots"],
-  magicDamageBonus = 0
+  magicDamageBonus = 0,
+  requireRenewableRunes = false
 ): CombatSpellSnapshot | undefined {
   const equippedIds = new Set(Object.values(slots).map((s) => s.id));
   let best: CombatSpellSnapshot | undefined;
   let bestEffectiveHit = -1;
   for (const sp of spells) {
     if (!canCastSpell(sp, magicLevel, progressionMode, snapshot, equippedIds)) continue;
+    if (requireRenewableRunes && !spellHasRenewableRunes(snapshot, sp, slots)) continue;
     const baseEffHit = sp.allowDamageModifiers
       ? sp.maxHit * (1 + magicDamageBonus / 100) * (1 + (magicLevel + 1) / 200)
       : sp.maxHit;
@@ -825,6 +915,7 @@ export function buildVirtualCombatLoadout(params: {
   preferDragonbreathShield?: boolean;
   preferDefense?: boolean;
   isSlayerTask?: boolean;
+  ownedSupplies?: OwnedCombatSupplies;
 }): VirtualCombatLoadout {
   const {
     snapshot,
@@ -837,6 +928,7 @@ export function buildVirtualCombatLoadout(params: {
     preferDragonbreathShield = false,
     preferDefense = false,
     isSlayerTask = false,
+    ownedSupplies,
   } = params;
 
   let snapCache = VIRTUAL_LOADOUT_CACHE.get(snapshot);
@@ -850,7 +942,7 @@ export function buildVirtualCombatLoadout(params: {
         .map(([k, v]) => `${k}:${v}`)
         .join(",")
     : "";
-  const cacheKey = `${style}|${progressionMode}|${preferDefense ? 1 : 0}|${isSlayerTask ? 1 : 0}|${requiredSlayerItemId ?? ""}|${preferDragonbreathShield ? 1 : 0}|${style === "melee" ? meleeSubStyle : ""}|${lvlKey}|${combatModsCacheKey(mods)}`;
+  const cacheKey = `${style}|${progressionMode}|${preferDefense ? 1 : 0}|${isSlayerTask ? 1 : 0}|${requiredSlayerItemId ?? ""}|${preferDragonbreathShield ? 1 : 0}|${style === "melee" ? meleeSubStyle : ""}|${lvlKey}|${combatModsCacheKey(mods)}|${ownedSupplies ? JSON.stringify(ownedSupplies) : ""}`;
   const cachedLoadout = snapCache.get(cacheKey);
   if (cachedLoadout) return cachedLoadout;
 
@@ -945,6 +1037,7 @@ export function buildVirtualCombatLoadout(params: {
   const slotMap = progressionMode === "milestone" ? idx.eligibleMilestoneBySlot : idx.eligibleOwnedBySlot;
   const candidatePool = (slotId: string): CombatEquipmentItemSnapshot[] =>
     (slotMap.get(slotId) ?? []).filter((item) =>
+      (!ownedSupplies || /^(melvorD|melvorF):/.test(item.id)) &&
       meetsEquipmentRequirements(item, snapshot, effLevels, progressionMode)
     );
 
@@ -1053,20 +1146,38 @@ export function buildVirtualCombatLoadout(params: {
     passive.hasSlayerBypass ||
     mods.hasSlayerBypass ||
     Object.values(slots).some(hasSlayerBypassItem);
+  const equipSlayerBypass = (item: CombatEquipmentItemSnapshot): void => {
+    const targetSlot = item.validSlots[0];
+    if (!targetSlot) return;
+    slots[targetSlot] = effectiveGear(item, style);
+    if (item.is2H) delete slots["melvorD:Shield"];
+    if (targetSlot === "melvorD:Shield" && slots["melvorD:Weapon"]?.is2H) {
+      // Swap to best 1H weapon if forced into a Slayer shield like Mirror Shield.
+      const oneHand = weapons
+        .filter((w) => !w.is2H)
+        .sort((a, b) => scoreItem(b) - scoreItem(a))[0];
+      if (oneHand) slots["melvorD:Weapon"] = oneHand;
+    }
+  };
   if (requiredSlayerItemId && !alreadyHasBypass) {
     const slayerItem = catalog.equipment[requiredSlayerItemId];
-    if (slayerItem && (progressionMode === "milestone" || idx.ownedSet.has(requiredSlayerItemId))) {
-      const targetSlot = slayerItem.validSlots[0];
-      if (targetSlot) {
-        slots[targetSlot] = effectiveGear(slayerItem, style);
-        if (targetSlot === "melvorD:Shield" && slots["melvorD:Weapon"]?.is2H) {
-          // Swap to best 1H weapon if forced into a Slayer shield like Mirror Shield.
-          const oneHand = weapons
-            .filter((w) => !w.is2H)
-            .sort((a, b) => scoreItem(b) - scoreItem(a))[0];
-          if (oneHand) slots["melvorD:Weapon"] = oneHand;
-        }
-      }
+    if (
+      slayerItem &&
+      (progressionMode === "milestone" || idx.ownedSet.has(requiredSlayerItemId)) &&
+      (!ownedSupplies || meetsEquipmentRequirements(slayerItem, snapshot, effLevels, progressionMode))
+    ) {
+      equipSlayerBypass(slayerItem);
+    } else if (ownedSupplies) {
+      const bypassItem = Object.values(catalog.equipment)
+        .filter(
+          (it) =>
+            idx.ownedSet.has(it.id) &&
+            /^(melvorD|melvorF):/.test(it.id) &&
+            hasSlayerBypassItem(it) &&
+            meetsEquipmentRequirements(it, snapshot, effLevels, progressionMode)
+        )
+        .sort((a, b) => scoreItem(b) - scoreItem(a))[0];
+      if (bypassItem) equipSlayerBypass(bypassItem);
     }
   }
 
@@ -1086,16 +1197,24 @@ export function buildVirtualCombatLoadout(params: {
     }
   }
 
-  const prayers = selectBestPrayers(
-    catalog.prayers,
-    effLevels["melvorD:Prayer"]!,
-    style,
-    preferDefense
-  );
+  const prayers = ownedSupplies && !ownedSupplies.usePrayer
+    ? []
+    : selectBestPrayers(
+        ownedSupplies ? catalog.prayers.filter((p) => /^(melvorD|melvorF):/.test(p.id)) : catalog.prayers,
+        effLevels["melvorD:Prayer"]!,
+        style,
+        preferDefense
+      );
   const eqMagicDmg = Object.values(slots).reduce((s, it) => s + it.magicDamageBonus, 0);
+  const baseSpells = ownedSupplies
+    ? catalog.spells.filter((s) => /^(melvorD|melvorF):/.test(s.id))
+    : catalog.spells;
   const spell =
     style === "magic"
-      ? selectBestSpell(catalog.spells, effLevels["melvorD:Magic"]!, progressionMode, snapshot, slots, eqMagicDmg)
+      ? (ownedSupplies?.spellPolicy === "basic"
+          ? selectBestSpell(baseSpells, effLevels["melvorD:Magic"]!, progressionMode, snapshot, slots, eqMagicDmg, true)
+          : undefined) ??
+        selectBestSpell(baseSpells, effLevels["melvorD:Magic"]!, progressionMode, snapshot, slots, eqMagicDmg)
       : undefined;
 
   const result = assembleLoadoutStats({
@@ -1110,6 +1229,7 @@ export function buildVirtualCombatLoadout(params: {
     mods,
     passive,
     preferDefense,
+    ownedSupplies,
   });
   snapCache.set(cacheKey, result);
   return result;
@@ -1127,8 +1247,9 @@ function assembleLoadoutStats(params: {
   mods: SimModifiers;
   passive: PassiveCombatModifiers;
   preferDefense?: boolean;
+  ownedSupplies?: OwnedCombatSupplies;
 }): VirtualCombatLoadout {
-  const { snapshot, style, meleeSubStyle, progressionMode, effLevels, slots, prayers, spell, mods, passive, preferDefense = false } = params;
+  const { snapshot, style, meleeSubStyle, progressionMode, effLevels, slots, prayers, spell, mods, passive, preferDefense = false, ownedSupplies } = params;
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
   const equippedList = Object.values(slots);
   const equippedIds = new Set(equippedList.map((s) => s.id));
@@ -1174,7 +1295,11 @@ function assembleLoadoutStats(params: {
     effLevels["melvorD:Ranged"] ?? 1,
     effLevels["melvorD:Magic"] ?? 1
   );
-  if (preferDefense && (hasDrPotOwned || (progressionMode === "milestone" && (herbLvl >= 58 || maxEffCombat >= 85)))) {
+  if (ownedSupplies) {
+    drPotionPct = ownedSupplies.potion?.resistancePct ?? 0;
+    diamondLuckActive = ownedSupplies.potion?.diamondLuck ?? false;
+    potionChargeActive = ownedSupplies.potion !== undefined;
+  } else if (preferDefense && (hasDrPotOwned || (progressionMode === "milestone" && (herbLvl >= 58 || maxEffCombat >= 85)))) {
     drPotionPct = hasDrPotOwned && (snapshot.items["melvorF:Damage_Reduction_Potion_IV"]?.bankQty ?? 0) === 0 ? 8 : 10;
     potionChargeActive = true;
   } else if (!preferDefense && maxEffCombat >= 75 && (hasDlPotOwned || (progressionMode === "milestone" && herbLvl >= 72))) {
@@ -1191,7 +1316,16 @@ function assembleLoadoutStats(params: {
   const canUseSummoning =
     summLvl >= 25 &&
     (progressionMode === "milestone" || Object.values(snapshot.summoningMarkCounts).some((c) => c >= 1));
-  if (canUseSummoning && maxEffCombat >= 65) {
+  if (ownedSupplies) {
+    const familiar = ownedSupplies.familiar;
+    if (familiar) {
+      summonDrPct = familiar.resistancePct ?? 0;
+      summonAccPct = familiar.accuracyPct ?? 0;
+      summonMaxPct = familiar.maxHitPct ?? 0;
+      summonDps = ((familiar.maxHit * numberMultiplier + 1) / 2) / 3;
+      summonTabletsPerHour = 1_200;
+    }
+  } else if (canUseSummoning && maxEffCombat >= 65) {
     if (preferDefense && (summLvl >= 80 || (snapshot.summoningMarkCounts["melvorF:Yak"] ?? 0) >= 1)) {
       summonDrPct = 1; // Base Yak +1% DR (plus Yak+Minotaur/Centaur/Witch +2% DR synergy = +3% DR total)
       if (summLvl >= 80) summonDrPct += 2;
@@ -1228,11 +1362,8 @@ function assembleLoadoutStats(params: {
   if (style === "magic") {
     const magLvlCur = effLevels["melvorD:Magic"]!;
     const bestCurse = (snapshot.combatCatalog?.curses ?? [])
-      .filter(
-        (c) =>
-          c.level <= magLvlCur &&
-          (c.damageTakenPct > 0 || c.evasionReductionPct > 0 || c.accuracyReductionPct > 0)
-      )
+      .filter((c) => (!ownedSupplies || (/^(melvorD|melvorF):/.test(c.id) && c.runesPerCast.length > 0)) &&
+        c.level <= magLvlCur && (c.damageTakenPct > 0 || c.evasionReductionPct > 0 || c.accuracyReductionPct > 0))
       .sort(
         (a, b) =>
           b.damageTakenPct - a.damageTakenPct ||
@@ -1245,7 +1376,7 @@ function assembleLoadoutStats(params: {
       for (const r of bestCurse.runesPerCast) extraSpellRunes.push(r);
     }
     const bestAurora = (snapshot.combatCatalog?.auroras ?? [])
-      .filter((a) => a.level <= magLvlCur)
+      .filter((a) => (!ownedSupplies || (/^(melvorD|melvorF):/.test(a.id) && a.runesPerCast.length > 0)) && a.level <= magLvlCur)
       .sort((a, b) => b.level - a.level)[0];
     if (bestAurora && maxEffCombat >= 75) {
       for (const m of bestAurora.modifiers) {
@@ -1479,6 +1610,7 @@ function assembleLoadoutStats(params: {
     usesAmmo,
     potionChargesPerHour,
     summonTabletsPerHour,
+    ownedSupplies,
   };
 }
 
@@ -1555,7 +1687,9 @@ export function evaluateDetailedMonsterFight(params: {
   const gear = Object.values(loadout.slots);
   // The virtual builder's Damage Reduction or Diamond Luck potion replaces the saved potion.
   const potion = loadout.potionChargesPerHour ? undefined : snapshot.activePotions?.["melvorD:Combat"];
-  const potionId = potion && potion.charges > 0 ? potion.itemId : "";
+  const potionId = loadout.ownedSupplies
+    ? loadout.ownedSupplies.potion?.itemId ?? ""
+    : potion && potion.charges > 0 ? potion.itemId : "";
   const wornIds = [...gear.map((item) => item.id), potionId];
   const styleOk = (e: { meleeOnly?: boolean; magicOnly?: boolean }): boolean =>
     !(e.meleeOnly && loadout.style !== "melee") && !(e.magicOnly && loadout.style !== "magic");
@@ -1995,6 +2129,7 @@ export function evaluateDetailedMonsterFight(params: {
 
   const playerAtkSec = Math.max(0.25, playerTurnSec + comboAvg((c) => c.attackIntervalMs ?? 0) / 1000);
   let effectiveAvgDamagePerHit: number;
+  let prayerLandedHitsPerCycle = hitChance;
   let effectiveCycleSec = playerAtkSec;
   let hitsPerCycle = hitChance;
   let firstHitsPerCycle = hitChance;
@@ -2042,6 +2177,7 @@ export function evaluateDetailedMonsterFight(params: {
   if (activePlayerSpecs.length > 0) {
     let expectedSpecDmg = 0;
     let expectedSingleAttackSpecDmg = 0;
+    let expectedSingleAttackSpecHits = 0;
     let expectedSpecSec = 0;
     let expectedSpecHits = 0;
     let expectedSpecFirstHits = 0;
@@ -2115,7 +2251,10 @@ export function evaluateDetailedMonsterFight(params: {
           ? meanRoll(loadout.minHit, Math.floor(adjustedMaxHit), tick)
           : tick(adjustedMaxHit));
       }
-      if (Math.max(1, spec.attackCount) <= 1) expectedSingleAttackSpecDmg += prob * effHitP * specDmgSum;
+      if (Math.max(1, spec.attackCount) <= 1) {
+        expectedSingleAttackSpecDmg += prob * effHitP * specDmgSum;
+        expectedSingleAttackSpecHits += prob * effHitP;
+      }
       if (spec.lifestealPct > 0) {
         specialLifestealHitsPerCycle += specHits;
         extraSpecialLifestealPerAttack += prob * effHitP * specDmgSum * (spec.lifestealPct / 100);
@@ -2126,6 +2265,7 @@ export function evaluateDetailedMonsterFight(params: {
     attackDot.poison += normalFrac * hitChance * (1 - noGearPoison);
     hitsPerCycle = normalFrac * hitChance + expectedSpecHits;
     firstHitsPerCycle = normalFrac * hitChance + expectedSpecFirstHits;
+    prayerLandedHitsPerCycle = normalFrac * hitChance + expectedSingleAttackSpecHits;
     effectiveCycleSec = Math.max(0.25, normalFrac * playerAtkSec + expectedSpecSec);
     const rawExpectedDamage = normalFrac * hitChance * afterMods + expectedSpecDmg;
     effectiveAvgDamagePerHit = Math.max(1, rawExpectedDamage);
@@ -2550,6 +2690,12 @@ export function evaluateDetailedMonsterFight(params: {
       expectedUpper: afflictionExpectedUpper,
       reachable: afflictionReachable,
     },
+    isViable: enemyMaxHitAfterDr < minimumMaxHp && directDps + summonNetDps > 0 &&
+      grossDps > enemyHealPerSec && Number.isFinite(secondsPerKill),
+    attackCyclesPerKill: playerCycles,
+    damagingHitsPerKill: playerCycles * hitsPerCycle,
+    prayerRollsPerKill: playerCycles * prayerLandedHitsPerCycle,
+    activeCombatSeconds: activeCombatSec,
     xpPerKill: {
       attack: loadout.style === "melee" && loadout.meleeSubStyle === "Attack" ? directDamage * styleRatio("melvorD:Attack") : 0,
       strength:
@@ -2594,8 +2740,10 @@ export function monsterCoinGp(params: {
   kills: Record<string, number>;
   onTask?: Record<string, number>;
   fights: readonly ScheduledFight[];
+  /** Owned advice does not assume the save's active summoning synergy is equipped. */
+  useActiveSummoningSynergy?: boolean;
 }): number {
-  const { snapshot, extraPct, kills, fights, onTask = {} } = params;
+  const { snapshot, extraPct, kills, fights, onTask = {}, useActiveSummoningSynergy = true } = params;
   const b = snapshot.combatGp ?? {};
   const pct = snapshot.globalModifiers.currencyGainPct + (b.combatGainPct ?? 0) + extraPct;
   // CombatManager floors the modified award before adding the flat bonus, not the fight total.
@@ -2604,7 +2752,9 @@ export function monsterCoinGp(params: {
   // Golbin Thief + Dragon pays +200% drop GP while the monster burns. The condition is absent from live
   // modifiers, so use burn uptime: the Dragon applies a 2.5s Burn on 10% of its attacks, one every 3s.
   const burnChance =
-    snapshot.activeSummoningSynergyKey === "melvorF:Dragon|melvorF:GolbinThief" ? 0.1 * (2.5 / 3) : 0;
+    useActiveSummoningSynergy && snapshot.activeSummoningSynergyKey === "melvorF:Dragon|melvorF:GolbinThief"
+      ? 0.1 * (2.5 / 3)
+      : 0;
   const dropPct = pct + (b.dropGainPct ?? 0);
   const dropReward = (drop: { min: number; max: number }, gainPct: number): number => {
     const base = meanMonsterDropGp(drop, gainPct, b.flatPerDrop, b.flatPerReward);

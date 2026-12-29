@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
+import { createCompletionPlanJob } from "@melvor-idle-mods/estimator-core";
 import { buildVirtualCombatLoadout } from "../../../estimator-core/src/combat-sim.ts";
 import { emptySimModifiers } from "../../../estimator-core/src/mastery-sim.ts";
 import { buildSummoningSynergies, type CapeCatalogV2 } from "./catalog-capture.ts";
@@ -80,6 +80,35 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(buildSnapshotFromSave(save, catalog).combat.dragonBurnChancePct).toBeUndefined();
     player.equipmentSet = 0;
     expect(buildSnapshotFromSave(save, catalog).combat.dragonBurnChancePct).toBe(10);
+  });
+  it("restores committed Fishing area fish IDs and access metadata in the snapshot", () => {
+    const snap = buildSnapshotFromSave(createSyntheticParsedSave({}), catalog);
+    const areas = snap.skillCatalog?.fishingAreas ?? [];
+    expect(areas.find((area) => area.id === "melvorD:ShallowShores")?.fishIds).toContain("melvorD:Raw_Shrimp");
+    expect(areas.find((area) => area.id === "melvorD:BarbarianFishing")?.requiredItemId)
+      .toBe("melvorD:Barbarian_Gloves");
+    expect(areas.find((area) => area.id === "melvorD:SecretArea")).toMatchObject({
+      isSecret: true,
+      fishIds: ["melvorD:Raw_Seahorse", "melvorD:Raw_Skeleton_Fish", "melvorD:Raw_Magic_Fish"],
+    });
+  });
+
+  it("propagates committed base Arrow Shaft alternatives into the Fletching snapshot", () => {
+    const snap = buildSnapshotFromSave(createSyntheticParsedSave({}), catalog);
+    const action = snap.skills["melvorD:Fletching"]?.masteryActions.find(
+      (candidate) => candidate.id === "melvorF:Arrow_Shafts"
+    );
+    expect(action?.alternativeCosts).toEqual([
+      { itemCosts: [{ itemId: "melvorD:Normal_Logs", quantity: 1 }], quantityMultiplier: 1 },
+      { itemCosts: [{ itemId: "melvorD:Oak_Logs", quantity: 1 }], quantityMultiplier: 2 },
+      { itemCosts: [{ itemId: "melvorD:Willow_Logs", quantity: 1 }], quantityMultiplier: 3 },
+      { itemCosts: [{ itemId: "melvorD:Teak_Logs", quantity: 1 }], quantityMultiplier: 4 },
+      { itemCosts: [{ itemId: "melvorD:Maple_Logs", quantity: 1 }], quantityMultiplier: 5 },
+      { itemCosts: [{ itemId: "melvorD:Mahogany_Logs", quantity: 1 }], quantityMultiplier: 6 },
+      { itemCosts: [{ itemId: "melvorD:Yew_Logs", quantity: 1 }], quantityMultiplier: 7 },
+      { itemCosts: [{ itemId: "melvorD:Magic_Logs", quantity: 1 }], quantityMultiplier: 8 },
+      { itemCosts: [{ itemId: "melvorD:Redwood_Logs", quantity: 1 }], quantityMultiplier: 9 },
+    ]);
   });
 
   it("does not apply Summoning synergy modifiers when mark levels have not unlocked the synergy", () => {
@@ -325,20 +354,20 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(collectActiveModifiers(activeSave, catalog).some((m) => m.source.startsWith("potion:"))).toBe(true);
   });
 
-  it("runs planner end-to-end on synthetic Standard and unsupported Adventure saves", () => {
+  it("projects completion from a Standard save and identifies unsupported Adventure saves", () => {
     const standardSave = createSyntheticParsedSave({
       gameMode: "melvorD:Standard",
       gp: 15_000_000,
     });
     const standardSnap = buildSnapshotFromSave(standardSave, catalog);
-    const plan = buildCompletionEstimatePlan(standardSnap, {
+    const plan = createCompletionPlanJob(standardSnap, {
       enabled: true,
       allowManualBossClears: true,
       dailyUptimeHours: 24,
       defaultHintMetric: "netTimeSaved",
       roadmapOrder: "netTimeSaved",
       simulationFidelity: "fast",
-    });
+    }).initialPlan;
 
     expect(plan.isSupportedMode).toBe(true);
     expect(plan.categories.length).toBe(5);

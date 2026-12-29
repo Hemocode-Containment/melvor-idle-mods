@@ -12,17 +12,26 @@ import { agilityCourseRate } from "./agility.ts";
 import { addCredit, evaluateStrongholdClear } from "./pets-sim.ts";
 import { effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
+import { createCurrentMethodsJob, indexCurrentMethods, type CurrentMethods } from "./current-methods.ts";
+import { createGpComparisonJob } from "./current-gp-comparison.ts";
 import {
-  BASE_PRESERVATION_CAP_PCT,
-  DEFAULT_THIEVING_PERCEPTION,
   computeCouponCollectorOpens,
   computeShiftedCouponCollectorOpens,
   effectiveDoublingMultiplier,
-  effectivePreservationRatio,
-  evaluateThievingCycleSeconds,
+  fishingCatchChances,
   sumRngHours,
   thievingGpPerSuccess,
 } from "./rates.ts";
+import {
+  GEM_GLOVES_GP_PER_CHARGE,
+  GEM_GLOVES_SETUP,
+  economyCurrencyGainMultiplier,
+  economySkillDoubling,
+  economySkillPreservation,
+  thievingEconomyCycle,
+  thievingEconomyIntervalMs,
+} from "./skilling-economy-rates.ts";
+import { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
 import type {
   BaseItemSnapshot,
   CompletionSnapshot,
@@ -30,8 +39,6 @@ import type {
   RngRangeHours,
   TownHallAdvice,
 } from "./types.ts";
-
-const GEM_GLOVES_SETUP = "Equip Gem Gloves (500,000 GP per 2,000 charges)";
 
 export interface GpEconomySummary {
   bestMethodName: string;
@@ -135,6 +142,7 @@ export function estimateDynamicGpEconomy(params: {
   passiveGpEarned?: number;
   estimatedActiveRunHours?: number;
   progressionMode?: "owned" | "milestone";
+  methods?: CurrentMethods;
 }): GpEconomySummary {
   const {
     snapshot,
@@ -144,31 +152,53 @@ export function estimateDynamicGpEconomy(params: {
     estimatedActiveRunHours = 200,
     progressionMode = "owned",
   } = params;
-  const owned = progressionMode === "owned";
+  if (progressionMode === "owned") {
+    let currentMethods = params.methods;
+    if (!currentMethods) {
+      const job = createCurrentMethodsJob(snapshot, DEFAULT_ESTIMATOR_CONFIG, {
+        previous: indexCurrentMethods(snapshot, []),
+        skills: new Set(Object.keys(snapshot.skills)),
+        combat: true,
+        mods,
+      });
+      job.stepBatch(Infinity);
+      currentMethods = job.methods;
+    }
+    const gpJob = createGpComparisonJob(snapshot, currentMethods, DEFAULT_ESTIMATOR_CONFIG);
+    gpJob.stepBatch(Infinity);
+    const { active } = gpJob.finalize();
+    const activeGpPerHour = active?.pick.gpPerHour ?? 0;
+    const townshipPassiveGpPerHour = Math.max(0, snapshot.townshipGpPerHour ?? 0);
+    const projectedPassiveTotal =
+      townshipPassiveGpPerHour * Math.max(0, estimatedActiveRunHours) * 0.65;
+    const netGpToFarm = Math.max(
+      0,
+      totalGpNeeded - Math.max(0, passiveGpEarned) - projectedPassiveTotal
+    );
+    return {
+      bestMethodName: active?.pick.name ?? "",
+      bestMethodSetup: active?.pick.setup ?? [],
+      activeGpPerHour,
+      townshipPassiveGpPerHour,
+      totalGpNeeded,
+      netGpToFarm,
+      activeGpFarmHours: netGpToFarm === 0 ? 0 : netGpToFarm / activeGpPerHour,
+      estimatedActiveRunHours,
+    };
+  }
 
   const skLvl = (id: string): number => {
     const sk = snapshot.skills[id];
     if (!sk) return 0;
-    if (owned) return sk.unlocked ? sk.level : 0;
     return Math.max(sk.level, 95);
   };
 
   // Global GP% excludes item sales: it scales only GP gained directly (Thieving, Agility),
   // where it adds to the skill's own GP%.
   const currencyMult = (skillGainPct: number): number =>
-    Math.max(0.25, 1 + (snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + skillGainPct) / 100);
-  const gDbl = snapshot.globalModifiers.globalDoublingPct + mods.globalDoublingPct;
-  const effDbl = (skillId: string): number =>
-    effectiveDoublingMultiplier((snapshot.skills[skillId]?.doublingPct ?? 0) + gDbl + (mods.skillDoublingBonusPct[skillId] ?? 0));
-  const effPres = (skillId: string): number => {
-    const sk = snapshot.skills[skillId];
-    if (!sk) return 0;
-    return effectivePreservationRatio(
-      sk.preservationPct + mods.globalPreservationPct + (mods.skillPreservationBonusPct[skillId] ?? 0),
-      sk.preservationCapPct - BASE_PRESERVATION_CAP_PCT,
-      false
-    );
-  };
+    economyCurrencyGainMultiplier(snapshot, skillGainPct, mods);
+  const effDbl = (skillId: string): number => economySkillDoubling(snapshot, skillId, mods);
+  const effPres = (skillId: string): number => economySkillPreservation(snapshot, skillId, mods);
   const actionHr = (sk: NonNullable<CompletionSnapshot["skills"][string]>, act: NonNullable<CompletionSnapshot["skills"][string]["masteryActions"]>[number]): number =>
     effectiveActionIntervalMs(sk, act, mods, snapshot.globalModifiers.halveSkillInterval, {
       level: Math.max(act.masteryLevel, progressionMode === "milestone" ? 99 : act.masteryLevel),
@@ -181,8 +211,8 @@ export function estimateDynamicGpEconomy(params: {
     gemWeights.length > 0
       ? gemWeights.reduce((s, w) => s + (w.weight / Math.max(1, w.totalWeight)) * (snapshot.items[w.itemId]?.sellsForGp ?? 350), 0)
       : 353.75;
-  let bestMethodName = owned ? "" : "Mining + Gem Gloves";
-  let bestMethodSetup: string[] = owned ? [] : [GEM_GLOVES_SETUP];
+  let bestMethodName = "Mining + Gem Gloves";
+  let bestMethodSetup: string[] = [GEM_GLOVES_SETUP];
   let bestRate = 0;
   const mngSkill = snapshot.skills["melvorD:Mining"];
   if (mngSkill && mngSkill.masteryActions.length > 0) {
@@ -192,7 +222,7 @@ export function estimateDynamicGpEconomy(params: {
       if (act.levelReq > mngLvl || act.giveGems === false) continue;
       const intHr = actionHr(mngSkill, act);
       const oreSellGp = act.productId ? (snapshot.items[act.productId]?.sellsForGp ?? 0) : 0;
-      const rate = (oreSellGp * Math.max(1, act.productQty) * mngDbl + Math.max(0, avgGemGp * mngDbl - 250)) / Math.max(1e-6, intHr);
+      const rate = (oreSellGp * Math.max(1, act.productQty) * mngDbl + Math.max(0, avgGemGp * mngDbl - GEM_GLOVES_GP_PER_CHARGE)) / Math.max(1e-6, intHr);
       if (rate > bestRate) {
         bestRate = rate;
         bestMethodName = `Mining (${act.name} + Gem Gloves)`;
@@ -200,7 +230,7 @@ export function estimateDynamicGpEconomy(params: {
       }
     }
   }
-  if (bestRate <= 0 && !owned) {
+  if (bestRate <= 0) {
     bestRate = 650_000;
   }
 
@@ -213,14 +243,7 @@ export function estimateDynamicGpEconomy(params: {
   const summChargePres = Math.min(0.8, Math.max(0, (mods.summoningChargePreservationPct ?? 0) / 100));
   const findFam = (id: string) =>
     sumSkill?.masteryActions.find((a) => a.id === id || a.productId === id || a.id.endsWith(`:${id.split(":")[1] ?? id}`));
-  // Owned advice also requires the current Summoning level to craft both tablets.
-  const canUseSynergy = (key: string, famIds: [string, string]): boolean =>
-    hasUnlockedSynergy(key) &&
-    (!owned ||
-      famIds.every((id) => {
-        const act = findFam(id);
-        return act !== undefined && act.levelReq <= skLvl("melvorD:Summoning");
-      }));
+  const canUseSynergy = (key: string): boolean => hasUnlockedSynergy(key);
   // Recurring upkeep: every action consumes charges, so it applies even to an equipped synergy.
   const tabletOverheadPerAction = (
     primaryFamId: string,
@@ -249,13 +272,13 @@ export function estimateDynamicGpEconomy(params: {
   // 1. Thieving highest accessible profitable NPC (Knight / Princess / Marauder / etc.),
   // plus unlocked-mark Leprechaun + Monkey and Leprechaun + Devil GP synergies net of tablet upkeep.
   const thiev = snapshot.skills["melvorD:Thieving"];
-  if (thiev && thiev.masteryActions.length > 0 && (!owned || skLvl("melvorD:Thieving") > 0)) {
+  if (thiev && thiev.masteryActions.length > 0) {
     const thievLvl = skLvl("melvorD:Thieving");
-    const effLvl = owned ? thievLvl : Math.max(thievLvl, 85);
-    const maxNpcLevelReq = owned ? thievLvl : Math.max(thievLvl + 10, 75);
+    const effLvl = Math.max(thievLvl, 85);
+    const maxNpcLevelReq = Math.max(thievLvl + 10, 75);
     const thievDbl = effDbl("melvorD:Thieving");
-    const hasLepMonkey = canUseSynergy("melvorF:Leprechaun|melvorF:Monkey", ["melvorF:Leprechaun", "melvorF:Monkey"]);
-    const hasLepDevil = canUseSynergy("melvorF:Devil|melvorF:Leprechaun", ["melvorF:Leprechaun", "melvorF:Devil"]);
+    const hasLepMonkey = canUseSynergy("melvorF:Leprechaun|melvorF:Monkey");
+    const hasLepDevil = canUseSynergy("melvorF:Devil|melvorF:Leprechaun");
     const lepMonkeyCost = hasLepMonkey ? tabletOverheadPerAction("melvorF:Leprechaun", "melvorF:Monkey") : null;
     const lepDevilCost = hasLepDevil ? tabletOverheadPerAction("melvorF:Leprechaun", "melvorF:Devil") : null;
     let bestNpcRate = 0;
@@ -263,28 +286,8 @@ export function estimateDynamicGpEconomy(params: {
     let bestNpcSetup: string[] = [];
     for (const act of thiev.masteryActions) {
       if (act.levelReq > maxNpcLevelReq) continue;
-      const baseStealth =
-        effLvl +
-        act.masteryLevel +
-        (act.masteryLevel >= 99 ? 75 : 0) +
-        snapshot.globalModifiers.thievingStealth +
-        mods.thievingStealthBonus +
-        (progressionMode === "milestone" ? 40 : 0);
-      const intMs =
-        act.currentIntervalMs !== undefined
-          ? Math.max(250, act.currentIntervalMs * (1 + (mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Thieving"] ?? 0)) / 100))
-          : Math.max(250, act.baseIntervalMs * (1 + (thiev.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Thieving"] ?? 0)) / 100));
-      const stunMs =
-        (thiev.baseStunIntervalMs ?? 3000) *
-        Math.max(0.25, 1 + (snapshot.globalModifiers.thievingStunIntervalPct + (mods.thievingStunIntervalPct ?? 0)) / 100);
-      const stunAvoidPct = snapshot.globalModifiers.thievingStunAvoidancePct;
-      const cyc = evaluateThievingCycleSeconds({
-        actionIntervalMs: intMs,
-        stunIntervalMs: stunMs,
-        stealth: baseStealth,
-        npcPerception: act.perception ?? DEFAULT_THIEVING_PERCEPTION,
-        stunAvoidancePct: stunAvoidPct,
-      });
+      const intMs = thievingEconomyIntervalMs(thiev, act, mods);
+      const cyc = thievingEconomyCycle(snapshot, thiev, act, mods, effLvl, intMs, true);
       const gainPct = snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.thievingGpGainPct;
       const currencyGp = thievingGpPerSuccess(act, gainPct);
       const lootGp = act.expectedLootGp ?? 0;
@@ -389,7 +392,7 @@ export function estimateDynamicGpEconomy(params: {
       const javOutQty = Math.max(1, (javAct.productQty || 5) * fltDbl);
       const javSellGp = snapshot.items["melvorF:Dragon_Javelin"]?.sellsForGp ?? 650;
       javRate = (javOutQty * javSellGp) / Math.max(1e-6, actionHr(flt, javAct) + javInputsHr);
-    } else if (!hasAllJavActions && !owned) {
+    } else if (!hasAllJavActions) {
       // Unit-test-only fallback when Dragon Javelin actions are omitted from a mock snapshot.
       javRate = 3_200_000 * fltDbl * Math.pow(smtDbl * mngDbl, 0.35);
     }
@@ -400,20 +403,17 @@ export function estimateDynamicGpEconomy(params: {
     }
   }
 
-  // 3. Fishing best unlocked sellable fish (respecting Secret Area lock + unlocked Pig + Octopus).
+  // 3. Fishing best unlocked sellable fish, with or without Pig + Octopus.
   const fish = snapshot.skills["melvorD:Fishing"];
-  if (fish && skLvl("melvorD:Fishing") >= (owned ? 1 : 70)) {
+  if (fish && skLvl("melvorD:Fishing") >= 70) {
     const fishDbl = effDbl("melvorD:Fishing");
     const fishLvl = skLvl("melvorD:Fishing");
-    const secretFishIds = new Set<string>();
-    if (!snapshot.fishingSecretAreaUnlocked) {
-      for (const area of snapshot.skillCatalog?.fishingAreas ?? []) {
-        if (area.isSecret) {
-          for (const fid of area.fishIds) secretFishIds.add(fid);
-        }
-      }
-    }
-    const hasPigOctopus = canUseSynergy("melvorF:Octopus|melvorF:Pig", ["melvorF:Pig", "melvorF:Octopus"]);
+    const fishingAreas = snapshot.skillCatalog?.fishingAreas;
+    const secretAreaUnlocked =
+      Boolean(snapshot.fishingSecretAreaUnlocked) ||
+      Boolean(snapshot.items["melvorD:Message_In_A_Bottle"]?.discovered);
+    const specialShift = snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct;
+    const hasPigOctopus = canUseSynergy("melvorF:Octopus|melvorF:Pig");
     const pigOctCost = hasPigOctopus ? tabletOverheadPerAction("melvorF:Octopus", "melvorF:Pig") : null;
     const cookByRaw = new Map<string, number>();
     for (const cAct of snapshot.skills["melvorD:Cooking"]?.masteryActions ?? []) {
@@ -428,21 +428,29 @@ export function estimateDynamicGpEconomy(params: {
     let bestFishName = "Whales / Magic Fish";
     let bestFishSetup: string[] = [];
     for (const act of fish.masteryActions) {
-      if (act.levelReq > fishLvl || !act.productId) continue;
-      if (secretFishIds.has(act.id) || secretFishIds.has(act.productId)) continue;
-      const sellGp = snapshot.items[act.productId]?.sellsForGp ?? 0;
+      const productId = act.productId;
+      if (act.levelReq > fishLvl || !productId) continue;
+      const area = fishingAreas?.find((candidate) => candidate.fishIds.includes(act.id) || candidate.fishIds.includes(productId));
+      if (area?.isSecret && !secretAreaUnlocked) continue;
+      if (area?.requiredItemId && !snapshot.items[area.requiredItemId]?.equipped) continue;
+      const sellGp = snapshot.items[productId]?.sellsForGp ?? 0;
       if (sellGp <= 0) continue;
+      const fishChance = area
+        ? fishingCatchChances(area, snapshot.globalModifiers.cannotFishJunk, specialShift).fish
+        : 1;
+      if (fishChance <= 0) continue;
       const actHr = Math.max(1e-6, actionHr(fish, act));
-      const rate = (Math.max(1, act.productQty) * fishDbl * sellGp) / actHr;
+      const rawGp = Math.max(1, act.productQty) * fishDbl * sellGp * fishChance;
+      const rate = rawGp / actHr;
       if (rate > bestFishRate) {
         bestFishRate = rate;
         bestFishName = act.name;
         bestFishSetup = [];
       }
-      if (hasPigOctopus && pigOctCost) {
+      if (pigOctCost) {
         // A raw product with no cooking recipe has no cooked sale value.
-        const cookedGp = cookByRaw.get(act.productId) ?? 0;
-        const synGp = Math.max(1, act.productQty) * fishDbl * sellGp + 0.75 * cookedGp - pigOctCost.shardGp;
+        const cookedGp = cookByRaw.get(productId) ?? 0;
+        const synGp = rawGp + 0.75 * fishChance * cookedGp - pigOctCost.shardGp;
         const synRate = synGp / Math.max(1e-6, actHr + pigOctCost.craftHours);
         if (synRate > bestFishRate) {
           bestFishRate = synRate;
@@ -451,7 +459,8 @@ export function estimateDynamicGpEconomy(params: {
         }
       }
     }
-    if (bestFishRate <= 0 && !owned) {
+    // Retain the coarse estimate only when there is no catalog of fish in their areas.
+    if (bestFishRate <= 0 && !fishingAreas?.some((area) => area.fishIds.length > 0)) {
       const intScale = Math.max(0.35, 1 + (fish.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100);
       bestFishRate = (1_350_000 / intScale) * fishDbl;
     }
@@ -464,9 +473,9 @@ export function estimateDynamicGpEconomy(params: {
 
   // 4. Agility passive/active course GP.
   const agilLvl = skLvl("melvorD:Agility");
-  if (agilLvl >= (owned ? 1 : 70)) {
-    let agilRate = agilityCourseRate(snapshot, mods, owned ? { kind: "built" } : { kind: "gp", level: agilLvl });
-    if (agilRate <= 0 && !owned) {
+  if (agilLvl >= 70) {
+    let agilRate = agilityCourseRate(snapshot, mods, { kind: "gp", level: agilLvl });
+    if (agilRate <= 0) {
       agilRate = 1_500_000 * currencyMult(mods.agilityGpGainPct);
     }
     if (agilRate > bestRate) {
@@ -505,35 +514,32 @@ export function estimateDynamicGpEconomy(params: {
   const marginalGrossPerHall = ratePerHall * earningHours;
   const hallRepaysCost = marginalGrossPerHall > hallCost * 1.1;
 
-  let townHallAdvice: TownHallAdvice | undefined;
-  if (!owned) {
-    // Advice never rests on the invented fallback rate, and unlike the projection
-    // it does not assume later population growth.
-    const status: TownHallAdvice["status"] =
-      missingHalls === 0
-        ? "complete"
-        : tsLevel < 80 || (population !== undefined && population < 40_000)
-          ? "locked"
-          : (!hasLiveHallRate && !((population ?? 0) > 0)) || ratePerHall <= 0
-            ? "unknown"
-            : baselineGpShortfall === 0
-              ? "covered"
-              : hallRepaysCost
-                ? "build"
-                : "save";
-    townHallAdvice = {
-      status,
-      builtHalls,
-      maxHalls,
-      hallCostGp: hallCost,
-      earningHours,
-      ...(status === "covered" || status === "build" || status === "save"
-        ? { gpPerHourPerHall: ratePerHall, paybackHours: hallCost / ratePerHall }
-        : {}),
-    };
-  }
+  // Advice never rests on the invented fallback rate, and unlike the projection
+  // it does not assume later population growth.
+  const status: TownHallAdvice["status"] =
+    missingHalls === 0
+      ? "complete"
+      : tsLevel < 80 || (population !== undefined && population < 40_000)
+        ? "locked"
+        : (!hasLiveHallRate && !((population ?? 0) > 0)) || ratePerHall <= 0
+          ? "unknown"
+          : baselineGpShortfall === 0
+            ? "covered"
+            : hallRepaysCost
+              ? "build"
+              : "save";
+  const townHallAdvice: TownHallAdvice = {
+    status,
+    builtHalls,
+    maxHalls,
+    hallCostGp: hallCost,
+    earningHours,
+    ...(status === "covered" || status === "build" || status === "save"
+      ? { gpPerHourPerHall: ratePerHall, paybackHours: hallCost / ratePerHall }
+      : {}),
+  };
 
-  if (!owned && tsLevel >= 80 && estimatedActiveRunHours > 0 && baselineGpShortfall > 0) {
+  if (tsLevel >= 80 && estimatedActiveRunHours > 0 && baselineGpShortfall > 0) {
     if (missingHalls > 0 && hallCost > 0) {
       if (hallRepaysCost) {
         const netGainPerHall = marginalGrossPerHall - hallCost;
@@ -552,9 +558,7 @@ export function estimateDynamicGpEconomy(params: {
     0,
     totalGpNeeded + extraTownHallCapital - Math.max(0, passiveGpEarned) - projectedPassiveTotal
   );
-  // Owned mode may report 0 (and so infinite farm hours) when no method is reachable. Only its
-  // method name, rate and setup are consumed; completion hours use milestone mode's positive floor.
-  const activeGpPerHour = owned ? bestRate : Math.max(50_000, bestRate);
+  const activeGpPerHour = Math.max(50_000, bestRate);
   return {
     bestMethodName,
     bestMethodSetup,
