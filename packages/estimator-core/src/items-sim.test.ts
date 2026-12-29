@@ -152,6 +152,45 @@ function makeSnapshot(items: Record<string, BaseItemSnapshot>, overrides: Partia
   };
 }
 
+/** One sellable fish with a catalog area and no competing profit beyond the milestone Mining fallback. */
+function makeFishingSaleSnapshot(): CompletionSnapshot {
+  const fishId = "melvorD:Raw_Fish";
+  const snapshot = makeSnapshot(
+    { [fishId]: { ...makeItem(fishId), sellsForGp: 10_000 } },
+    {
+      skillCatalog: {
+        fishingAreas: [{
+          id: "test:SaleArea",
+          name: "Sale Area",
+          isSecret: false,
+          fishChance: 75,
+          junkChance: 15,
+          specialChance: 10,
+          fishIds: [fishId],
+        }],
+        fishingSpecialWeights: [],
+        miningGemWeights: [],
+        herbloreTierMasteryLevels: [],
+        summoningMarkLevels: [],
+      },
+    },
+  );
+  snapshot.skills = { "melvorD:Fishing": snapshot.skills["melvorD:Fishing"]! };
+  snapshot.skills["melvorD:Fishing"]!.masteryActions = [{
+    id: fishId,
+    name: "Fish",
+    levelReq: 1,
+    masteryLevel: 99,
+    masteryXp: 13_034_431,
+    baseIntervalMs: 1000,
+    baseXp: 10,
+    productId: fishId,
+    productQty: 1,
+    inputs: [],
+  }];
+  return snapshot;
+}
+
 describe("items-sim", () => {
   const estimate = (snapshot: CompletionSnapshot, extra: Partial<Parameters<typeof estimateItemsAndEconomy>[0]> = {}) =>
     estimateItemsAndEconomy({
@@ -754,6 +793,79 @@ describe("items-sim", () => {
     // 40,000 pop => ~600k GP/hr per Town Hall => 100M breaks even in ~167h (< 600 * 0.55 = 330h).
     expect(unlockedGp.townHallBreakEvenHours).toBeDefined();
     expect(unlockedGp.townHallBreakEvenHours!).toBeLessThan(250);
+  });
+
+  it("values raw fish sales after live and simulated special shifts and junk removal", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const mods = emptySimModifiers();
+    const run = () => estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
+    const fullCatchRate = 10_000 * 3600;
+
+    expect(run().activeGpPerHour).toBeCloseTo(0.75 * fullCatchRate);
+    snapshot.globalModifiers.fishingSpecialShiftPct = 5;
+    expect(run().activeGpPerHour).toBeCloseTo(0.70 * fullCatchRate);
+    mods.fishingSpecialBonusPct = 10;
+    expect(run().activeGpPerHour).toBeCloseTo(0.60 * fullCatchRate);
+    snapshot.globalModifiers.cannotFishJunk = true;
+    expect(run().activeGpPerHour).toBeCloseTo(0.75 * fullCatchRate);
+  });
+
+  it("uses the Fishing fallback only without modeled fish areas, not when specials cap out", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const mods = emptySimModifiers();
+    mods.fishingSpecialBonusPct = 100;
+    const run = () => estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
+
+    expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });
+
+    delete snapshot.skillCatalog;
+    snapshot.skills["melvorD:Fishing"]!.masteryActions = [];
+    expect(run()).toMatchObject({
+      bestMethodName: "Fishing (Whales / Magic Fish)",
+      activeGpPerHour: 1_350_000,
+    });
+  });
+
+  it("excludes modeled fish behind a secret or required-equipment lock", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const area = snapshot.skillCatalog!.fishingAreas[0]!;
+    const bottle = makeItem("melvorD:Message_In_A_Bottle");
+    const gear = { ...makeItem("test:FishingGear"), equipped: true };
+    snapshot.items[bottle.id] = bottle;
+    snapshot.items[gear.id] = gear;
+    area.isSecret = true;
+    area.requiredItemId = gear.id;
+    const run = () => estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "milestone" });
+
+    expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });
+    bottle.discovered = true;
+    expect(run().bestMethodName).toBe("Fishing (Fish)");
+    gear.equipped = false;
+    expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });
+  });
+
+  it("pays Pig+Octopus on successful fish catches but charges upkeep on every attempt", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const cooking = makeSkill("melvorD:Cooking", "Cooking", 99, 13_500_000);
+    const raw = snapshot.skills["melvorD:Fishing"]!.masteryActions[0]!;
+    const cookedId = "melvorD:Cooked_Fish";
+    cooking.masteryActions = [{
+      ...raw,
+      id: cookedId,
+      productId: cookedId,
+      inputs: [{ itemId: raw.productId!, quantity: 1 }],
+    }];
+    snapshot.skills[cooking.id] = cooking;
+    snapshot.items[cookedId] = { ...makeItem(cookedId), sellsForGp: 10_000 };
+    snapshot.unlockedSummoningSynergies = ["melvorF:Octopus|melvorF:Pig"];
+    snapshot.globalModifiers.fishingSpecialShiftPct = 5;
+    const mods = emptySimModifiers();
+    mods.fishingSpecialBonusPct = 10;
+
+    const economy = estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
+    expect(economy.bestMethodName).toBe("Fishing (Fish, Pig+Octopus)");
+    // Without a Summoning skill fixture, tablet overhead is 180 GP and 0.00008 h per attempt.
+    expect(economy.activeGpPerHour).toBeCloseTo((0.6 * (10_000 + 0.75 * 10_000) - 180) / (1 / 3600 + 0.00008));
   });
 
   it("does not invent cooked GP for Pig+Octopus when a fish has no cooking recipe", () => {

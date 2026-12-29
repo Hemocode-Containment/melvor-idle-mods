@@ -18,6 +18,7 @@ import {
   computeCouponCollectorOpens,
   computeShiftedCouponCollectorOpens,
   effectiveDoublingMultiplier,
+  fishingCatchChances,
   sumRngHours,
   thievingGpPerSuccess,
 } from "./rates.ts";
@@ -402,19 +403,16 @@ export function estimateDynamicGpEconomy(params: {
     }
   }
 
-  // 3. Fishing best unlocked sellable fish (respecting Secret Area lock + unlocked Pig + Octopus).
+  // 3. Fishing best unlocked sellable fish, with or without Pig + Octopus.
   const fish = snapshot.skills["melvorD:Fishing"];
   if (fish && skLvl("melvorD:Fishing") >= 70) {
     const fishDbl = effDbl("melvorD:Fishing");
     const fishLvl = skLvl("melvorD:Fishing");
-    const secretFishIds = new Set<string>();
-    if (!snapshot.fishingSecretAreaUnlocked) {
-      for (const area of snapshot.skillCatalog?.fishingAreas ?? []) {
-        if (area.isSecret) {
-          for (const fid of area.fishIds) secretFishIds.add(fid);
-        }
-      }
-    }
+    const fishingAreas = snapshot.skillCatalog?.fishingAreas;
+    const secretAreaUnlocked =
+      Boolean(snapshot.fishingSecretAreaUnlocked) ||
+      Boolean(snapshot.items["melvorD:Message_In_A_Bottle"]?.discovered);
+    const specialShift = snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct;
     const hasPigOctopus = canUseSynergy("melvorF:Octopus|melvorF:Pig");
     const pigOctCost = hasPigOctopus ? tabletOverheadPerAction("melvorF:Octopus", "melvorF:Pig") : null;
     const cookByRaw = new Map<string, number>();
@@ -430,21 +428,29 @@ export function estimateDynamicGpEconomy(params: {
     let bestFishName = "Whales / Magic Fish";
     let bestFishSetup: string[] = [];
     for (const act of fish.masteryActions) {
-      if (act.levelReq > fishLvl || !act.productId) continue;
-      if (secretFishIds.has(act.id) || secretFishIds.has(act.productId)) continue;
-      const sellGp = snapshot.items[act.productId]?.sellsForGp ?? 0;
+      const productId = act.productId;
+      if (act.levelReq > fishLvl || !productId) continue;
+      const area = fishingAreas?.find((candidate) => candidate.fishIds.includes(act.id) || candidate.fishIds.includes(productId));
+      if (area?.isSecret && !secretAreaUnlocked) continue;
+      if (area?.requiredItemId && !snapshot.items[area.requiredItemId]?.equipped) continue;
+      const sellGp = snapshot.items[productId]?.sellsForGp ?? 0;
       if (sellGp <= 0) continue;
+      const fishChance = area
+        ? fishingCatchChances(area, snapshot.globalModifiers.cannotFishJunk, specialShift).fish
+        : 1;
+      if (fishChance <= 0) continue;
       const actHr = Math.max(1e-6, actionHr(fish, act));
-      const rate = (Math.max(1, act.productQty) * fishDbl * sellGp) / actHr;
+      const rawGp = Math.max(1, act.productQty) * fishDbl * sellGp * fishChance;
+      const rate = rawGp / actHr;
       if (rate > bestFishRate) {
         bestFishRate = rate;
         bestFishName = act.name;
         bestFishSetup = [];
       }
-      if (hasPigOctopus && pigOctCost) {
+      if (pigOctCost) {
         // A raw product with no cooking recipe has no cooked sale value.
-        const cookedGp = cookByRaw.get(act.productId) ?? 0;
-        const synGp = Math.max(1, act.productQty) * fishDbl * sellGp + 0.75 * cookedGp - pigOctCost.shardGp;
+        const cookedGp = cookByRaw.get(productId) ?? 0;
+        const synGp = rawGp + 0.75 * fishChance * cookedGp - pigOctCost.shardGp;
         const synRate = synGp / Math.max(1e-6, actHr + pigOctCost.craftHours);
         if (synRate > bestFishRate) {
           bestFishRate = synRate;
@@ -453,7 +459,8 @@ export function estimateDynamicGpEconomy(params: {
         }
       }
     }
-    if (bestFishRate <= 0) {
+    // Retain the coarse estimate only when there is no catalog of fish in their areas.
+    if (bestFishRate <= 0 && !fishingAreas?.some((area) => area.fishIds.length > 0)) {
       const intScale = Math.max(0.35, 1 + (fish.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100);
       bestFishRate = (1_350_000 / intScale) * fishDbl;
     }
