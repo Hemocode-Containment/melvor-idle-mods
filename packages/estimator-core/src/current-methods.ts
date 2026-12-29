@@ -5,6 +5,7 @@ import { withCurrentSkillingPotionUpkeep } from "./current-skilling-upkeep.ts";
 import { buildSupplyAnchors, type SupplyAnchors } from "./current-supply-anchors.ts";
 import {
   addQuantities,
+  batchCashRequired,
   batchInputRequired,
   isBaseId,
   stockCanRun,
@@ -164,12 +165,6 @@ function compareSteps(a: CurrentSupplyPlan, b: CurrentSupplyPlan): number {
     if (aid !== bid) return aid < bid ? -1 : 1;
   }
   return 0;
-}
-
-/** Peak cash required to pay for a batch before collecting its next payout. */
-function batchCashRequired(method: CurrentMethod, count: number): number {
-  return method.gpCost * Math.min(1, count) +
-    Math.max(0, method.gpCost - method.gp) * Math.max(0, count - 1);
 }
 
 function finiteQuantities(values: Quantities): boolean {

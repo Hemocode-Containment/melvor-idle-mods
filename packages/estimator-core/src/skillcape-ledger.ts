@@ -88,6 +88,7 @@ export class BoundedWorkingSet<K, V> {
 
 interface Trail {
   step: CapeStep;
+  methodId?: string;
   previous?: Trail;
 }
 
@@ -260,9 +261,9 @@ export function spendStock(state: CapeLedger, id: string, quantity: number): voi
   state.stockVersion += 1;
 }
 
-export function appendStep(state: CapeLedger, step: CapeStep): void {
+export function appendStep(state: CapeLedger, step: CapeStep, methodId?: string): void {
   if (state.forecastOnly) throw new Error("Cannot append a route step to a forecast ledger.");
-  state.trail = { previous: state.trail, step };
+  state.trail = { previous: state.trail, step, methodId };
 }
 
 /** Reserve first-batch balances and later-batch net depletion without gross clipping. */
@@ -380,7 +381,7 @@ export function advanceClock(state: CapeLedger, elapsed: number): void {
         xpPerHour: skillId === undefined ? undefined : (method.xp[skillId] ?? 0) / method.hours,
         hours: ends - starts, startsAtHour: starts, kind: "passive", supplies: setup(state, method, batches), reason: harvest.reason,
         ...(method.idleSafe ? {} : { manual: true }),
-      });
+      }, method.id);
     }
     state.harvests.delete(group);
   }
@@ -444,39 +445,61 @@ export function runActive(
       xpPerHour: skill !== undefined && method.hours > 0 ? (method.xp[skill] ?? 0) / method.hours : undefined,
       hours, startsAtHour: starts, kind, supplies: setup(state, method, batches), reason: method.manualReason ?? reason,
       ...(method.idleSafe ? {} : { manual: true }),
-    });
+    }, method.id);
   }
   return true;
 }
 
 /** Materialize a concrete ledger's ordered route. */
-export function routeResult(state: CapeLedger, blockedBy?: string): CapeRoute {
+export function routeResult(
+  state: CapeLedger, blockedBy?: string, preparation?: { handoff: number; methodIds: string[] }
+): CapeRoute {
   if (state.forecastOnly) throw new Error("Cannot materialize a cape route from a forecast ledger.");
   const steps: CapeStep[] = [];
-  for (let trail = state.trail; trail; trail = trail.previous) steps.push(trail.step);
+  const methodIds = preparation ? new Map<CapeStep, string>() : undefined;
+  for (let trail = state.trail; trail; trail = trail.previous) {
+    steps.push(trail.step);
+    if (trail.methodId !== undefined) methodIds?.set(trail.step, trail.methodId);
+  }
   steps.reverse();
   if (state.townStart !== undefined && state.townElapsed > 0) {
     const asTraining = state.township?.asTraining ?? false;
-    steps.push({
+    const step: CapeStep = {
       action: state.township?.method.name ?? "Township: Hourly passive tick", kind: "passive", skillId: TOWNSHIP,
       startsAtHour: state.townStart, hours: state.townElapsed, xpPerHour: state.townXp / state.townElapsed,
       fromLevel: capeLevel((state.xp[TOWNSHIP] ?? 0) - state.townXp), toLevel: capeLevel(state.xp[TOWNSHIP] ?? 0),
       supplies: state.townGp > 0 ? [`${Math.round(state.townGp).toLocaleString("en-US")} GP in taxes`] : [],
       reason: `${asTraining ? "Township training ticks" : "Background Township ticks run alongside other work"}; assumes no in-flight timer in the save.`,
-    });
+    };
+    steps.push(step);
+    if (state.township) methodIds?.set(step, state.township.method.id);
   }
   steps.sort((a, b) => a.startsAtHour - b.startsAtHour);
   const merged: CapeStep[] = [];
-  for (const step of steps) {
+  let previousMethod: string | undefined;
+  for (let step of steps) {
+    const methodId = methodIds?.get(step);
+    if (preparation) {
+      if (methodId !== undefined) preparation.methodIds.push(methodId);
+      const start = step.startsAtHour - preparation.handoff;
+      step = { ...step, startsAtHour: Math.max(0, start), hours: Math.max(0, step.hours + Math.min(0, start)) };
+    }
     const last = merged.at(-1);
-    if (last && last.kind !== "unlock" && last.kind !== "purchase" && last.kind === step.kind &&
+    if (last && methodId === previousMethod && last.kind !== "unlock" && last.kind !== "purchase" && last.kind === step.kind &&
       last.action === step.action && last.skillId === step.skillId && last.xpPerHour === step.xpPerHour &&
       last.fromLevel === last.toLevel && last.toLevel === step.fromLevel && last.reason === step.reason &&
       last.supplies.join("|") === step.supplies.join("|")) {
       merged[merged.length - 1] = { ...last, hours: last.hours + step.hours, toLevel: step.toLevel };
     } else merged.push(step);
+    previousMethod = methodId;
   }
-  return { steps: merged, trainingHours: state.trainingHours, prepHours: state.prepHours, elapsedHours: state.elapsed, ...(blockedBy ? { blockedBy } : {}) };
+  return {
+    steps: merged,
+    trainingHours: preparation ? 0 : state.trainingHours,
+    prepHours: state.prepHours,
+    elapsedHours: state.elapsed - (preparation?.handoff ?? 0),
+    ...(blockedBy ? { blockedBy } : {}),
+  };
 }
 
 function sortedRecord(record: Quantities): Array<[string, number]> {

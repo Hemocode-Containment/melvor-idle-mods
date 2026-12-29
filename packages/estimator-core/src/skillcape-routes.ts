@@ -2,6 +2,8 @@ import { BASE_SKILLS } from "./base-skills.ts";
 import type { CurrentGpResult, CurrentGpRoute } from "./current-gp-comparison.ts";
 import {
   addQuantities,
+  batchCashRequired,
+  batchInputRequired,
   stockCanRun,
   SUPPLY_EPSILON,
   type CurrentMethod,
@@ -39,6 +41,8 @@ import {
   type RouteUpgrade,
 } from "./skillcape-ledger.ts";
 import type {
+  AnalysisGoal,
+  AnalysisResult,
   CapeRoute,
   CapeStep,
   CapeTarget,
@@ -47,6 +51,8 @@ import type {
   PhaseTiming,
   SkillcapeAdvice,
   SkillcapeSkillAdvice,
+  TargetAnalysis,
+  TrainingStretch,
 } from "./types.ts";
 import {
   createRoutedUnlockJob,
@@ -332,7 +338,8 @@ function* solvePlans(
   ctx: AdviceContext,
   state: CapeLedger,
   method: CurrentMethod,
-  options: CurrentSupplyOptions
+  options: CurrentSupplyOptions,
+  methodRateKey = state.rate.key
 ): Generator<void, readonly CurrentSupplyPlan[]> {
   const batches = options.batches ?? 1;
   if (!method.idleSafe && !options.manual) return [];
@@ -370,6 +377,8 @@ function* solvePlans(
   }
   const key = JSON.stringify([
     state.rate.key,
+    // Preparation refreshes suppliers but keeps the original consumer's exact requirements.
+    methodRateKey,
     method.id,
     batches,
     options.discrete ? 1 : 0,
@@ -480,17 +489,20 @@ function maxBatchesToStop(
   return Math.max(1, cap);
 }
 
+function isTrainingCandidate(
+  state: CapeLedger, method: CurrentMethod, skillId: string, allowManual: boolean, seen: Set<string>
+): boolean {
+  if (seen.has(method.id) || !((method.xp[skillId] ?? 0) > EPS) || !(method.hours > 0)) return false;
+  if (method.id === TOWNSHIP_TICK_ID || (!method.idleSafe && !allowManual) || !minimumLevelsMet(state, method)) return false;
+  seen.add(method.id);
+  return true;
+}
+
 function trainingCandidates(state: CapeLedger, skillId: string, allowManual: boolean): CurrentMethod[] {
   const result: CurrentMethod[] = [];
   const seen = new Set<string>();
   for (const method of state.rate.methods.forSkill(skillId)) {
-    if (seen.has(method.id)) continue;
-    if (!((method.xp[skillId] ?? 0) > EPS) || !(method.hours > 0)) continue;
-    if (method.id === TOWNSHIP_TICK_ID) continue;
-    if (!method.idleSafe && !allowManual) continue;
-    if (!minimumLevelsMet(state, method)) continue;
-    seen.add(method.id);
-    result.push(method);
+    if (isTrainingCandidate(state, method, skillId, allowManual, seen)) result.push(method);
   }
   return result;
 }
@@ -945,7 +957,8 @@ function* ensureGp(
   state: CapeLedger,
   targetGp: number,
   purpose: string,
-  allowManual: boolean
+  allowManual: boolean,
+  excludedMethodId?: string
 ): Generator<void, FundingResult> {
   let raised = false;
   const seen = new Set<string>();
@@ -965,7 +978,7 @@ function* ensureGp(
     for (const source of resolvedGpSources(ctx, state, allowManual)) {
       yield;
       const method = source.method;
-      if (!(method.hours > 0) || !(source.wallRate > 0)) continue;
+      if (method.id === excludedMethodId || !(method.hours > 0) || !(source.wallRate > 0)) continue;
       const wallPerBatch = method.lane === "active" ? method.hours * ctx.activeScale : method.hours;
       const batches = Math.max(1, Math.ceil(shortfall / Math.max(EPS, source.wallRate * wallPerBatch) - EPS));
       const plans = yield* solvePlans(ctx, state, method, {
@@ -975,7 +988,8 @@ function* ensureGp(
         batches,
       });
       if (!plans.length) continue;
-      const affordable = plans.filter((plan) => plan.startingGp <= state.gp + EPS);
+      const affordable = plans.filter((plan) => plan.startingGp <= state.gp + EPS &&
+        (excludedMethodId === undefined || plan.steps.every((step) => step.method.id !== excludedMethodId)));
       if (!affordable.length) continue;
       affordable.sort((a, b) => comparePlans(a, b, ctx.activeScale));
       const plan = affordable[0]!;
@@ -1002,7 +1016,7 @@ function* ensureGp(
     if (progressed) continue;
 
     const tick = state.township?.method;
-    if (tick && tick.gp > EPS && tick.hours > 0) {
+    if (tick && tick.id !== excludedMethodId && tick.gp > EPS && tick.hours > 0) {
       const ticks = Math.max(1, Math.ceil(shortfall / tick.gp - EPS));
       const beforeGp = state.gp;
       const beforeElapsed = state.elapsed;
@@ -1024,7 +1038,7 @@ function* ensureGp(
 function* executePlan(
   ctx: AdviceContext,
   state: CapeLedger,
-  plan: CurrentSupplyPlan,
+  plan: Pick<CurrentSupplyPlan, "steps">,
   options: ExecuteOptions
 ): Generator<void, ExecuteResult> {
   for (let i = 0; i < plan.steps.length; i += 1) {
@@ -2104,18 +2118,23 @@ function currentStockCandidateDiagnosis(
 function* buildCurrentStockRoute(
   ctx: AdviceContext,
   skillId: string,
-  targetXp: number
+  targetXp: number,
+  onStop?: (state: CapeLedger) => void
 ): Generator<void, CapeRoute> {
-  let state = ctx.factory.initial();
+  const state = ctx.factory.initial();
+  const finish = (blockedBy?: string): CapeRoute => {
+    onStop?.(state);
+    return routeResult(state, blockedBy);
+  };
   const skill = ctx.snapshot.skills[skillId];
   const name = skillName(ctx, skillId);
-  if (!skill?.unlocked) return routeResult(state, `${name} is locked in this save.`);
+  if (!skill?.unlocked) return finish(`${name} is locked in this save.`);
   if (skillId === TOWNSHIP) {
     if ((state.xp[skillId] ?? 0) + EPS < targetXp) {
       const stopped = yield* advanceTownshipGoal(ctx, state, targetXp, true);
-      if (stopped) return routeResult(state, stopped);
+      if (stopped) return finish(stopped);
     }
-    return routeResult(state);
+    return finish();
   }
 
   const allowCombatRefresh = Boolean(skill.isCombat || COMBAT_SKILL_IDS[skillId]);
@@ -2123,7 +2142,7 @@ function* buildCurrentStockRoute(
   while ((state.xp[skillId] ?? 0) + EPS < targetXp) {
     const before = ledgerFingerprint(state);
     if (before === lastKey) {
-      return routeResult(state, currentStockCandidateDiagnosis(ctx, state, skillId));
+      return finish(currentStockCandidateDiagnosis(ctx, state, skillId));
     }
     lastKey = before;
     yield;
@@ -2150,19 +2169,19 @@ function* buildCurrentStockRoute(
           continue;
         }
       }
-      return routeResult(state, currentStockCandidateDiagnosis(ctx, state, skillId));
+      return finish(currentStockCandidateDiagnosis(ctx, state, skillId));
     }
     if (best.method.lane === "passive") {
       const started = startHarvest(
         state, best.method, 1, displaySkillForMethod(state, best.method), true, REASON_CURRENT_STOCK, ctx.activeScale
       );
-      if (!started) return routeResult(state, currentStockCandidateDiagnosis(ctx, state, skillId));
+      if (!started) return finish(currentStockCandidateDiagnosis(ctx, state, skillId));
     } else {
       const ran = runActive(state, best.method, best.take, "train", skillId, REASON_CURRENT_STOCK, ctx.activeScale);
-      if (!ran) return routeResult(state, currentStockCandidateDiagnosis(ctx, state, skillId));
+      if (!ran) return finish(currentStockCandidateDiagnosis(ctx, state, skillId));
     }
   }
-  return routeResult(state);
+  return finish();
 }
 
 function maxCapePrice(snapshot: CompletionSnapshot): number {
@@ -2864,6 +2883,51 @@ function shouldIncludeManual(safe: CapeRoute | undefined, manual: CapeRoute | un
 
 const CAPE_TARGET_LEVELS = [99, 120] as const;
 
+/** Resolve targets that need no stock simulation, preferring actual XP to lock status. */
+function knownStockTarget(xp: number, unlocked: boolean, name: string, level: CapeTarget["level"]): CapeTarget | undefined {
+  if (xp + EPS >= xpForLevel(level)) return { level, reached: true };
+  if (!unlocked) return {
+    level,
+    reached: false,
+    fastest: { steps: [], trainingHours: 0, prepHours: 0, elapsedHours: 0, blockedBy: `${name} is locked in this save.` },
+  };
+  return undefined;
+}
+
+/** Stable base-game rows, including the targets known before method indexing. */
+export function overviewSkillRows(snapshot: CompletionSnapshot): SkillcapeSkillAdvice[] {
+  return BASE_SKILLS.map(([skillId, name]) => {
+    const skill = snapshot.skills[skillId];
+    const skillName = skill?.name ?? name;
+    const unlocked = Boolean(skill?.unlocked);
+    const targets: CapeTarget[] = [];
+    for (const level of CAPE_TARGET_LEVELS) {
+      const target = knownStockTarget(skill?.xp ?? 0, unlocked, skillName, level);
+      if (target) targets.push(target);
+    }
+    return {
+      skillId,
+      skillName,
+      targets,
+      ...(targets.every((target) => target.reached) && targets.length === CAPE_TARGET_LEVELS.length
+        ? { reached: true as const } : {}),
+      ...(unlocked ? {} : { locked: true as const }),
+      ...(targets.length < CAPE_TARGET_LEVELS.length ? { summaryStopped: true as const } : {}),
+    };
+  });
+}
+
+/** Preview only one unlocked, unfinished target with the save's stock. */
+function* computeStockTarget(
+  ctx: AdviceContext,
+  skillId: string,
+  level: CapeTarget["level"],
+  onStop?: (state: CapeLedger) => void
+): Generator<void, CapeTarget> {
+  const currentStock = yield* buildCurrentStockRoute(ctx, skillId, xpForLevel(level), onStop);
+  return { level, reached: false, currentStock };
+}
+
 /** The cheap summary: reached and locked levels as before, otherwise only the current-supplies route. */
 function* computeSummaryTargets(
   ctx: AdviceContext,
@@ -2873,23 +2937,326 @@ function* computeSummaryTargets(
   const targets: CapeTarget[] = [];
   const xp = ctx.snapshot.skills[skillId]?.xp ?? 0;
   const unlocked = Boolean(ctx.snapshot.skills[skillId]?.unlocked);
-  for (const targetLevel of CAPE_TARGET_LEVELS) {
-    const targetXp = xpForLevel(targetLevel);
-    if (xp + EPS >= targetXp) {
-      targets.push({ level: targetLevel, reached: true });
+  for (const level of CAPE_TARGET_LEVELS) {
+    const known = knownStockTarget(xp, unlocked, name, level);
+    if (known) {
+      targets.push(known);
       continue;
     }
-    if (!unlocked) {
-      targets.push({
-        level: targetLevel, reached: false, fastest: routeResult(ctx.factory.initial(), `${name} is locked in this save.`),
-      });
-      continue;
-    }
-    const currentStock = yield* buildCurrentStockRoute(ctx, skillId, targetXp);
+    const target = yield* computeStockTarget(ctx, skillId, level);
     yield;
-    targets.push({ level: targetLevel, reached: false, currentStock });
+    targets.push(target);
   }
   return { targets, skill: name, locked: !unlocked };
+}
+
+interface StockPreview {
+  rowIndex: number;
+  work: Generator<void, CapeTarget>;
+}
+
+interface TrainingRecipe {
+  method: CurrentMethod;
+  batches: number;
+  ledger: CapeLedger;
+}
+
+interface OverviewStockWork {
+  rows: SkillcapeSkillAdvice[];
+  pending: Map<string, StockPreview>;
+  stoppedLedgers: Map<string, CapeLedger>;
+  trainingRecipes: Map<string, TrainingRecipe>;
+  advance(key: string, preview: StockPreview): void;
+  routes(): Generator<void, void>;
+}
+
+/** Retain both suspended work and terminal ledgers; only terminal work updates the rows. */
+function createOverviewStockWork(ctx: AdviceContext): OverviewStockWork {
+  const rows = overviewSkillRows(ctx.snapshot);
+  const pending = new Map<string, StockPreview>();
+  const stoppedLedgers = new Map<string, CapeLedger>();
+  for (const level of CAPE_TARGET_LEVELS) {
+    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+      const { skillId, targets, summaryStopped } = rows[rowIndex]!;
+      if (!summaryStopped || targets.some((target) => target.level === level)) continue;
+      const key = `${skillId}:${level}`;
+      const work = computeStockTarget(ctx, skillId, level, (state) => {
+        // A later comparison must fork this terminal handoff before mutating it.
+        if ((state.xp[skillId] ?? 0) + EPS < xpForLevel(level)) stoppedLedgers.set(key, state);
+      });
+      pending.set(key, { rowIndex, work });
+    }
+  }
+
+  function advance(key: string, preview: StockPreview): void {
+    const step = preview.work.next();
+    if (!step.done) return;
+    pending.delete(key);
+    const row = rows[preview.rowIndex]!;
+    const targets = [...row.targets, step.value].sort((a, b) => a.level - b.level);
+    const updated = { ...row, targets };
+    if (targets.length === CAPE_TARGET_LEVELS.length) delete updated.summaryStopped;
+    rows[preview.rowIndex] = updated;
+  }
+
+  function* routes(): Generator<void, void> {
+    while (pending.size > 0) {
+      for (const [key, preview] of pending) {
+        advance(key, preview);
+        if (pending.size === 0) return;
+        yield;
+      }
+    }
+  }
+
+  return { rows, pending, stoppedLedgers, trainingRecipes: new Map(), advance, routes };
+}
+
+interface TrainingRate {
+  method: CurrentMethod;
+  elapsedXp: number;
+  rawXp: number;
+}
+
+function betterTrainingRate(candidate: TrainingRate, best: TrainingRate | undefined, rawFirst = false): boolean {
+  if (!best) return true;
+  const elapsed = candidate.elapsedXp - best.elapsedXp;
+  const raw = candidate.rawXp - best.rawXp;
+  const difference = rawFirst ? raw || elapsed : elapsed || raw;
+  return difference === 0 ? candidate.method.id < best.method.id : difference > 0;
+}
+
+function describeTrainingStretch(recipe: TrainingRecipe, rawXp: number, activeScale: number): TrainingStretch {
+  const { method, batches, ledger } = recipe;
+  const missing: TrainingStretch["missing"] = [];
+  const addDeficit = (itemId: string): void => {
+    const deficit = batchInputRequired(method, itemId, batches) - (ledger.stock[itemId] ?? 0);
+    const quantity = Math.ceil(deficit - SUPPLY_EPSILON);
+    if (quantity > 0) missing.push({ itemId, quantity });
+  };
+  for (const id in method.inputs) addDeficit(id);
+  for (const id in method.firstBatchInputs) if (!(id in method.inputs)) addDeficit(id);
+  return {
+    methodId: method.id,
+    name: method.name,
+    batches,
+    trainingHours: methodElapsedPerBatch(method, activeScale) * batches,
+    xpPerHour: rawXp,
+    manual: !method.idleSafe,
+    missing,
+    missingGp: Math.max(0, batchCashRequired(method, batches) - ledger.gp),
+  };
+}
+
+/** Compare a single next segment without consuming or sourcing anything in the stopped ledger. */
+function* compareTrainingStretches(
+  ctx: AdviceContext, overview: OverviewStockWork, skillId: string, key: string, stock: CapeTarget
+): Generator<undefined, TargetAnalysis> {
+  const target: TargetAnalysis = { level: stock.level, stock, stretches: [] };
+  const blocker = stock.currentStock?.blockedBy;
+  if (!blocker) return target;
+  // Township's stock evaluator already runs its independent clock; only clock diagnoses can stop it.
+  if (skillId === TOWNSHIP) return { ...target, reason: blocker };
+
+  const ledger = overview.stoppedLedgers.get(key)!;
+  const allowManual = ctx.config.allowManualBossClears;
+  const seen = new Set<string>();
+  let safeElapsed: TrainingRate | undefined;
+  let safeRaw: TrainingRate | undefined;
+  const manualRates: TrainingRate[] = [];
+  for (const method of ledger.rate.methods.forSkill(skillId)) {
+    yield;
+    if (!isTrainingCandidate(ledger, method, skillId, allowManual, seen)) continue;
+    if (method.lane === "passive" && ledger.harvests.has(passiveGroup(ledger, method))) continue;
+    const rate = {
+      method,
+      elapsedXp: methodEffectiveXp(method, skillId, ctx.activeScale),
+      rawXp: (method.xp[skillId] ?? 0) / method.hours,
+    };
+    if (method.idleSafe) {
+      if (betterTrainingRate(rate, safeElapsed)) safeElapsed = rate;
+      if (betterTrainingRate(rate, safeRaw, true)) safeRaw = rate;
+    } else {
+      manualRates.push(rate);
+    }
+  }
+  let manual: TrainingRate | undefined;
+  for (const rate of manualRates) {
+    yield;
+    if (safeElapsed && safeRaw && rate.elapsedXp <= safeElapsed.elapsedXp + EPS && rate.rawXp <= safeRaw.rawXp + EPS) {
+      continue;
+    }
+    if (betterTrainingRate(rate, manual)) manual = rate;
+  }
+
+  for (const rate of [safeElapsed, safeRaw === safeElapsed ? undefined : safeRaw, manual]) {
+    if (!rate) continue;
+    const { method } = rate;
+    const batches = maxBatchesToStop(ctx, ledger, method, skillId, xpForLevel(stock.level));
+    const recipe = { method, batches, ledger };
+    overview.trainingRecipes.set(`${key}:${method.id}`, recipe);
+    target.stretches.push(describeTrainingStretch(recipe, rate.rawXp, ctx.activeScale));
+  }
+  if (target.stretches.length === 0) target.reason = blocker;
+  return target;
+}
+
+/** Complete only the requested skill's suspended previews and publish each finished comparison. */
+function* analyzeSkill(
+  ctx: AdviceContext, overview: OverviewStockWork, skillId: string
+): Generator<AnalysisResult | undefined, AnalysisResult> {
+  const rowIndex = overview.rows.findIndex((row) => row.skillId === skillId);
+  const row = overview.rows[rowIndex];
+  if (!row) throw new Error(`Unknown skill: ${skillId}`);
+  if (row.locked) throw new Error(`${row.skillName} is locked in this save.`);
+
+  const targets: TargetAnalysis[] = [];
+  for (const level of CAPE_TARGET_LEVELS) {
+    const key = `${skillId}:${level}`;
+    let preview = overview.pending.get(key);
+    while (preview) {
+      overview.advance(key, preview);
+      preview = overview.pending.get(key);
+      if (preview) yield;
+    }
+    const stock = overview.rows[rowIndex]!.targets.find((target) => target.level === level)!;
+    targets.push(yield* compareTrainingStretches(ctx, overview, skillId, key, stock));
+    yield { kind: "skill", targets: targets.slice() };
+  }
+  return { kind: "skill", targets };
+}
+
+type SupplyPreparationAction =
+  | { kind: "fund"; targetGp: number }
+  | { kind: "replay"; plan: CurrentSupplyPlan }
+  | { kind: "harvest"; until: number };
+
+interface SupplyPreparationFrame {
+  fingerprint: string;
+  remaining?: { ledger: CapeLedger; actions: SupplyPreparationAction[]; next: number };
+}
+
+/** Forward cooperative work through the analysis result channel. */
+function* supplyWork<T>(work: Generator<void, T>): Generator<undefined, T> {
+  try {
+    for (;;) {
+      const next = work.next();
+      if (next.done) return next.value;
+      yield undefined;
+    }
+  } finally {
+    work.return(undefined as never);
+  }
+}
+
+/** Enumerate whole-basket preparations, keeping each alternative on its own ledger. */
+function* analyzeSupplies(
+  ctx: AdviceContext, overview: OverviewStockWork, goal: Extract<AnalysisGoal, { kind: "supplies" }>
+): Generator<AnalysisResult | undefined, AnalysisResult> {
+  const recipe = overview.trainingRecipes.get(`${goal.skillId}:${goal.level}:${goal.methodId}`);
+  if (!recipe || affordableBatches(recipe.ledger, recipe.method, recipe.batches) >= recipe.batches) {
+    throw new Error("Analyze a training stretch with missing supplies first.");
+  }
+  const { method, batches, ledger: handoff } = recipe;
+  const manual = !method.idleSafe;
+  const reason = `Prepare supplies for ${method.name}.`;
+  let nextLedger: CapeLedger | undefined = copyLedger(handoff);
+  delete nextLedger.trail;
+  delete nextLedger.townStart;
+  nextLedger.trainingHours = nextLedger.prepHours = 0;
+  nextLedger.townElapsed = nextLedger.townXp = nextLedger.townGp = 0;
+  nextLedger.manual = false;
+
+  const best = new Map<string, CapeRoute>();
+  const options = (): CapeRoute[] => [...best.entries()].sort(([aIds, a], [bIds, b]) =>
+    a.elapsedHours - b.elapsedHours || a.steps.length - b.steps.length || (aIds < bIds ? -1 : aIds > bIds ? 1 : 0)
+  ).map(([, route]) => route);
+
+  // Depth-first replay without retaining ledger copies along single-child paths.
+  const stack: SupplyPreparationFrame[] = [];
+  const seen = new Set<string>();
+  while (nextLedger || stack.length > 0) {
+    if (nextLedger) {
+      const ledger = nextLedger;
+      nextLedger = undefined;
+      yield;
+      if (affordableBatches(ledger, method, batches) >= batches) {
+        const methodIds: string[] = [];
+        const route = routeResult(ledger, undefined, { handoff: handoff.elapsed, methodIds });
+        const sequence = methodIds.join("\0");
+        const previous = best.get(sequence);
+        if (!previous || route.elapsedHours < previous.elapsedHours ||
+          (route.elapsedHours === previous.elapsedHours && route.steps.length < previous.steps.length)) {
+          best.set(sequence, route);
+          yield { kind: "supplies", options: options() };
+        }
+        continue;
+      }
+
+      yield* supplyWork(ctx.factory.refresh(ledger));
+      syncTownshipClock(ledger);
+      const fingerprint = ledgerFingerprint(ledger);
+      if (seen.has(fingerprint)) continue;
+      const plans = yield* supplyWork(solvePlans(ctx, ledger, method, {
+        stock: ledger.stock,
+        batches,
+        discrete: true,
+        manual,
+      }, handoff.rate.key));
+      const actions: SupplyPreparationAction[] = [];
+      const funding = new Set<number>();
+      for (const plan of plans) {
+        yield;
+        if (plan.steps.findIndex((step) => step.method.id === method.id) !== plan.steps.length - 1) continue;
+        if (plan.startingGp > ledger.gp + EPS) {
+          if (funding.has(plan.startingGp)) continue;
+          funding.add(plan.startingGp);
+          actions.push({ kind: "fund", targetGp: plan.startingGp });
+        } else if (plan.steps.length > 1) {
+          actions.push({ kind: "replay", plan });
+        }
+      }
+      // A reserved harvest can supply a starter the solver cannot see in current stock.
+      const harvest = nextHarvest(ledger);
+      if (Number.isFinite(harvest)) actions.push({ kind: "harvest", until: harvest });
+      if (actions.length > 0) {
+        seen.add(fingerprint);
+        stack.push({ fingerprint, remaining: { ledger, actions, next: 0 } });
+      }
+      continue;
+    }
+
+    const frame = stack.at(-1)!;
+    const remaining = frame.remaining;
+    if (!remaining) {
+      seen.delete(frame.fingerprint);
+      stack.pop();
+      continue;
+    }
+    const action = remaining.actions[remaining.next++]!;
+    const last = remaining.next === remaining.actions.length;
+    const ledger = last ? remaining.ledger : copyLedger(remaining.ledger);
+    if (last) delete frame.remaining;
+    switch (action.kind) {
+      case "fund":
+        yield* supplyWork(ensureGp(ctx, ledger, action.targetGp, method.name, manual, method.id));
+        break;
+      case "replay":
+        yield* supplyWork(executePlan(ctx, ledger, { steps: action.plan.steps.slice(0, -1) }, {
+          kind: "supply", reason, awaitPassiveFinal: true,
+        }));
+        break;
+      case "harvest":
+        advanceClock(ledger, Math.max(0, action.until - ledger.elapsed));
+        break;
+    }
+    // Refresh and re-solve from the actual ledger, even when replay stopped mid-plan.
+    nextLedger = ledger;
+  }
+
+  return best.size > 0
+    ? { kind: "supplies", options: options() }
+    : { kind: "supplies", options: [], reason: "No modeled source with this setup." };
 }
 
 /** Deep routes for one skill; reuses the summary's current-supplies route and reports each finished target. */
@@ -3114,8 +3481,11 @@ export interface SkillcapeDeepSearchJob {
   finalize(): SkillcapeSkillAdvice;
 }
 
-/** One unlock load and one cache set shared by the summary and every deep search of a save. */
+/** One unlock load and one cache set shared by stock previews and full searches of a save. */
 export interface SkillcapeAdviceSession {
+  overviewRoutes(): Generator<void, void>;
+  overviewSkills(): SkillcapeSkillAdvice[];
+  analysis(goal: AnalysisGoal): Generator<AnalysisResult | undefined, AnalysisResult>;
   summary(options?: SkillcapeAdviceOptions): SkillcapeAdviceJob;
   searchMax(limitMs?: number): AdviceJob<MaxAdviceResult>;
   deepSearch(skillId: string, options?: SkillcapeAdviceOptions): SkillcapeDeepSearchJob;
@@ -3147,6 +3517,8 @@ export function createSkillcapeAdviceSession(
     now: options?.now ?? (() => performance.now()),
   };
   const summaries = new Map<string, SkillcapeSkillAdvice>();
+  let stockOverview: OverviewStockWork | undefined;
+  const overview = () => stockOverview ??= createOverviewStockWork(ctx);
   /** Per-call hooks ride on a shallow copy, so every cache stays shared. */
   const callContext = (call?: SkillcapeAdviceOptions): AdviceContext => ({
     ...ctx,
@@ -3154,6 +3526,11 @@ export function createSkillcapeAdviceSession(
     now: call?.now ?? ctx.now,
   });
   return {
+    overviewRoutes: () => overview().routes(),
+    overviewSkills: () => overview().rows.slice(),
+    analysis: (goal) => goal.kind === "skill"
+      ? analyzeSkill(ctx, overview(), goal.skillId)
+      : analyzeSupplies(ctx, overview(), goal),
     summary(call?: SkillcapeAdviceOptions): SkillcapeAdviceJob {
       return createAdviceJob(summaryWork(callContext(call), summaries));
     },

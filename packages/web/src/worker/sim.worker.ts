@@ -1,23 +1,28 @@
 import {
-  createCompletionPlanJob,
-  type CompletionPlanJob,
+  createOverviewJob,
+  type AnalysisGoal,
+  type AnalysisResult,
   type CompletionSnapshot,
-  type SkillcapeDeepSearchJob,
+  type OverviewJob,
+  type OverviewResult,
 } from "@melvor-idle-mods/estimator-core";
 import { computeBankSlotAdvice } from "../advice/bank-slot.ts";
 import type { CapeCatalogV2 } from "../save/catalog-capture.ts";
 import { decodeSave, type ParsedSaveFile } from "../save/decode.ts";
 import { buildSnapshotFromSave } from "../save/game-adapter.ts";
-import type {
-  DisplayNameMaps,
-  RunEstimateRequest,
-  SnapshotSummary,
-  WorkerRequest,
-  WorkerResponse,
+import {
+  SIMULATION_LIMIT_MS,
+  SIMULATION_WORK_LIMIT_MS,
+  type DisplayNameMaps,
+  type RunEstimateRequest,
+  type SnapshotSummary,
+  type WorkerRequest,
+  type WorkerResponse,
 } from "./protocol.ts";
 
 const EXPECTED_CATALOG_FORMAT = "cape-catalog-v2";
 const SLICE_MS = 12;
+const ROUTES_CHECKPOINT_INTERVAL_MS = 250;
 const catalogCache = new Map<string, Promise<CapeCatalogV2>>();
 
 export function validateCatalog(raw: unknown): CapeCatalogV2 {
@@ -134,29 +139,67 @@ export interface EstimateWorker {
   handle(req: WorkerRequest, emit: (msg: WorkerResponse) => void): Promise<void>;
 }
 
-interface CompletedRun {
-  id: number;
-  job: CompletionPlanJob;
-  snapshot: CompletionSnapshot;
-}
-
-interface SkillSearch {
-  skillId: string;
-  skillName: string;
-  slice: number;
-  job: SkillcapeDeepSearchJob;
-  paused: boolean;
-  pauseRequested: boolean;
-}
-
-/**
- * One worker instance. The last completed estimate stays available for on-demand
- * deep searches; at most one search is running or paused.
- */
-export function createEstimateWorker(fetchImpl: typeof fetch = fetch): EstimateWorker {
+export function createEstimateWorker(
+  fetchImpl: typeof fetch = fetch,
+  now: () => number = () => performance.now()
+): EstimateWorker {
   let runGeneration = 0;
-  let completed: CompletedRun | undefined;
-  let search: SkillSearch | undefined;
+  let runId: number | undefined;
+  let completedJob: OverviewJob | undefined;
+  let lastOp = -Infinity;
+  let continuation: {
+    goal: AnalysisGoal;
+    work: Generator<AnalysisResult | undefined, AnalysisResult>;
+    result?: AnalysisResult;
+    op: number;
+    running: boolean;
+    pause: boolean;
+  } | undefined;
+
+  async function runAnalysis(
+    id: number,
+    generation: number,
+    current: NonNullable<typeof continuation>,
+    deadlineEpochMs: number,
+    emit: (msg: WorkerResponse) => void
+  ): Promise<void> {
+    const op = current.op;
+    const deadline = Math.min(
+      deadlineEpochMs - performance.timeOrigin - (SIMULATION_LIMIT_MS - SIMULATION_WORK_LIMIT_MS),
+      now() + SIMULATION_WORK_LIMIT_MS
+    );
+    const publish = (status: "running" | "paused" | "complete", pausedBy?: "cancel" | "time") => {
+      emit({ type: "analysis", id, op, goal: current.goal, status,
+        ...(current.result === undefined ? {} : { result: current.result }),
+        ...(pausedBy === undefined ? {} : { pausedBy }) });
+    };
+
+    publish("running");
+    for (;;) {
+      await yieldToEventLoop();
+      if (generation !== runGeneration || continuation !== current || current.op !== op) return;
+      if (current.pause || now() >= deadline) {
+        current.running = false;
+        publish("paused", current.pause ? "cancel" : "time");
+        return;
+      }
+      const sliceEnd = Math.min(now() + SLICE_MS, deadline);
+      do {
+        const next = current.work.next();
+        if (next.value !== undefined) current.result = next.value;
+        if (next.done) {
+          continuation = undefined;
+          publish("complete");
+          return;
+        }
+        if (next.value !== undefined) {
+          publish("running");
+          break;
+        }
+      } while (generation === runGeneration && continuation === current && current.op === op &&
+        !current.pause && now() < sliceEnd);
+    }
+  }
 
   async function runEstimate(
     req: RunEstimateRequest,
@@ -170,6 +213,13 @@ export function createEstimateWorker(fetchImpl: typeof fetch = fetch): EstimateW
     emit({ type: "stage", id, message: "Loading static v1.3.1 catalog…" });
     const catalog = await loadCatalogWithRetry(catalogUrl, fetchImpl);
     if (generation !== runGeneration) return;
+    const startedAt = now();
+    const workDeadline = startedAt + SIMULATION_WORK_LIMIT_MS;
+    emit({
+      type: "simulationStart",
+      id,
+      deadlineEpochMs: performance.timeOrigin + startedAt + SIMULATION_LIMIT_MS,
+    });
 
     emit({ type: "stage", id, message: "Reconstructing completion snapshot…" });
     const snapshot = buildSnapshotFromSave(parsed, catalog);
@@ -177,14 +227,14 @@ export function createEstimateWorker(fetchImpl: typeof fetch = fetch): EstimateW
     const names = buildDisplayNameMaps(snapshot, catalog);
 
     emit({ type: "stage", id, message: "Simulating baseline completion plan…" });
-    const job = createCompletionPlanJob(snapshot, config);
+    const job = createOverviewJob(snapshot, config, workDeadline, now);
     const nextSlotCost = snapshot.shopCatalog?.find(
       (entry) => entry.id === "melvorD:Extra_Bank_Slot"
     )?.gpCost;
-    const initialBankAdvice = computeBankSlotAdvice(parsed, {
+    const bankAdviceFor = (plan: OverviewResult["plan"]) => computeBankSlotAdvice(parsed, {
       nextShopSlotCostGp: nextSlotCost,
-      activeGpPerHour: job.initialPlan.economySummary?.activeGpPerHour,
-      passiveGpPerHour: job.initialPlan.economySummary?.passiveGpPerHour,
+      activeGpPerHour: plan.economySummary?.activeGpPerHour,
+      passiveGpPerHour: plan.economySummary?.passiveGpPerHour,
       currentGp: snapshot.gp,
       cartographyPois: catalog.cartographyPois,
     });
@@ -192,89 +242,45 @@ export function createEstimateWorker(fetchImpl: typeof fetch = fetch): EstimateW
     emit({
       type: "baseline",
       id,
+      ...job.snapshot(),
       plan: job.initialPlan,
       snapshot: summary,
-      bankAdvice: initialBankAdvice,
+      bankAdvice: bankAdviceFor(job.initialPlan),
       names,
     });
 
-    let done = false;
-    let batch = 0;
-    while (!done) {
-      batch += 1;
-      emit({
-        type: "stage",
-        id,
-        message: `Evaluating unlock roadmap and current-save advice (batch ${batch})…`,
-        batch,
-      });
+    let lastRouteCheckAt = 0;
+    let publishedTargets = 0;
+    for (;;) {
       await yieldToEventLoop();
       if (generation !== runGeneration) return;
-      done = job.stepBatch(SLICE_MS);
+      const previousPhase = job.activePhase;
+      const remaining = workDeadline - now();
+      // A zero slice settles an expired job without advancing any searches.
+      if (job.stepBatch(Math.min(SLICE_MS, Math.max(0, remaining)))) break;
+
+      const activePhase = job.activePhase;
+      const transitioned = previousPhase !== activePhase;
+      if (activePhase === "routes") {
+        const checkpointAt = now();
+        if (!transitioned && checkpointAt - lastRouteCheckAt < ROUTES_CHECKPOINT_INTERVAL_MS) continue;
+        lastRouteCheckAt = checkpointAt;
+        const result = job.snapshot();
+        // Reached targets are present from the baseline, so growth counts only settled previews.
+        const targets = result.skills.reduce((count, row) => count + row.targets.length, 0);
+        if (transitioned || targets > publishedTargets) {
+          publishedTargets = targets;
+          emit({ type: "overview", id, result });
+        }
+      } else if (transitioned) {
+        emit({ type: "overview", id, result: job.snapshot() });
+      }
     }
 
-    const finalPlan = job.finalize();
-    const finalBankAdvice = computeBankSlotAdvice(parsed, {
-      nextShopSlotCostGp: nextSlotCost,
-      activeGpPerHour: finalPlan.economySummary?.activeGpPerHour,
-      passiveGpPerHour: finalPlan.economySummary?.passiveGpPerHour,
-      currentGp: snapshot.gp,
-      cartographyPois: catalog.cartographyPois,
-    });
-
-    completed = { id, job, snapshot };
-    emit({
-      type: "complete",
-      id,
-      plan: finalPlan,
-      snapshot: summary,
-      bankAdvice: finalBankAdvice,
-      names,
-    });
-  }
-
-  /** Runs one press of a deep search in batches until it concludes or pauses. */
-  async function runSlice(
-    state: SkillSearch,
-    id: number,
-    emit: (msg: WorkerResponse) => void
-  ): Promise<void> {
-    try {
-      if (state.paused) {
-        state.job.resume();
-        state.paused = false;
-      }
-      state.slice += 1;
-      emit({
-        type: "stage",
-        id,
-        message: `Searching routes for ${state.skillName} (slice ${state.slice})…`,
-      });
-      for (;;) {
-        await yieldToEventLoop();
-        if (search !== state) return;
-        const status = state.pauseRequested ? "running" : state.job.stepBatch(SLICE_MS);
-        if (status === "running" && !state.pauseRequested) continue;
-        const canceled = status === "running";
-        if (canceled) state.job.pause();
-        const skill = state.job.finalize();
-        state.paused = status !== "done";
-        state.pauseRequested = false;
-        if (!state.paused) search = undefined;
-        emit({
-          type: "skillRoutes",
-          id,
-          skill,
-          status: state.paused ? "paused" : "complete",
-          ...(canceled ? { pausedBy: "cancel" as const } : {}),
-          slice: state.slice,
-        });
-        return;
-      }
-    } catch (err) {
-      if (search === state) search = undefined;
-      throw err;
-    }
+    const result = job.snapshot();
+    const bankAdvice = bankAdviceFor(result.plan);
+    completedJob = job;
+    emit({ type: "complete", id, ...result, snapshot: summary, bankAdvice, names });
   }
 
   return {
@@ -283,44 +289,54 @@ export function createEstimateWorker(fetchImpl: typeof fetch = fetch): EstimateW
       try {
         switch (req.type) {
           case "run":
-            completed = undefined;
-            search = undefined;
+            runId = req.id;
+            completedJob = undefined;
+            continuation = undefined;
+            lastOp = -Infinity;
             await runEstimate(req, generation, emit);
             return;
-          case "pauseSkillRoutes":
-            if (completed?.id === req.id && search && !search.paused) search.pauseRequested = true;
+          case "pause":
+            if (req.id === runId && continuation?.running && req.op === continuation.op) {
+              continuation.pause = true;
+            }
             return;
-          case "resumeSkillRoutes":
-            if (completed?.id === req.id && search?.paused) await runSlice(search, req.id, emit);
-            return;
-          case "skillRoutes": {
-            if (!completed || completed.id !== req.id) {
-              emit({ type: "error", id: req.id, message: "Load a save before searching routes." });
+          case "analyze":
+          case "resume": {
+            if (req.id !== runId || req.op <= lastOp) return;
+            if (continuation?.running) {
+              emit({ type: "error", id: req.id, op: req.op, message: "An analysis is already running." });
               return;
             }
-            const skill = completed.snapshot.skills[req.skillId];
-            if (!skill) {
-              emit({ type: "error", id: req.id, message: "That skill is not in this save." });
-              return;
-            }
-            if (search && !search.paused) return;
-            if (search?.skillId !== req.skillId) {
-              search = {
-                skillId: req.skillId,
-                skillName: skill.name,
-                slice: 0,
-                job: completed.job.deepSearch(req.skillId),
-                paused: false,
-                pauseRequested: false,
+            lastOp = req.op;
+            if (req.type === "analyze") {
+              continuation = undefined;
+              if (!completedJob) throw new Error("Load a save and finish the overview before starting analysis.");
+              continuation = {
+                goal: req.goal,
+                work: completedJob.analysis(req.goal),
+                op: req.op,
+                running: true,
+                pause: false,
               };
+            } else {
+              if (!continuation) throw new Error("There is no paused analysis to resume.");
+              continuation.op = req.op;
+              continuation.running = true;
+              continuation.pause = false;
             }
-            await runSlice(search, req.id, emit);
+            await runAnalysis(req.id, generation, continuation, req.deadlineEpochMs, emit);
             return;
           }
         }
       } catch (err) {
         if (generation !== runGeneration) return;
-        emit({ type: "error", id: req.id, message: err instanceof Error ? err.message : String(err) });
+        if (req.type !== "run") {
+          if (continuation && continuation.op !== req.op) return;
+          continuation = undefined;
+        }
+        emit({ type: "error", id: req.id,
+          ...(req.type === "run" ? {} : { op: req.op }),
+          message: err instanceof Error ? err.message : String(err) });
       }
     },
   };

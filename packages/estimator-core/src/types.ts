@@ -1048,12 +1048,44 @@ export interface SkillcapeSkillAdvice {
   targets: CapeTarget[];
   /** Undefined: deep routes not requested. "paused": slice spent, same search resumable. "complete": every deep route concluded. */
   deepSearch?: "paused" | "complete";
-  /** The current-supplies phase's budget ended before this skill was searched. */
+  /** The current-supplies phase ended before every target for this skill was examined. */
   summaryStopped?: true;
   /** Every configured target level is already reached; set on `summaryStopped` rows. */
   reached?: true;
   locked?: true;
 }
+
+export interface OverviewResult {
+  plan: CompletionEstimatePlan;
+  skills: SkillcapeSkillAdvice[];
+  phases: Record<"roadmap" | "methods" | "gp" | "pets" | "routes", "pending" | "running" | "complete" | "partial" | "notRun">;
+}
+
+export type AnalysisGoal =
+  | { kind: "skill"; skillId: string }
+  | { kind: "supplies"; skillId: string; level: 99 | 120; methodId: string };
+
+export interface TrainingStretch {
+  methodId: string;
+  name: string;
+  batches: number;
+  trainingHours: number;
+  xpPerHour: number;
+  manual: boolean;
+  missing: { itemId: string; quantity: number }[];
+  missingGp: number;
+}
+
+export interface TargetAnalysis {
+  level: 99 | 120;
+  stock: CapeTarget;
+  stretches: TrainingStretch[];
+  reason?: string;
+}
+
+export type AnalysisResult =
+  | { kind: "skill"; targets: TargetAnalysis[] }
+  | { kind: "supplies"; options: CapeRoute[]; reason?: string };
 
 export interface SkillcapeAdvice {
   skills: SkillcapeSkillAdvice[];

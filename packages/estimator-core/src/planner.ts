@@ -11,12 +11,14 @@ import {
 import type { CombatCompletionSimulation, CombatGrindCredit, DetailedMonsterFightResult, ScheduledFight } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
 import { createGpComparisonJob } from "./current-gp-comparison.ts";
+import type { CurrentGpComparisonJob, CurrentGpResult } from "./current-gp-comparison.ts";
 import { createCurrentMethodsJob } from "./current-methods.ts";
+import type { CurrentMethodsJob } from "./current-methods.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
 import { simulateFarmingLeveling, simulateTownshipProgression } from "./farming-township-sim.ts";
 import { createPetFarmJob, simulateCombatPets, simulateNonCombatPets } from "./pets-sim.ts";
-import type { PetRow } from "./pets-sim.ts";
+import type { PetFarmJob, PetRow } from "./pets-sim.ts";
 import {
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
@@ -42,11 +44,14 @@ import {
   simulateAllMastery,
 } from "./mastery-sim.ts";
 import { createSearchBudget, stepWithinBudget } from "./search-budget.ts";
-import { createSkillcapeAdviceSession } from "./skillcape-routes.ts";
+import { createSkillcapeAdviceSession, overviewSkillRows } from "./skillcape-routes.ts";
 import type { SkillcapeAdviceOptions, SkillcapeAdviceSession, SkillcapeDeepSearchJob } from "./skillcape-routes.ts";
 import { createUnlockRecommendationEvaluator, describeMasteryPlanSteps } from "./unlocks.ts";
+import type { UnlockRecommendationResult } from "./unlocks.ts";
 import type { SimModifiers, SimulateAllResult } from "./mastery-sim.ts";
 import type {
+  AnalysisGoal,
+  AnalysisResult,
   CategoryEstimate,
   CombatEstimateSummary,
   CombatLoadoutSummaryEntry,
@@ -55,6 +60,8 @@ import type {
   EconomyEstimateSummary,
   EstimatorConfig,
   MasteryActionSnapshot,
+  OverviewResult,
+  PetFarmAdvice,
   RngRangeHours,
   SkillMasteryPlan,
   SkillSnapshot,
@@ -1174,6 +1181,10 @@ export interface CompletionProjectionJob {
   initialPlan: CompletionEstimatePlan;
   /** Advances unlock scoring within `budgetMs`; returns `true` when finished. */
   stepBatch: (budgetMs?: number) => boolean;
+  /** Current scored results without advancing or draining the evaluator. */
+  snapshot: () => CompletionEstimatePlan;
+  /** Whether the evaluator stopped at its own fidelity limit. */
+  readonly searchStopped: boolean;
   /** Finalizes completion projections and unlock recommendations with `advicePending: true`. */
   finalize: () => CompletionEstimatePlan;
 }
@@ -1185,6 +1196,26 @@ export interface CompletionPlanJob extends CompletionProjectionJob {
 }
 
 type PlanPhase = (budgetMs: number) => boolean;
+/** Assemble the same current-save advice fields for full and bounded planners. */
+function withCurrentAdvice(
+  plan: CompletionEstimatePlan,
+  gpResult?: CurrentGpResult,
+  petFarms?: PetFarmAdvice,
+): CompletionEstimatePlan {
+  const active = gpResult?.comparison.active;
+  return {
+    ...plan,
+    ...(gpResult ? { gpComparison: gpResult.comparison } : {}),
+    ...(petFarms ? { petFarms } : {}),
+    ...(plan.economySummary && active && {
+      economySummary: {
+        ...plan.economySummary,
+        currentGpMethod: { name: active.name, gpPerHour: active.gpPerHour, setup: active.setup },
+      },
+    }),
+  };
+}
+
 
 /** Compose the projection/unlock job with incremental current-save advice. */
 function createPlanAdviceJob(
@@ -1216,28 +1247,18 @@ function createPlanAdviceJob(
     const cape = capeJob.finalize();
     const petFarms = petJob.finalize();
 
-    const { comparison } = gpResult;
-    const active = comparison.active;
     return {
-      ...projected,
+      ...withCurrentAdvice(projected, gpResult, petFarms),
       computedAt: Math.max(Date.now(), projected.computedAt + 1),
       unlocksPending: false,
       advicePending: false,
       searchTimings: {
-        gp: { ms: gpBudget.spentMs, stopped: Boolean(comparison.searchStopped) },
+        gp: { ms: gpBudget.spentMs, stopped: Boolean(gpResult.comparison.searchStopped) },
         pets: { ms: petsBudget.spentMs, stopped: Boolean(petFarms.searchStopped) },
         routes: cape.timings!.routes,
         max: cape.timings!.max,
       },
-      gpComparison: comparison,
-      petFarms,
       skillcapes: cape,
-      ...(projected.economySummary && active && {
-        economySummary: {
-          ...projected.economySummary,
-          currentGpMethod: { name: active.name, gpPerHour: active.gpPerHour, setup: active.setup },
-        },
-      }),
     };
   }
 
@@ -1266,6 +1287,8 @@ function createPlanAdviceJob(
   return {
     initialPlan: projection.initialPlan,
     stepBatch,
+    snapshot: projection.snapshot,
+    get searchStopped() { return projection.searchStopped; },
     finalize() {
       if (!finalPlan) stepBatch(Infinity);
       return finalPlan!;
@@ -1318,6 +1341,8 @@ export function createCompletionProjectionJob(
     return {
       initialPlan: completePlan,
       stepBatch: () => true,
+      snapshot: () => completePlan,
+      searchStopped: false,
       finalize: () => completePlan,
     };
   }
@@ -1569,24 +1594,231 @@ export function createCompletionProjectionJob(
   };
 
   let projectedPlan: CompletionEstimatePlan | null = null;
+  const projectedAt = Math.max(Date.now(), initialPlan.computedAt + 1);
+  const assemble = (recs: UnlockRecommendationResult): CompletionEstimatePlan => ({
+    ...initialPlan,
+    computedAt: projectedAt,
+    unlocksPending: false,
+    advicePending: true,
+    bestLongTermUnlock: recs.bestLongTerm,
+    bestRoiUnlock: recs.bestRoi,
+    runnerUpUnlocks: recs.runnersUp,
+    unlockRoadmap: recs.unlockRoadmap,
+    fidelityTier: recs.fidelityTier,
+  });
   return {
     initialPlan,
     stepBatch: (budgetMs = 12) => evaluator.stepBatch(budgetMs),
+    get searchStopped() { return evaluator.searchStopped; },
+    snapshot: () => projectedPlan ?? assemble(evaluator.snapshot()),
     finalize: () => {
-      if (projectedPlan) return projectedPlan;
-      const recs = evaluator.finalize();
-      projectedPlan = {
-        ...initialPlan,
-        computedAt: Math.max(Date.now(), initialPlan.computedAt + 1),
-        unlocksPending: false,
-        advicePending: true,
-        bestLongTermUnlock: recs.bestLongTerm,
-        bestRoiUnlock: recs.bestRoi,
-        runnerUpUnlocks: recs.runnersUp,
-        unlockRoadmap: recs.unlockRoadmap,
-        fidelityTier: recs.fidelityTier,
-      };
+      projectedPlan ??= assemble(evaluator.finalize());
       return projectedPlan;
+    },
+  };
+}
+
+export interface OverviewJob {
+  initialPlan: CompletionEstimatePlan;
+  /** The advertised running phase, without collecting its results. */
+  readonly activePhase: keyof OverviewResult["phases"] | undefined;
+  stepBatch(ms: number): boolean;
+  snapshot(): OverviewResult;
+  /** Start a cooperatively sliced analysis after the overview settles with a complete method index. */
+  analysis(goal: AnalysisGoal): Generator<AnalysisResult | undefined, AnalysisResult>;
+}
+
+/**
+ * Bounded overview. The caller's deadline is absolute and includes snapshot and
+ * baseline time already spent before this job was constructed.
+ */
+export function createOverviewJob(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig,
+  deadline: number,
+  now: () => number = () => performance.now(),
+): OverviewJob {
+  const projection = createCompletionProjectionJob(snapshot, config);
+  const initialPlan = projection.initialPlan;
+  const skills = overviewSkillRows(snapshot);
+  const baselineEnd = now();
+  const remainder = Math.max(0, deadline - baselineEnd);
+  const ends = {
+    roadmap: baselineEnd + remainder * 0.10,
+    methods: baselineEnd + remainder * 0.20,
+    gp: baselineEnd + remainder * 0.45,
+    pets: baselineEnd + remainder * 0.65,
+    routes: deadline,
+  };
+  const phases: OverviewResult["phases"] = {
+    roadmap: initialPlan.isComplete ? "complete" : "running",
+    methods: initialPlan.isComplete ? "running" : "pending",
+    gp: "pending",
+    pets: "pending",
+    routes: "pending",
+  };
+  const order = ["roadmap", "methods", "gp", "pets", "routes"] as const;
+  let index = initialPlan.isComplete ? 1 : 0;
+  let plan = initialPlan;
+  let methodsJob: CurrentMethodsJob | undefined;
+  let gpJob: CurrentGpComparisonJob | undefined;
+  let petJob: PetFarmJob | undefined;
+  let gpResult: CurrentGpResult | undefined;
+  let petResult: PetFarmAdvice | undefined;
+  let routesSession: SkillcapeAdviceSession | undefined;
+  let routesWork: Generator<void, void> | undefined;
+  let terminal = false;
+  const started = { roadmap: false, methods: false, gp: false, pets: false, routes: false };
+
+  /** Keep the completed index and frozen GP input for stock previews and later on-demand work. */
+  function overviewSession(): SkillcapeAdviceSession | undefined {
+    if (phases.methods !== "complete") return undefined;
+    const methods = methodsJob!.methods;
+    return routesSession ??= createSkillcapeAdviceSession(
+      snapshot,
+      methods,
+      { ...config, routeDetours: false },
+      gpResult ?? createGpComparisonJob(snapshot, methods, config).finalize(),
+      { now },
+    );
+  }
+
+  /** Advance one target at a time; a stationary clock cannot monopolize the caller. */
+  function stepRoutes(sliceEnd: number): boolean {
+    routesWork ??= overviewSession()!.overviewRoutes();
+    if (now() >= sliceEnd) return false;
+    for (let steps = 0; steps < 64; steps++) {
+      if (routesWork.next().done) return true;
+      if (now() >= sliceEnd) break;
+    }
+    return false;
+  }
+
+  function settleDeadline(): void {
+    if (phases.roadmap === "running") {
+      if (started.roadmap) plan = projection.snapshot();
+      phases.roadmap = "partial";
+    }
+    if (phases.methods === "running") phases.methods = "partial";
+    if (phases.gp === "running") {
+      if (started.gp) gpResult = gpJob!.finalize();
+      phases.gp = "partial";
+    }
+    if (phases.pets === "running") {
+      if (started.pets) petResult = petJob!.finalize();
+      phases.pets = "partial";
+    }
+    if (phases.routes === "running") phases.routes = "partial";
+    for (const key of order) {
+      if (phases[key] === "pending") phases[key] = "notRun";
+    }
+    plan = { ...withCurrentAdvice(plan, gpResult, petResult), unlocksPending: false, advicePending: false };
+    terminal = true;
+  }
+
+  function promoteNext(): void {
+    while (index < order.length) {
+      const time = now();
+      if (time >= deadline) {
+        settleDeadline();
+        return;
+      }
+      const next = order[index]!;
+      const needsMethods = next === "gp" || next === "pets" || next === "routes";
+      if ((needsMethods && phases.methods !== "complete") || time >= ends[next]) {
+        phases[next] = "notRun";
+        if (next === "roadmap") plan = { ...plan, unlocksPending: false };
+        index++;
+        continue;
+      }
+      phases[next] = "running";
+      return;
+    }
+    plan = { ...withCurrentAdvice(plan, gpResult, petResult), unlocksPending: false, advicePending: false };
+    terminal = true;
+  }
+
+  function stepBatch(ms: number): boolean {
+    if (terminal) return true;
+    const time = now();
+    if (time >= deadline) {
+      settleDeadline();
+      return true;
+    }
+    if (!(ms > 0)) return false;
+    const phase = order[index]!;
+    const state = phases[phase];
+    // An incomplete method index is never consumed; let it use the remainder.
+    const boundary = phase === "methods" && started.methods ? deadline : ends[phase];
+    if (time >= boundary) {
+      if (state === "running" && started[phase]) {
+        if (phase === "roadmap") plan = projection.snapshot();
+        if (phase === "gp") gpResult = gpJob!.finalize();
+        if (phase === "pets") petResult = petJob!.finalize();
+        phases[phase] = "partial";
+      } else {
+        phases[phase] = "notRun";
+      }
+      if (phase === "roadmap") plan = { ...plan, unlocksPending: false };
+      plan = withCurrentAdvice(plan, gpResult, petResult);
+      index++;
+      promoteNext();
+      return terminal;
+    }
+    started[phase] = true;
+    const slice = Math.min(12, ms, boundary - time, deadline - time);
+    let done: boolean;
+    switch (phase) {
+      case "roadmap":
+        done = projection.stepBatch(slice);
+        break;
+      case "methods":
+        methodsJob ??= createCurrentMethodsJob(snapshot, config);
+        done = methodsJob.stepBatch(slice);
+        break;
+      case "gp":
+        gpJob ??= createGpComparisonJob(snapshot, methodsJob!.methods, config);
+        done = gpJob.stepBatch(slice);
+        break;
+      case "pets":
+        petJob ??= createPetFarmJob(snapshot, methodsJob!.methods, config);
+        done = petJob.stepBatch(slice);
+        break;
+      case "routes":
+        done = stepRoutes(time + slice);
+        if (!done && now() >= deadline) {
+          settleDeadline();
+          return true;
+        }
+        break;
+    }
+    if (done) {
+      if (phase === "roadmap") plan = projection.snapshot();
+      if (phase === "gp") gpResult = gpJob!.finalize();
+      if (phase === "pets") petResult = petJob!.finalize();
+      phases[phase] = phase === "roadmap" && projection.searchStopped ? "partial" : "complete";
+      plan = withCurrentAdvice(plan, gpResult, petResult);
+      index++;
+      promoteNext();
+    }
+    return terminal;
+  }
+
+  return {
+    initialPlan,
+    get activePhase() { return terminal ? undefined : order[index]; },
+    stepBatch,
+    snapshot() {
+      const visiblePlan = phases.roadmap === "running" && started.roadmap
+        ? { ...projection.snapshot(), unlocksPending: true }
+        : plan;
+      return structuredClone({ plan: visiblePlan, skills: routesSession?.overviewSkills() ?? skills, phases });
+    },
+    analysis(goal) {
+      if (!terminal) throw new Error("Wait for the overview to finish before starting analysis.");
+      const session = overviewSession();
+      if (!session) throw new Error("Method indexing did not finish; analysis is unavailable.");
+      return session.analysis(goal);
     },
   };
 }

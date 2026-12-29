@@ -1,17 +1,21 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
   buildCompletionEstimatePlan,
   createCompletionPlanJob,
+  createOverviewJob,
   type CompletionEstimatePlan,
   type CompletionSnapshot,
   type EstimatorConfig,
   type GpPick,
+  xpForLevel,
 } from "@melvor-idle-mods/estimator-core";
+import { BASE_SKILLS } from "../../../estimator-core/src/base-skills.ts";
 import { computeBankSlotAdvice } from "../advice/bank-slot.ts";
 import type { CapeCatalogV2 } from "./catalog-capture.ts";
+import { readCheckpoint } from "./checkpoints/read.ts";
 import { decodeSave } from "./decode.ts";
 import { buildSnapshotFromSave } from "./game-adapter.ts";
 
@@ -214,6 +218,110 @@ describe("example_save.txt integration", () => {
     });
     expect(bankSlot.recommended.id).toBeTruthy();
     expect(bankSlot.completedSources.length + bankSlot.tokenSources.length).toBeGreaterThan(0);
+  });
+
+  it("retains real save advice and evaluated skill targets through the bounded overview cutoff", () => {
+    const parsed = decodeSave(existsSync(EXAMPLE_SAVE_PATH)
+      ? readFileSync(EXAMPLE_SAVE_PATH, "utf8")
+      : readCheckpoint("fresh"));
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    const deadline = 120;
+    let clock = 0;
+    const job = createOverviewJob(snapshot, EXAMPLE_CONFIG, deadline, () => clock);
+    const baseline = job.snapshot();
+
+    expect(baseline.plan.progressPercent).toBeGreaterThan(0);
+    expect(baseline.plan.totalExpectedHours).toBeGreaterThan(0);
+    expect(baseline.plan.skillMasteryPlans.length).toBeGreaterThan(0);
+    expect(baseline.phases).toEqual({
+      roadmap: "running", methods: "pending", gp: "pending", pets: "pending", routes: "pending",
+    });
+    const bank = computeBankSlotAdvice(parsed, {
+      activeGpPerHour: baseline.plan.economySummary?.activeGpPerHour,
+      passiveGpPerHour: baseline.plan.economySummary?.passiveGpPerHour,
+    });
+    expect(bank.current.usedSlots).toBe(parsed.bank.tabs.reduce((count, tab) => count + Object.keys(tab).length, 0));
+    expect(bank.current.estimatedMaxSlots).toBeGreaterThan(0);
+    expect(bank.recommended.slotsGranted).toBeGreaterThan(0);
+
+    // Keep elapsed time fixed within each real slice, then move to the absolute
+    // boundary to settle any ranking that did not finish in that slice.
+    function stepRanking(phase: "roadmap" | "gp" | "pets", boundary: number): void {
+      expect(job.activePhase).toBe(phase);
+      expect(job.stepBatch(6)).toBe(false);
+      if (job.activePhase === phase) {
+        clock = boundary;
+        expect(job.stepBatch(6)).toBe(false);
+      }
+    }
+
+    stepRanking("roadmap", deadline * 0.10);
+    for (let slice = 0; slice < 100 && job.activePhase === "methods"; slice++) {
+      expect(job.stepBatch(6)).toBe(false);
+    }
+    stepRanking("gp", deadline * 0.45);
+    stepRanking("pets", deadline * 0.65);
+    expect(job.activePhase).toBe("routes");
+
+    let checkpoint = job.snapshot();
+    for (let slice = 0; slice < 16; slice++) {
+      expect(job.stepBatch(6)).toBe(false);
+      checkpoint = job.snapshot();
+      if (checkpoint.skills.some(({ targets }) => targets.some(({ currentStock }) =>
+        currentStock?.steps.some(({ kind }) => kind === "train")))) break;
+    }
+    expect(checkpoint.phases).toMatchObject({ methods: "complete", routes: "running" });
+    expect(["complete", "partial"]).toContain(checkpoint.phases.roadmap);
+    expect(["complete", "partial"]).toContain(checkpoint.phases.gp);
+    expect(["complete", "partial"]).toContain(checkpoint.phases.pets);
+    expect(checkpoint.plan.gpComparison?.rows.length).toBeGreaterThan(0);
+    expect(checkpoint.plan.petFarms).toBeDefined();
+    expect(checkpoint.skills.some(({ targets }) => targets.some(({ currentStock }) =>
+      currentStock?.steps.some(({ kind }) => kind === "train")))).toBe(true);
+
+    clock = deadline;
+    expect(job.stepBatch(6)).toBe(true);
+    const result = job.snapshot();
+    expect(result.phases).toEqual({ ...checkpoint.phases, routes: "partial" });
+    expect(result.skills).toEqual(checkpoint.skills);
+    expect(result.skills).toHaveLength(24);
+    expect(result.skills.map(({ skillId }) => skillId)).toEqual(BASE_SKILLS.map(([id]) => id));
+    expect(result.plan).toMatchObject({
+      progressPercent: baseline.plan.progressPercent,
+      advicePending: false,
+      unlocksPending: false,
+      unlockRoadmap: checkpoint.plan.unlockRoadmap,
+      gpComparison: checkpoint.plan.gpComparison,
+      petFarms: checkpoint.plan.petFarms,
+    });
+    expect(result.plan.skillcapes).toBeUndefined();
+    expect(result.plan.searchTimings).toBeUndefined();
+
+    let missing = 0;
+    for (const { skillId, targets, summaryStopped } of result.skills) {
+      const skill = snapshot.skills[skillId];
+      expect(Boolean(summaryStopped)).toBe(targets.length < 2);
+      expect(targets.map(({ level }) => level)).toEqual(
+        ([99, 120] as const).filter((level) => targets.some((target) => target.level === level))
+      );
+      for (const level of [99, 120] as const) {
+        const target = targets.find((entry) => entry.level === level);
+        if ((skill?.xp ?? 0) >= xpForLevel(level)) {
+          expect(target).toEqual({ level, reached: true });
+        } else if (!skill?.unlocked) {
+          expect(target).toMatchObject({
+            reached: false,
+            fastest: { blockedBy: expect.stringContaining("locked"), steps: [] },
+          });
+        } else if (target) {
+          expect(target.reached).toBe(false);
+          expect(target.currentStock?.prepHours).toBe(0);
+        } else {
+          missing++;
+        }
+      }
+    }
+    expect(missing).toBeGreaterThan(0);
   });
 
   it("runs an on-demand deep search for one skill in slices and resumes it", () => {

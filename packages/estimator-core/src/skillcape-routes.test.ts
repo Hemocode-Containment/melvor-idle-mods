@@ -7,6 +7,7 @@ import { xpForLevel } from "./rates.ts";
 import {
   createSkillcapeAdviceSession,
   createSkillcapeAdviceJob,
+  overviewSkillRows,
   type SkillcapeAdviceOptions,
   type SkillcapeAdviceSession,
 } from "./skillcape-routes.ts";
@@ -22,6 +23,7 @@ import {
 } from "./skillcape-ledger.ts";
 import {
   DEFAULT_ESTIMATOR_CONFIG,
+  type AnalysisResult,
   type BaseItemSnapshot,
   type CapeTarget,
   type CompletionSnapshot,
@@ -372,6 +374,406 @@ function craftingFixture(options: { bankBars?: number; gp?: number; xp?: number;
   };
   return makeSnapshot(skills, items, { gp: options.gp ?? 100_000 });
 }
+
+describe("bounded stock overview", () => {
+  it("shows actual reached and locked targets before any preview", () => {
+    const snapshot = makeSnapshot(makeAllSkills({
+      [COOKING]: { xp: xpForLevel(120), virtualLevel: 99 },
+      [FISHING]: { unlocked: false, xp: xpForLevel(99), virtualLevel: 120 },
+      [CRAFTING]: { level: 1, virtualLevel: 120, xp: 0 },
+    }));
+    const rows = overviewSkillRows(snapshot);
+
+    expect(rows.map((row) => row.skillId)).toEqual(BASE_SKILLS.map(([id]) => id));
+    expect(rows.find((row) => row.skillId === COOKING)).toMatchObject({
+      reached: true, targets: [{ level: 99, reached: true }, { level: 120, reached: true }],
+    });
+    const fishing = rows.find((row) => row.skillId === FISHING)!;
+    expect(fishing.summaryStopped).toBeUndefined();
+    expect(fishing).toMatchObject({
+      locked: true,
+      targets: [
+        { level: 99, reached: true },
+        { level: 120, reached: false, fastest: { blockedBy: "Fishing is locked in this save." } },
+      ],
+    });
+    expect(rows.find((row) => row.skillId === CRAFTING)).toMatchObject({ summaryStopped: true, targets: [] });
+  });
+
+  it("publishes later level 99s while the first combat skill and level 120s are still running", () => {
+    const attackId = "melvorD:Attack";
+    const snapshot = craftingFixture({ bankBars: 1, level: 98, xp: xpForLevel(99) - 1 });
+    for (const [id] of BASE_SKILLS) {
+      if (id !== CRAFTING) snapshot.skills[id]!.xp = xpForLevel(120);
+    }
+    Object.assign(snapshot.skills[attackId]!, { level: 1, virtualLevel: 1, xp: 0 });
+    Object.assign(snapshot.skills[SMITHING]!, { level: 1, virtualLevel: 1, xp: 0 });
+    const attack = makeMethod("custom:slow-attack", { leadSkillIds: [attackId], xp: { [attackId]: 10 } });
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, routeDetours: false };
+    const methods = indexCurrentMethods(snapshot, [...buildCurrentMethods(snapshot, config).candidates, attack]);
+    const session = createSkillcapeAdviceSession(snapshot, methods, config, NO_GP);
+    const work = session.overviewRoutes();
+    const skill = (id: string) => session.overviewSkills().find((row) => row.skillId === id)!;
+
+    for (let i = 0; i < 12 && skill(CRAFTING).targets.length === 0; i++) work.next();
+    const first = skill(CRAFTING);
+    expect(first.summaryStopped).toBe(true);
+    expect(first.targets.map((target) => target.level)).toEqual([99]);
+    expect(first.targets[0]?.currentStock).toMatchObject({ trainingHours: 0.5, prepHours: 0 });
+    expect(first.targets[0]?.currentStock?.blockedBy).toBeUndefined();
+    expect(skill(attackId).targets).toEqual([]);
+    expect(skill(SMITHING).targets.map((target) => target.level)).toEqual([99]);
+    expect(skill(SMITHING).targets[0]?.currentStock?.blockedBy).toMatch(/No .*method/);
+
+    for (let i = 0; i < 256 && skill(CRAFTING).summaryStopped; i++) work.next();
+    const finished = skill(CRAFTING);
+    expect(finished.summaryStopped).toBeUndefined();
+    expect(finished.targets.map((target) => target.level)).toEqual([99, 120]);
+    expect(finished.targets[0]).toBe(first.targets[0]);
+    expect(first.targets.map((target) => target.level)).toEqual([99]);
+    expect(finished.targets[1]?.currentStock).toMatchObject({
+      blockedBy: expect.stringMatching(/Restock Bar/),
+      trainingHours: 0.5,
+      elapsedHours: 0.5,
+      prepHours: 0,
+      steps: [expect.objectContaining({ kind: "train" })],
+    });
+  });
+});
+
+describe("skill training analysis", () => {
+  function analyze(session: SkillcapeAdviceSession, skillId = CRAFTING) {
+    const work = session.analysis({ kind: "skill", skillId });
+    const snapshots = [];
+    for (;;) {
+      const step = work.next();
+      if (step.done) return { snapshots, result: step.value };
+      if (step.value) snapshots.push(step.value);
+    }
+  }
+
+  it("finishes an interrupted stock preview and publishes cumulative post-training comparisons without sourcing", () => {
+    const snapshot = craftingFixture();
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, routeDetours: false };
+    const session = createSkillcapeAdviceSession(snapshot, buildCurrentMethods(snapshot, config), config, NO_GP);
+    const overview = session.overviewRoutes();
+    overview.next();
+    const { snapshots, result } = analyze(session);
+    expect(snapshots.map((value) => value.kind === "skill" && value.targets.map((entry) => entry.level)))
+      .toEqual([[99], [99, 120]]);
+    if (result.kind !== "skill" || snapshots[0]?.kind !== "skill") throw new Error("Expected skill analysis");
+    expect(snapshots[0].targets).toHaveLength(1);
+    const first = result.targets[0]!;
+    expect(first.stock.currentStock).toMatchObject({ trainingHours: 1.5, prepHours: 0 });
+    expect(first.stretches).toHaveLength(1);
+    expect(first.stretches[0]).toMatchObject({
+      name: expect.stringContaining("Fast Widget"),
+      missing: [expect.objectContaining({ itemId: "melvorD:Bar" })],
+      missingGp: 0,
+      manual: false,
+    });
+    expect(first.stock.currentStock!.steps.every((step) => step.kind === "train")).toBe(true);
+    expect(analyze(session).result).toEqual(result);
+  });
+
+  it("uses full starter and first-only requirements and peak GP for five batches", () => {
+    const targetXp = xpForLevel(99);
+    const snapshot = makeSnapshot(makeAllSkills({ [CRAFTING]: { level: 1, virtualLevel: 1, xp: 0 } }), {
+      "test:starter": makeItem("test:starter", { bankQty: 1 }),
+    });
+    const method = makeMethod("test:consume", {
+      leadSkillIds: [CRAFTING], xp: { [CRAFTING]: targetXp / 5 },
+      inputs: { "test:starter": 0.5 },
+      firstBatchInputs: { "test:starter": 1, "test:first-only": 3 },
+      gpCost: 4, gp: 1,
+    });
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, routeDetours: false };
+    const session = createSkillcapeAdviceSession(snapshot, indexCurrentMethods(snapshot, [method]), config, NO_GP);
+    const { result } = analyze(session);
+    if (result.kind !== "skill") throw new Error("Expected skill analysis");
+    expect(result.targets[0]!.stretches).toEqual([expect.objectContaining({
+      batches: 5, trainingHours: 5,
+      missing: [{ itemId: "test:starter", quantity: 2 }, { itemId: "test:first-only", quantity: 3 }],
+      missingGp: 16,
+    })]);
+  });
+
+  it("reports GP-only deficits and no eligible methods, and skips reached targets", () => {
+    const targetXp = xpForLevel(99);
+    const snapshot = makeSnapshot(makeAllSkills({
+      [CRAFTING]: { level: 1, virtualLevel: 1, xp: 0 },
+      [COOKING]: { level: 1, virtualLevel: 1, xp: 0 },
+      [FISHING]: { xp: xpForLevel(120), level: 99, virtualLevel: 120 },
+    }), {}, { gp: 2 });
+    const method = makeMethod("test:cash", {
+      leadSkillIds: [CRAFTING], xp: { [CRAFTING]: targetXp }, gpCost: 5,
+    });
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, routeDetours: false };
+    const session = createSkillcapeAdviceSession(snapshot, indexCurrentMethods(snapshot, [method]), config, NO_GP);
+    const cash = analyze(session).result;
+    const none = analyze(session, COOKING).result;
+    const reached = analyze(session, FISHING).result;
+    if (cash.kind !== "skill" || none.kind !== "skill" || reached.kind !== "skill") throw new Error("Expected skill analysis");
+    expect(cash.targets[0]!.stretches[0]).toMatchObject({ missing: [], missingGp: 3, batches: 1 });
+    expect(none.targets[0]).toMatchObject({ stretches: [], reason: expect.stringMatching(/No modeled/) });
+    expect(reached.targets.map((target) => target.stock.reached)).toEqual([true, true]);
+    expect(reached.targets.every((target) => target.stretches.length === 0)).toBe(true);
+  });
+
+  it("deduplicates safe winners and includes only a genuinely superior enabled manual method", () => {
+    const snapshot = makeSnapshot(makeAllSkills({ [CRAFTING]: { level: 1, virtualLevel: 1, xp: 0 } }));
+    const base = { leadSkillIds: [CRAFTING], inputs: { "test:missing": 1 } };
+    const active = makeMethod("test:active", { ...base, xp: { [CRAFTING]: 20 } });
+    const passive = makeMethod("test:passive", { ...base, lane: "passive", xp: { [CRAFTING]: 15 } });
+    const manual = makeMethod("test:manual", { ...base, xp: { [CRAFTING]: 21 }, idleSafe: false });
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, routeDetours: false, dailyUptimeHours: 12 };
+    const run = (methods: CurrentMethod[], allowManualBossClears = true) => {
+      const session = createSkillcapeAdviceSession(
+        snapshot, indexCurrentMethods(snapshot, methods), { ...config, allowManualBossClears }, NO_GP
+      );
+      const result = analyze(session).result;
+      if (result.kind !== "skill") throw new Error("Expected skill analysis");
+      return result.targets[0]!.stretches.map((stretch) => stretch.methodId);
+    };
+    expect(run([active, passive, manual])).toEqual(["test:passive", "test:active", "test:manual"]);
+    expect(run([active, manual], false)).toEqual(["test:active"]);
+    expect(run([active, { ...manual, xp: { [CRAFTING]: 19 } }])).toEqual(["test:active"]);
+    expect(run([manual])).toEqual(["test:manual"]);
+  });
+});
+
+describe("training stretch supplies", () => {
+  const bar = "melvorD:Test_Bar";
+  const ore = "melvorD:Test_Ore";
+  const token = "test:practice-token";
+  const consume = "test:stretch";
+  const config = { ...DEFAULT_ESTIMATOR_CONFIG, routeDetours: false };
+  const goal = { kind: "supplies", skillId: CRAFTING, level: 99, methodId: consume } as const;
+
+  function finish(work: Generator<AnalysisResult | undefined, AnalysisResult>) {
+    for (;;) {
+      const next = work.next();
+      if (next.done) return next.value;
+    }
+  }
+
+  function stockGap(session: SkillcapeAdviceSession) {
+    const result = finish(session.analysis({ kind: "skill", skillId: CRAFTING }));
+    if (result.kind !== "skill") throw new Error("Expected skill analysis");
+    const handoff = result.targets.find((target) => target.level === goal.level)!;
+    expect(handoff.stretches).toMatchObject([{ methodId: consume, batches: 1 }]);
+    return handoff;
+  }
+
+  function supplies(session: SkillcapeAdviceSession) {
+    const result = finish(session.analysis(goal));
+    if (result.kind !== "supplies") throw new Error("Expected supply analysis");
+    return result;
+  }
+
+  function fixture({
+    inputs = { [bar]: 2 },
+    items = {},
+    suppliers = [],
+    skillOverrides = {},
+    gp = 0,
+    gpCost = 0,
+    gpResult = NO_GP,
+    practice = false,
+  }: {
+    inputs?: Record<string, number>;
+    items?: Record<string, BaseItemSnapshot>;
+    suppliers?: CurrentMethod[];
+    skillOverrides?: Record<string, Partial<SkillSnapshot>>;
+    gp?: number;
+    gpCost?: number;
+    gpResult?: CurrentGpResult;
+    practice?: boolean;
+  } = {}) {
+    const snapshot = makeSnapshot(makeAllSkills({
+      [CRAFTING]: { level: 98, virtualLevel: 98, xp: xpForLevel(99) - (practice ? 200 : 100) },
+      ...skillOverrides,
+    }), { ...(practice ? { [token]: makeItem(token, { bankQty: 1 }) } : {}), ...items }, { gp });
+    const consumer = makeMethod(consume, {
+      name: "Consume stretch", leadSkillIds: [CRAFTING], xp: { [CRAFTING]: 100 }, inputs, gpCost,
+    });
+    const methods = [
+      ...suppliers,
+      ...buildCurrentMethods(snapshot, config).candidates,
+      consumer,
+    ];
+    if (practice) methods.push(makeMethod("test:practice", {
+      name: "Prior training", leadSkillIds: [CRAFTING], hours: 3,
+      xp: { [CRAFTING]: 100 }, inputs: { [token]: 1 },
+    }));
+    return {
+      snapshot,
+      open: () => createSkillcapeAdviceSession(snapshot, indexCurrentMethods(snapshot, methods), config, gpResult),
+    };
+  }
+
+  function barsFixture(shop = false) {
+    return fixture({
+      items: {
+        [bar]: makeItem(bar, { name: "Bar", bankQty: 1, ...(shop ? { gpCost: 10 } : {}) }),
+        [ore]: makeItem(ore, { name: "Ore", bankQty: 1 }),
+      },
+      gp: 100,
+      practice: true,
+      suppliers: [
+        makeMethod("test:mine", { name: "Mine", outputs: { [ore]: 1 } }),
+        makeMethod("test:smelt", { name: "Smelt", inputs: { [ore]: 2 }, outputs: { [bar]: 1 } }),
+      ],
+    });
+  }
+
+  it("prepares the exact two-bar stretch from its handoff, without replaying training", () => {
+    const session = barsFixture().open();
+    const handoff = stockGap(session);
+    expect(handoff.stock.currentStock).toMatchObject({ elapsedHours: 3, trainingHours: 3, prepHours: 0 });
+    expect(handoff.stretches[0]).toMatchObject({ missing: [{ itemId: bar, quantity: 1 }], trainingHours: 1 });
+    expect(supplies(session).options).toMatchObject([{
+      elapsedHours: 2, prepHours: 2, trainingHours: 0,
+      steps: [
+        { action: "Mine", hours: 1, startsAtHour: 0, kind: "supply" },
+        { action: "Smelt", hours: 1, startsAtHour: 1, kind: "supply", supplies: ["2 × Ore"] },
+      ],
+    }]);
+  });
+
+  it("yields each validated option and resumes to the same ranked, independent preparations", () => {
+    const { open, snapshot } = barsFixture(true);
+    const session = open();
+    const handoff = stockGap(session);
+    const work = session.analysis(goal);
+    let first = work.next();
+    while (!first.done && first.value === undefined) first = work.next();
+    if (first.done || first.value?.kind !== "supplies") throw new Error("Expected an intermediate supply option");
+    const checkpoint = first.value;
+    expect(checkpoint.options).toHaveLength(1);
+    expect(checkpoint.options[0]!.steps.length).toBeGreaterThan(0);
+
+    const resumed = finish(work);
+    expect(resumed).toMatchObject({ kind: "supplies", options: [
+      {
+        elapsedHours: 0, trainingHours: 0,
+        steps: [{ action: "Test Shop", startsAtHour: 0, kind: "supply", supplies: ["10 GP"] }],
+      },
+      {
+        elapsedHours: 2, trainingHours: 0,
+        steps: [
+          { action: "Mine", startsAtHour: 0, hours: 1 },
+          { action: "Smelt", startsAtHour: 1, hours: 1, supplies: ["2 × Ore"] },
+        ],
+      },
+    ] });
+    expect(checkpoint.options).toHaveLength(1);
+    if (resumed.kind !== "supplies") throw new Error("Expected supply analysis");
+    expect(resumed.options).toContainEqual(checkpoint.options[0]);
+    const uninterrupted = open();
+    stockGap(uninterrupted);
+    expect(resumed).toEqual(supplies(uninterrupted));
+    expect(stockGap(session)).toEqual(handoff);
+    expect(supplies(session)).toEqual(resumed);
+    expect([snapshot.items[bar]!.bankQty, snapshot.items[ore]!.bankQty, snapshot.items[token]!.bankQty, snapshot.gp])
+      .toEqual([1, 1, 1, 100]);
+  });
+
+  it("credits both outputs of one shared preparation batch", () => {
+    const flux = "test:flux";
+    const session = fixture({
+      items: { [ore]: makeItem(ore, { bankQty: 1 }), [flux]: makeItem(flux) },
+      inputs: { [bar]: 1, [flux]: 1 },
+      suppliers: [makeMethod("test:refine", {
+        name: "Refine once", inputs: { [ore]: 1 }, outputs: { [bar]: 1, [flux]: 1 },
+      })],
+    }).open();
+    expect(stockGap(session).stretches[0]!.missing).toEqual([
+      { itemId: bar, quantity: 1 }, { itemId: flux, quantity: 1 },
+    ]);
+    expect(supplies(session).options).toMatchObject([{
+      elapsedHours: 1, trainingHours: 0,
+      steps: [{ action: "Refine once", kind: "supply", supplies: ["1 × Test Ore"] }],
+    }]);
+  });
+
+  it("does not offer an input cycle that has no starter", () => {
+    const session = fixture({
+      inputs: { [bar]: 1 },
+      suppliers: [
+        makeMethod("test:recycle", { inputs: { [bar]: 1 }, outputs: { [ore]: 2 } }),
+        makeMethod("test:smelt", { inputs: { [ore]: 1 }, outputs: { [bar]: 2 } }),
+      ],
+    }).open();
+    stockGap(session);
+    expect(supplies(session)).toEqual({
+      kind: "supplies", options: [], reason: "No modeled source with this setup.",
+    });
+  });
+
+  it("funds a GP-only stretch for just the shortfall and rejects it without a GP source", () => {
+    const earn = makeMethod("test:earn", { name: "Earn GP", hours: 0.5, gp: 2 });
+    const funded = fixture({
+      inputs: {}, gp: 2, gpCost: 5, suppliers: [earn], gpResult: gpResultFor(earn, 4),
+    }).open();
+    expect(stockGap(funded).stretches[0]).toMatchObject({ missing: [], missingGp: 3 });
+    expect(supplies(funded).options).toMatchObject([{
+      elapsedHours: 1, trainingHours: 0, prepHours: 1,
+      steps: [{ action: "Earn GP", startsAtHour: 0, hours: 1, kind: "supply" }],
+    }]);
+    const unfunded = fixture({ inputs: {}, gp: 2, gpCost: 5 }).open();
+    stockGap(unfunded);
+    expect(supplies(unfunded)).toMatchObject({ options: [], reason: "No modeled source with this setup." });
+  });
+
+  it("waits for a real passive harvest and uses its stock in the remaining preparation", () => {
+    const seed = "test:seed";
+    const crop = "test:crop";
+    const session = fixture({
+      inputs: { [bar]: 1 },
+      items: { [seed]: makeItem(seed, { bankQty: 1 }) },
+      practice: true,
+      suppliers: [
+        makeMethod("test:harvest", {
+          name: "Harvest crop", leadSkillIds: [FARMING], hours: 2, activityHours: 0.25,
+          lane: "passive", inputs: { [seed]: 1 }, outputs: { [crop]: 1 },
+        }),
+        makeMethod("test:extract", { name: "Extract bar", hours: 0.5, inputs: { [crop]: 1 }, outputs: { [bar]: 1 } }),
+      ],
+    }).open();
+    expect(stockGap(session).stock.currentStock?.elapsedHours).toBe(3);
+    expect(supplies(session).options).toMatchObject([{
+      elapsedHours: 2.5, trainingHours: 0, prepHours: 0.75,
+      steps: [
+        { action: "Harvest crop", kind: "passive", hours: 2, startsAtHour: 0, supplies: ["1 × seed"] },
+        { action: "Extract bar", kind: "supply", hours: 0.5, startsAtHour: 2, supplies: ["1 × test:crop"] },
+      ],
+    }]);
+  });
+
+  it("re-solves the remaining basket with the supplier unlocked at a rate boundary", () => {
+    const session = fixture({
+      inputs: { [bar]: 3 },
+      skillOverrides: {
+        [SMITHING]: {
+          level: 1, virtualLevel: 1, xp: 0, hasMastery: false,
+          masteryActions: [
+            makeAction("melvorD:Slow_Test_Bar", "Slow bar", { productId: bar, baseXp: xpForLevel(2) }),
+            makeAction("melvorD:Fast_Test_Bar", "Fast bar", { productId: bar, levelReq: 2, baseIntervalMs: 900_000 }),
+          ],
+        },
+      },
+    }).open();
+    stockGap(session);
+    expect(supplies(session).options[0]).toMatchObject({
+      elapsedHours: 1.5, trainingHours: 0,
+      steps: [
+        { action: "Smithing: Slow bar", startsAtHour: 0, hours: 1 },
+        { action: "Smithing: Fast bar", startsAtHour: 1, hours: 0.5 },
+      ],
+    });
+  });
+});
 
 describe("skillcape routes", () => {
   it("stops the with-stock preview at restock and does not include preparation", () => {

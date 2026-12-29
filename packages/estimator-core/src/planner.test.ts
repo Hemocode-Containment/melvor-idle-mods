@@ -4,6 +4,7 @@ import {
   buildCompletionEstimatePlan,
   createCompletionPlanJob,
   createCompletionProjectionJob,
+  createOverviewJob,
   evaluateRemainingCompletion,
 } from "./planner.ts";
 import { BASE_SKILLS } from "./base-skills.ts";
@@ -18,6 +19,7 @@ import type { UnlockPlannerContext } from "./unlocks.ts";
 import { xpForLevel } from "./rates.ts";
 import { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
 import type {
+  AnalysisResult,
   BaseItemSnapshot,
   CompletionEstimatePlan,
   CompletionSnapshot,
@@ -582,6 +584,258 @@ function buildProjectionEstimate(
   job.stepBatch(Infinity);
   return job.finalize();
 }
+
+describe("bounded overview", () => {
+  const config = { ...DEFAULT_ESTIMATOR_CONFIG, simulationFidelity: "full" as const };
+  const goal = { kind: "skill", skillId: "melvorD:Firemaking" } as const;
+
+  function finishSkillAnalysis(work: Generator<AnalysisResult | undefined, AnalysisResult>) {
+    for (let i = 0; i < 1_000; i++) {
+      const step = work.next();
+      if (step.done) {
+        if (step.value.kind !== "skill") throw new Error("Expected a skill analysis.");
+        return step.value.targets;
+      }
+    }
+    throw new Error("Skill analysis did not finish within the fixture's step limit.");
+  }
+
+  it("exposes independent baseline skill statuses and settles an inherited expired deadline without work", () => {
+    const snap = makeAdviceSnapshot(true);
+    snap.skills["melvorD:Firemaking"]!.xp = xpForLevel(99);
+    snap.skills["melvorD:Firemaking"]!.unlocked = false;
+    const job = createOverviewJob(snap, config, 50, () => 50);
+    const first = job.snapshot();
+    expect(first.plan.isComplete).toBe(true);
+    expect(first.skills.map((row) => row.skillId)).toEqual(BASE_SKILLS.map(([id]) => id));
+    expect(first.skills.find((row) => row.skillId === "melvorD:Firemaking")).toMatchObject({
+      locked: true,
+      targets: [
+        { level: 99, reached: true },
+        { level: 120, reached: false, fastest: { blockedBy: "Firemaking is locked in this save." } },
+      ],
+    });
+    first.skills[0]!.targets.length = 0;
+    expect(job.snapshot().skills[0]!.targets).toHaveLength(2);
+    expect(job.stepBatch(0)).toBe(true);
+    expect(job.snapshot().phases).toEqual({
+      roadmap: "complete", methods: "partial", gp: "notRun", pets: "notRun", routes: "notRun",
+    });
+    expect(job.snapshot().plan).toMatchObject({ isComplete: true, advicePending: false, unlocksPending: false });
+    expect(job.snapshot().plan.gpComparison).toBeUndefined();
+  });
+
+  it("takes non-draining roadmap snapshots and marks a started roadmap partial at its absolute boundary", () => {
+    let clock = 80;
+    const job = createOverviewJob(makeAdviceSnapshot(), config, 100, () => clock);
+    expect(job.stepBatch(0)).toBe(false);
+    expect(job.snapshot().phases.roadmap).toBe("running");
+    expect(job.stepBatch(0.000001)).toBe(false);
+    const before = job.snapshot();
+    expect(before.phases.roadmap).toBe("running");
+    expect(job.snapshot()).toEqual(before);
+    clock = 82;
+    expect(job.stepBatch(1)).toBe(false);
+    const cutoff = job.snapshot();
+    expect(cutoff.phases.roadmap).toBe("partial");
+    expect(cutoff.plan.unlocksPending).toBe(false);
+    expect(cutoff.plan.unlockRoadmap).toEqual(before.plan.unlockRoadmap);
+    clock = 100;
+    expect(job.stepBatch(0)).toBe(true);
+    expect(job.snapshot().phases).toEqual({
+      roadmap: "partial", methods: "partial", gp: "notRun", pets: "notRun", routes: "notRun",
+    });
+  });
+
+  it("does not mutate scored recommendations when repeatedly taking projection snapshots", () => {
+    const observed = createCompletionProjectionJob(makeBaseSnapshot(), config);
+    let sawCandidate = false;
+    for (let i = 0; i < 1_000; i++) {
+      const done = observed.stepBatch(0);
+      const first = observed.snapshot();
+      const second = observed.snapshot();
+      expect(second).toEqual(first);
+      sawCandidate ||= Boolean(first.bestLongTermUnlock || first.bestRoiUnlock || first.runnerUpUnlocks.length);
+      if (done) break;
+      expect(i).toBeLessThan(999);
+    }
+    expect(sawCandidate).toBe(true);
+    const withSnapshots = observed.finalize();
+    const uninterrupted = createCompletionProjectionJob(makeBaseSnapshot(), config);
+    uninterrupted.stepBatch(Infinity);
+    const direct = uninterrupted.finalize();
+    expect({
+      bestLongTermUnlock: withSnapshots.bestLongTermUnlock,
+      bestRoiUnlock: withSnapshots.bestRoiUnlock,
+      runnerUpUnlocks: withSnapshots.runnerUpUnlocks,
+      unlockRoadmap: withSnapshots.unlockRoadmap,
+    }).toEqual({
+      bestLongTermUnlock: direct.bestLongTermUnlock,
+      bestRoiUnlock: direct.bestRoiUnlock,
+      runnerUpUnlocks: direct.runnerUpUnlocks,
+      unlockRoadmap: direct.unlockRoadmap,
+    });
+  });
+
+  it("allows a started method index to spill and skips expired GP without publishing a partial index", () => {
+    let clock = 0;
+    const job = createOverviewJob(makeAdviceSnapshot(true), config, 100, () => clock);
+    job.stepBatch(0.000001);
+    expect(job.snapshot().phases.methods).toBe("running");
+    clock = 50;
+    for (let i = 0; job.snapshot().phases.methods === "running"; i++) {
+      expect(i).toBeLessThan(1_000);
+      job.stepBatch(0.000001);
+    }
+    expect(job.snapshot().phases.methods).toBe("complete");
+    expect(job.snapshot().phases.gp).toBe("notRun");
+    expect(job.snapshot().plan.gpComparison).toBeUndefined();
+    expect(job.snapshot().phases.pets).toBe("running");
+    job.stepBatch(0.000001);
+    clock = 100;
+    expect(job.stepBatch(0)).toBe(true);
+    const end = job.snapshot();
+    expect(end.phases).toEqual({
+      roadmap: "complete", methods: "complete", gp: "notRun", pets: "partial", routes: "notRun",
+    });
+    expect(end.plan.petFarms?.searchStopped).toBe(true);
+    expect(job.stepBatch(100)).toBe(true);
+    expect(job.snapshot()).toEqual(end);
+  });
+
+  it("settles a promoted but unstarted phase without publishing untouched results", () => {
+    let clock = 0;
+    const job = createOverviewJob(makeAdviceSnapshot(true), config, 100, () => clock);
+    expect(job.snapshot().phases.methods).toBe("running");
+    clock = 100;
+    expect(job.stepBatch(0)).toBe(true);
+    expect(job.snapshot().phases).toEqual({
+      roadmap: "complete", methods: "partial", gp: "notRun", pets: "notRun", routes: "notRun",
+    });
+    expect(job.snapshot().plan.gpComparison).toBeUndefined();
+  });
+
+  it("marks a started but incomplete index partial without consuming it", () => {
+    let clock = 0;
+    const job = createOverviewJob(makeAdviceSnapshot(true), config, 100, () => clock);
+    job.stepBatch(0.000001);
+    expect(job.snapshot().phases.methods).toBe("running");
+    clock = 100;
+    expect(job.stepBatch(0)).toBe(true);
+    expect(job.snapshot().phases).toEqual({
+      roadmap: "complete", methods: "partial", gp: "notRun", pets: "notRun", routes: "notRun",
+    });
+    expect(job.snapshot().plan.gpComparison).toBeUndefined();
+    expect(job.snapshot().plan.petFarms).toBeUndefined();
+    expect(() => job.analysis(goal)).toThrow("Method indexing did not finish");
+  });
+
+  it("can analyze an unexamined skill after a pet cutoff without starting routes", () => {
+    let clock = 0;
+    const job = createOverviewJob(makeAdviceSnapshot(), config, 100, () => clock);
+    clock = 10;
+    job.stepBatch(1);
+    job.stepBatch(0.000001);
+    clock = 50;
+    for (let i = 0; job.activePhase === "methods"; i++) {
+      expect(i).toBeLessThan(1_000);
+      job.stepBatch(0.000001);
+    }
+    expect(job.activePhase).toBe("pets");
+    job.stepBatch(0.000001);
+    clock = 100;
+    expect(job.stepBatch(0)).toBe(true);
+    const cutoff = job.snapshot();
+    expect(cutoff.phases).toMatchObject({ methods: "complete", gp: "notRun", pets: "partial", routes: "notRun" });
+    expect(cutoff.plan.gpComparison).toBeUndefined();
+    expect(cutoff.skills.find((row) => row.skillId === goal.skillId)?.targets).toEqual([]);
+    const work = job.analysis(goal);
+    expect(job.snapshot()).toEqual(cutoff);
+    const targets = finishSkillAnalysis(work);
+    expect(targets.map((target) => target.level)).toEqual([99, 120]);
+    expect(targets[0]?.stock.currentStock).toMatchObject({
+      prepHours: 0,
+      steps: [expect.objectContaining({ kind: "train" })],
+    });
+  });
+
+  it("freezes started GP once and retains it across pets and complete routes", () => {
+    let clock = 0;
+    const job = createOverviewJob(makeAdviceSnapshot(true), config, 100, () => clock);
+    for (let i = 0; job.snapshot().phases.methods !== "complete"; i++) {
+      expect(i).toBeLessThan(1_000);
+      job.stepBatch(0.000001);
+    }
+    job.stepBatch(0.000001);
+    expect(job.snapshot().phases.gp).toBe("running");
+    clock = 45;
+    job.stepBatch(1);
+    const gp = job.snapshot().plan.gpComparison;
+    expect(job.snapshot().phases.gp).toBe("partial");
+    expect(gp?.searchStopped).toBeDefined();
+    for (let i = 0; job.snapshot().phases.pets !== "complete"; i++) {
+      expect(i).toBeLessThan(1_000);
+      job.stepBatch(0.000001);
+    }
+    expect(job.activePhase).toBe("routes");
+    expect(job.snapshot().phases.routes).toBe("running");
+    expect(job.stepBatch(1)).toBe(true);
+    const result = job.snapshot();
+    expect(job.activePhase).toBeUndefined();
+    expect(result.phases.routes).toBe("complete");
+    expect(result.plan.gpComparison).toEqual(gp);
+    expect(result.plan.petFarms).toEqual({});
+    expect(result.skills.every((row) => row.reached && !row.summaryStopped)).toBe(true);
+    expect(result.plan.skillcapes).toBeUndefined();
+    expect(result.plan.searchTimings?.max).toBeUndefined();
+  });
+
+  it("keeps a finished 99 when the 120 preview is cut off, without publishing skipped GP", () => {
+    const deadline = 10_000;
+    let clock = 0;
+    let tick = 0;
+    const job = createOverviewJob(makeAdviceSnapshot(), { ...config, routeDetours: true }, deadline, () => (clock += tick));
+    clock = 1_000;
+    expect(job.stepBatch(1)).toBe(false);
+    expect(job.activePhase).toBe("methods");
+    job.stepBatch(0.000001);
+    clock = 6_500;
+    for (let i = 0; job.activePhase === "methods"; i++) {
+      expect(i).toBeLessThan(1_000);
+      expect(job.stepBatch(0.000001)).toBe(false);
+    }
+    expect(job.activePhase).toBe("routes");
+    const before = job.snapshot();
+    expect(before.phases).toEqual({
+      roadmap: "notRun", methods: "complete", gp: "notRun", pets: "notRun", routes: "running",
+    });
+    const firemaking = (skills: typeof before.skills) => skills.find((row) => row.skillId === "melvorD:Firemaking")!;
+    expect(firemaking(before.skills).targets).toEqual([]);
+    expect(() => job.analysis(goal)).toThrow("Wait for the overview to finish");
+    tick = 1;
+    for (let i = 0; !firemaking(job.snapshot().skills).targets.length; i++) {
+      expect(i).toBeLessThan(100);
+      expect(job.stepBatch(4)).toBe(false);
+    }
+    const partial = firemaking(job.snapshot().skills);
+    expect(partial.targets).toEqual([expect.objectContaining({
+      level: 99,
+      currentStock: expect.objectContaining({ prepHours: 0, steps: [expect.objectContaining({ kind: "train" })] }),
+    })]);
+    clock = deadline;
+    expect(job.stepBatch(0)).toBe(true);
+    const result = job.snapshot();
+    expect(job.activePhase).toBeUndefined();
+    expect(result.phases).toEqual({ ...before.phases, routes: "partial" });
+    expect(firemaking(result.skills)).toEqual({ ...partial, summaryStopped: true });
+    expect(result.plan).toEqual({ ...before.plan, advicePending: false, unlocksPending: false });
+    expect(result.plan.gpComparison).toBeUndefined();
+    const targets = finishSkillAnalysis(job.analysis(goal));
+    expect(targets.map((target) => target.level)).toEqual([99, 120]);
+    expect(targets[0]?.stock).toEqual(partial.targets[0]);
+    expect(targets[1]?.stock.currentStock?.steps[0]?.kind).toBe("train");
+  });
+});
 
 describe("current-save supplies", () => {
   const logs = "melvorD:Normal_Logs";

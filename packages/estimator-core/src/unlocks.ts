@@ -4197,6 +4197,10 @@ export interface UnlockRecommendationResult {
 export interface UnlockRecommendationEvaluator {
   stepBatch: (budgetMs?: number) => boolean;
   isDone: () => boolean;
+  /** True if the evaluator reached its own fidelity time limit. */
+  readonly searchStopped: boolean;
+  /** Rank only scored candidates and include only committed roadmap steps. */
+  snapshot: () => UnlockRecommendationResult;
   finalize: () => UnlockRecommendationResult;
 }
 
@@ -4445,11 +4449,10 @@ function conflictGroup(cand: Pick<UnlockCandidate, "id" | "prepTargetSkillId">):
 
 function finalizeUnlockRecommendations(
   ctx: UnlockPlannerContext,
-  storedResults: StoredCandidateResult[],
+  candidates: StoredCandidateResult["rec"][],
   unlockRoadmap: UnlockRoadmapStep[],
   fidelityTier: "full" | "balanced" | "fast"
 ): UnlockRecommendationResult {
-  const candidates = storedResults.map((r) => r.rec);
   // Attach cross-card prep hints (e.g. Secret Stardust Potion onto Astrology, Performance Potion onto Agility).
   const bestPrepBySkill = new Map<string, UnlockRecommendation>();
   for (const rec of candidates) {
@@ -4739,6 +4742,7 @@ export function createUnlockRecommendationEvaluator(
   const hardCutoffMs = ctx.hardCutoffMs ?? (fidelityMode === "full" ? Number.POSITIVE_INFINITY : fidelityMode === "fast" ? 400 : 850);
   let evalCount = 0;
   let evalTimeMs = 0;
+  let searchStopped = false;
 
   const currentMaxRoadmapSteps = (): number =>
     activeTier === "full" ? 8 : activeTier === "balanced" ? 6 : 4;
@@ -4877,6 +4881,7 @@ export function createUnlockRecommendationEvaluator(
         }
         if (candIdx < defs.length) {
           if (candIdx >= 6 && checkAdaptiveTier(defs.length - candIdx + 12)) {
+            searchStopped = true;
             candIdx = defs.length;
             continue;
           }
@@ -4896,6 +4901,7 @@ export function createUnlockRecommendationEvaluator(
           return true;
         }
         if (checkAdaptiveTier(Math.max(0, currentMaxRoadmapSteps() - roadmapStepsPicked) * roadmapPool.length)) {
+          searchStopped = true;
           if (stepBest) commitRoadmapStep();
           roadmapDone = true;
           return true;
@@ -4984,14 +4990,23 @@ export function createUnlockRecommendationEvaluator(
     }
   };
 
+  const snapshot = (): UnlockRecommendationResult => finalizeUnlockRecommendations(
+    ctx,
+    storedResults.map(({ rec }) => ({ ...rec })),
+    unlockRoadmap.map((step) => ({ ...step })),
+    activeTier,
+  );
+
   return {
     stepBatch,
     isDone,
+    get searchStopped() { return searchStopped; },
+    snapshot,
     finalize: () => {
       while (!isDone()) {
         stepBatch(Number.POSITIVE_INFINITY);
       }
-      return finalizeUnlockRecommendations(ctx, storedResults, unlockRoadmap, activeTier);
+      return snapshot();
     },
   };
 }

@@ -1,9 +1,20 @@
 import type {
-  CompletionEstimatePlan,
+  AnalysisGoal,
+  AnalysisResult,
   EstimatorConfig,
-  SkillcapeSkillAdvice,
+  OverviewResult,
 } from "@melvor-idle-mods/estimator-core";
 import type { BankSlotRecommendation } from "../advice/bank-slot.ts";
+
+export const SIMULATION_LIMIT_MS = 60_000;
+export const SIMULATION_WORK_LIMIT_MS = SIMULATION_LIMIT_MS - 1_000;
+
+/** Stable display key for the finding associated with a goal. */
+export function analysisGoalKey(goal: AnalysisGoal): string {
+  return goal.kind === "skill"
+    ? `skill:${goal.skillId}`
+    : `supplies:${goal.skillId}:${goal.level}:${goal.methodId}`;
+}
 
 export interface SnapshotSummary {
   characterName: string;
@@ -32,76 +43,90 @@ export interface RunEstimateRequest {
   catalogUrl: string;
 }
 
-/** Searches one skill's deep routes from the last completed estimate; one search budget per request. */
-export interface SkillRoutesRequest {
-  type: "skillRoutes";
+/** Starts a new analysis with a deadline measured from browser dispatch. */
+export interface AnalyzeRequest {
+  type: "analyze";
   id: number;
-  skillId: string;
+  op: number;
+  goal: AnalysisGoal;
+  deadlineEpochMs: number;
 }
 
-/** Continues the paused deep search with a fresh budget. */
-export interface ResumeSkillRoutesRequest {
-  type: "resumeSkillRoutes";
+/** Continues the paused analysis with a fresh deadline and operation token. */
+export interface ResumeRequest {
+  type: "resume";
   id: number;
+  op: number;
+  deadlineEpochMs: number;
 }
 
-/** Stops slicing the running deep search at the end of its current slice. */
-export interface PauseSkillRoutesRequest {
-  type: "pauseSkillRoutes";
+/** Pauses the active operation at the end of its current slice. */
+export interface PauseRequest {
+  type: "pause";
   id: number;
+  op: number;
 }
 
-export type WorkerRequest =
-  | RunEstimateRequest
-  | SkillRoutesRequest
-  | ResumeSkillRoutesRequest
-  | PauseSkillRoutesRequest;
+export type WorkerRequest = RunEstimateRequest | AnalyzeRequest | ResumeRequest | PauseRequest;
 
 export interface StageMessage {
   type: "stage";
   id: number;
+  op?: number;
   message: string;
   batch?: number;
 }
 
-export interface BaselineMessage {
+export interface SimulationStartMessage {
+  type: "simulationStart";
+  id: number;
+  deadlineEpochMs: number;
+}
+
+interface OverviewEnvelope extends OverviewResult {
+  id: number;
+  snapshot: SnapshotSummary;
+  bankAdvice: BankSlotRecommendation;
+  names: DisplayNameMaps;
+}
+
+export interface BaselineMessage extends OverviewEnvelope {
   type: "baseline";
-  id: number;
-  plan: CompletionEstimatePlan;
-  snapshot: SnapshotSummary;
-  bankAdvice: BankSlotRecommendation;
-  names: DisplayNameMaps;
 }
 
-export interface CompleteMessage {
+export interface OverviewMessage {
+  type: "overview";
+  id: number;
+  result: OverviewResult;
+}
+
+export interface CompleteMessage extends OverviewEnvelope {
   type: "complete";
-  id: number;
-  plan: CompletionEstimatePlan;
-  snapshot: SnapshotSummary;
-  bankAdvice: BankSlotRecommendation;
-  names: DisplayNameMaps;
 }
 
-/** Result of one press of a skill's deep search: concluded routes, or the same search paused. */
-export interface SkillRoutesMessage {
-  type: "skillRoutes";
+/** Current operation status and any cumulative findings for its goal. */
+export interface AnalysisMessage {
+  type: "analysis";
   id: number;
-  skill: SkillcapeSkillAdvice;
-  status: "paused" | "complete";
-  /** Only present when a cancellation, rather than the search budget, paused the search. */
-  pausedBy?: "cancel";
-  slice: number;
+  op: number;
+  goal: AnalysisGoal;
+  status: "running" | "paused" | "complete";
+  result?: AnalysisResult;
+  pausedBy?: "cancel" | "time";
 }
 
 export interface ErrorMessage {
   type: "error";
   id: number;
+  op?: number;
   message: string;
 }
 
 export type WorkerResponse =
   | StageMessage
+  | SimulationStartMessage
   | BaselineMessage
+  | OverviewMessage
   | CompleteMessage
-  | SkillRoutesMessage
+  | AnalysisMessage
   | ErrorMessage;

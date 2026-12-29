@@ -81,6 +81,12 @@ export function batchInputRequired(method: CurrentMethod, id: string, batches: n
   return first + depletion * Math.max(0, batches - 1);
 }
 
+/** Peak cash required to pay for a batch before collecting its next payout. */
+export function batchCashRequired(method: CurrentMethod, count: number): number {
+  return method.gpCost * Math.min(1, count) +
+    Math.max(0, method.gpCost - method.gp) * Math.max(0, count - 1);
+}
+
 export function stockCanRun(method: CurrentMethod, stock: Quantities, batches = 1): boolean {
   for (const id in method.inputs) {
     if ((stock[id] ?? 0) + SUPPLY_EPSILON < batchInputRequired(method, id, batches)) return false;

@@ -9,13 +9,17 @@ export {
 export {
   buildCompletionEstimatePlan,
   createCompletionPlanJob,
+  createOverviewJob,
   describeMasteryPlanSteps,
   type CompletionPlanJob,
+  type OverviewJob,
 } from "./planner.ts";
 export type { SkillcapeDeepSearchJob } from "./skillcape-routes.ts";
 export { navigateToUnlockTarget } from "./navigate.ts";
 export { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
 export type {
+  AnalysisGoal,
+  AnalysisResult,
   CapeRoute,
   CapeStep,
   CapeTarget,
@@ -28,6 +32,7 @@ export type {
   HintMetric,
   ModEffectSpec,
   NavTarget,
+  OverviewResult,
   PetFarmAdvice,
   PetFarmPick,
   PhaseTiming,
@@ -36,7 +41,9 @@ export type {
   SkillcapeAdvice,
   SkillcapeSkillAdvice,
   SimulationFidelity,
+  TargetAnalysis,
   TownHallAdvice,
+  TrainingStretch,
   UnlockRecommendation,
   UnlockRoadmapStep,
 } from "./types.ts";
