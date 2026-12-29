@@ -157,6 +157,8 @@ describe("real save checkpoints", () => {
       defaultHintMetric: "netTimeSaved",
       roadmapOrder: "netTimeSaved",
       simulationFidelity: "fast",
+      // The fixture verifies save reconstruction and the baseline, not exhaustive route ordering.
+      searchBudgetMs: 1_000,
     });
     expect(plan.isSupportedMode).toBe(true);
     expect(Number.isFinite(plan.totalExpectedHours)).toBe(true);

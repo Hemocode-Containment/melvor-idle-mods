@@ -514,6 +514,10 @@ label {
   overflow-y: auto;
 }
 
+.gp-skill-comparison td:nth-child(2) {
+  white-space: pre-line;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;

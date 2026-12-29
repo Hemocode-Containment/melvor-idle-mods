@@ -1,9 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
 import { emptyCombatGrindCredit, monsterCoinGp } from "./combat-sim.ts";
+import { indexCurrentMethods } from "./current-methods.ts";
+import type { CurrentMethod } from "./current-method-model.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
-import { evaluateStrongholdClear, simulateCombatPets, simulateRemainingPets } from "./pets-sim.ts";
-import type { CompletionSnapshot, SkillSnapshot } from "./types.ts";
+import {
+  createPetFarmJob,
+  estimatePetFarms,
+  evaluateStrongholdClear,
+  simulateCombatPets,
+  simulateRemainingPets,
+} from "./pets-sim.ts";
+import { computeSkillPetExpectation, markDiscoveryChancePct, xpForLevel } from "./rates.ts";
+import { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
+import type {
+  BaseItemSnapshot,
+  CompletionSnapshot,
+  MasteryActionSnapshot,
+  PetSnapshot,
+  SkillSnapshot,
+} from "./types.ts";
 
 function makeSkill(id: string, name: string, level: number, xp: number): SkillSnapshot {
   return {
@@ -740,5 +756,667 @@ describe("pets-sim", () => {
       });
     expect(estimate(1 / 240).wallHours).toBe(240);
     expect(estimate().wallHours).toBe(120);
+  });
+});
+
+function farmMethod(id: string, overrides: Partial<CurrentMethod> = {}): CurrentMethod {
+  return {
+    id,
+    name: id,
+    setup: [],
+    leadSkillIds: [],
+    hours: 1,
+    lane: "active",
+    xp: {},
+    outputs: {},
+    inputs: {},
+    gp: 0,
+    gpCost: 0,
+    idleSafe: true,
+    ...overrides,
+  };
+}
+
+function farmItem(id: string, overrides: Partial<BaseItemSnapshot> = {}): BaseItemSnapshot {
+  return {
+    id,
+    name: id,
+    discovered: false,
+    bankQty: 0,
+    equipped: false,
+    sellsForGp: 0,
+    type: "Misc",
+    category: "Misc",
+    sources: [],
+    ...overrides,
+  };
+}
+
+function withAttackSkill(snapshot: CompletionSnapshot): CompletionSnapshot {
+  return {
+    ...snapshot,
+    skills: {
+      ...snapshot.skills,
+      "melvorD:Attack": makeSkill("melvorD:Attack", "Attack", 99, 13_000_000),
+    },
+  };
+}
+
+function petSnapshot(pet: PetSnapshot): CompletionSnapshot {
+  return makePetSnapshot({ pets: { [pet.id]: pet } });
+}
+
+describe("current-save pet farms", () => {
+  it("breaks equal current farm times by pet ID, not registry order", () => {
+    const first: PetSnapshot = {
+      id: "melvorD:Z_Miner", name: "Z Miner", unlocked: false, acquiredBy: "Mining",
+      sourceKind: "skill", skillId: "melvorD:Mining",
+    };
+    const second = { ...first, id: "melvorD:A_Miner", name: "A Miner" };
+    const snapshot = makePetSnapshot({ pets: { [first.id]: first, [second.id]: second } });
+    const mining = farmMethod("skill:mining", {
+      leadSkillIds: ["melvorD:Mining"],
+      skillPetRolls: [{ skillId: "melvorD:Mining", intervalMs: 60_000, rolls: 100 }],
+    });
+    const advice = estimatePetFarms(snapshot, indexCurrentMethods(snapshot, [mining]), DEFAULT_ESTIMATOR_CONFIG);
+    expect(advice.active?.petId).toBe(second.id);
+  });
+
+  it("scores skill-pet rolls from current levels and prep from original stock without free inputs", () => {
+    const pet: PetSnapshot = {
+      id: "melvorD:TestMiner",
+      name: "Test Miner",
+      unlocked: false,
+      acquiredBy: "Mining",
+      sourceKind: "skill",
+      skillId: "melvorD:Mining",
+    };
+    const expectedBatches = 1 / (
+      100 * computeSkillPetExpectation({ intervalMs: 60_000, virtualLevel: 99, petLocationChancePct: 0 }).probPerAction
+    );
+    const mining = farmMethod("skill:mining", {
+      name: "Mining: Test Action",
+      leadSkillIds: ["melvorD:Mining"],
+      inputs: { "melvorD:Test_Gloves": 2 },
+      skillPetRolls: [{ skillId: "melvorD:Mining", actionId: "melvorD:Mining:Act", intervalMs: 60_000, rolls: 100 }],
+    });
+    const producer = farmMethod("make:gloves", {
+      name: "Make Test Gloves",
+      leadSkillIds: ["melvorD:Woodcutting"],
+      hours: 2,
+      outputs: { "melvorD:Test_Gloves": 2 },
+    });
+    const withShortStock = makePetSnapshot({
+      pets: { [pet.id]: pet },
+      items: { "melvorD:Test_Gloves": farmItem("melvorD:Test_Gloves", { bankQty: 80 }) },
+    });
+    const methods = indexCurrentMethods(withShortStock, [mining, producer]);
+    const advice = estimatePetFarms(withShortStock, methods, DEFAULT_ESTIMATOR_CONFIG);
+    // 80 banked gloves cover part of 2*expectedBatches; the rest needs 3 whole producer batches.
+    expect(advice.active?.petId).toBe(pet.id);
+    expect(advice.active?.expectedHours).toBeCloseTo(expectedBatches + 3 * 2, 9);
+    expect(advice.active?.setup).toContain("Prepare: Make Test Gloves");
+
+    const withStock = makePetSnapshot({
+      pets: { [pet.id]: pet },
+      items: { "melvorD:Test_Gloves": farmItem("melvorD:Test_Gloves", { bankQty: 1_000 }) },
+    });
+    const stockedAdvice = estimatePetFarms(
+      withStock, indexCurrentMethods(withStock, [mining, producer]), DEFAULT_ESTIMATOR_CONFIG,
+    );
+    expect(stockedAdvice.active?.expectedHours).toBeCloseTo(expectedBatches, 9);
+    expect(stockedAdvice.active?.setup).not.toContain("Prepare: Make Test Gloves");
+
+    const withoutProducer = makePetSnapshot({
+      pets: { [pet.id]: pet },
+      items: { "melvorD:Test_Gloves": farmItem("melvorD:Test_Gloves", { bankQty: 80 }) },
+    });
+    expect(estimatePetFarms(
+      withoutProducer, indexCurrentMethods(withoutProducer, [mining]), DEFAULT_ESTIMATOR_CONFIG,
+    )).toEqual({});
+
+    const halfUptime = estimatePetFarms(
+      withStock, indexCurrentMethods(withStock, [mining, producer]),
+      { ...DEFAULT_ESTIMATOR_CONFIG, dailyUptimeHours: 12 },
+    );
+    expect(halfUptime.active?.expectedHours).toBeCloseTo(expectedBatches * 2, 9);
+  });
+
+  it("ranks Ty with current mastery-pool scaling and Saki active/passive methods independently", () => {
+    const ty: PetSnapshot = {
+      id: "melvorD:Ty",
+      name: "Ty",
+      unlocked: false,
+      acquiredBy: "Mastery",
+      sourceKind: "mastery",
+      scaleWithMasteryPool: true,
+    };
+    const tySnap = petSnapshot(ty);
+    tySnap.skills["melvorD:Mining"]!.masteryPoolXp = 2_250_000;
+    const mining = farmMethod("skill:mining", {
+      leadSkillIds: ["melvorD:Mining"],
+      skillPetRolls: [{ skillId: "melvorD:Mining", actionId: "melvorD:Mining:Act", intervalMs: 60_000, rolls: 1 }],
+    });
+    const tyAdvice = estimatePetFarms(tySnap, indexCurrentMethods(tySnap, [mining]), DEFAULT_ESTIMATOR_CONFIG);
+    const tyExpected = computeSkillPetExpectation({
+      intervalMs: 60_000,
+      virtualLevel: 99,
+      petLocationChancePct: 0,
+      masteryPoolProgressPct: 50,
+      scaleWithMasteryPool: true,
+    }).expectedActions;
+    expect(tyAdvice.active?.petId).toBe("melvorD:Ty");
+    expect(tyAdvice.active?.expectedHours).toBeCloseTo(tyExpected, 9);
+
+    const saki: PetSnapshot = {
+      id: "melvorF:Saki",
+      name: "Saki",
+      unlocked: false,
+      acquiredBy: "Mastery",
+      sourceKind: "mastery120",
+    };
+    const sakiSnap = petSnapshot(saki);
+    sakiSnap.skills["melvorD:Woodcutting"]!.masteryActions[0]!.masteryXp = xpForLevel(120) - 12_000_000;
+    sakiSnap.skills["melvorD:Farming"]!.masteryActions[0]!.masteryXp = xpForLevel(120) - 6_000_000;
+    const activeSaki = farmMethod("skill:woodcutting", {
+      name: "Woodcutting active",
+      leadSkillIds: ["melvorD:Woodcutting"],
+      hours: 1,
+      lane: "active",
+      masteryByAction: { "melvorD:Woodcutting:Act": 2_000_000 },
+    });
+    const passiveSaki = farmMethod("skill:farming", {
+      name: "Farming passive",
+      leadSkillIds: ["melvorD:Farming"],
+      hours: 1,
+      lane: "passive",
+      masteryByAction: { "melvorD:Farming:Act": 1_500_000 },
+    });
+    const sakiAdvice = estimatePetFarms(
+      sakiSnap,
+      indexCurrentMethods(sakiSnap, [activeSaki, passiveSaki]),
+      { ...DEFAULT_ESTIMATOR_CONFIG, dailyUptimeHours: 12 },
+    );
+    expect(sakiAdvice.active?.petId).toBe("melvorF:Saki");
+    expect(sakiAdvice.active?.expectedHours).toBeCloseTo(6 * 2, 9);
+    expect(sakiAdvice.passive?.petId).toBe("melvorF:Saki");
+    expect(sakiAdvice.passive?.expectedHours).toBeCloseTo(4, 9);
+    expect(sakiAdvice.manual).toBeUndefined();
+
+    const earnedSnap = petSnapshot(saki);
+    earnedSnap.skills["melvorD:Woodcutting"]!.masteryActions[0]!.masteryXp = xpForLevel(120);
+    expect(estimatePetFarms(
+      earnedSnap,
+      indexCurrentMethods(earnedSnap, [activeSaki]),
+      { ...DEFAULT_ESTIMATOR_CONFIG, dailyUptimeHours: 12 },
+    )).toEqual({});
+  });
+
+  it("uses earned monster kills and remaining fixed dungeon clears from the save", () => {
+    const boss = makePetSnapshot().monsters["melvorF:BossA"]!;
+    const golbin = { ...boss, id: "melvorD:Golbin", name: "Golbin", killCount: 2, isBoss: false };
+    const monsterSnap = withAttackSkill(makePetSnapshot({
+      monsters: { "melvorF:BossA": boss, "melvorD:Golbin": golbin },
+      pets: {
+        "melvorD:GoldenGolbin": {
+          id: "melvorD:GoldenGolbin",
+          name: "Golden Golbin",
+          unlocked: false,
+          acquiredBy: "Golbin",
+          sourceKind: "monster",
+          sourceId: "melvorD:Golbin",
+          weight: 6,
+        },
+      },
+    }));
+    const golbinMethod = farmMethod("combat:monster:golbin", {
+      name: "Fight Golbin",
+      leadSkillIds: ["melvorD:Attack"],
+      hours: 0.25,
+      sourceKind: "monster",
+      sourceId: "melvorD:Golbin",
+    });
+    const monsterAdvice = estimatePetFarms(
+      monsterSnap, indexCurrentMethods(monsterSnap, [golbinMethod]), DEFAULT_ESTIMATOR_CONFIG,
+    );
+    expect(monsterAdvice.active?.expectedHours).toBeCloseTo((6 - 2) * 0.25, 9);
+
+    const dungeonSnap = withAttackSkill(makePetSnapshot({
+      pets: {
+        "melvorF:Pablo": {
+          id: "melvorF:Pablo",
+          name: "Pablo",
+          unlocked: false,
+          acquiredBy: "Into the Mist",
+          sourceKind: "dungeon",
+          sourceId: "melvorF:Into_the_Mist",
+          weight: 5,
+        },
+      },
+    }));
+    const dungeonMethod = farmMethod("combat:dungeon:itm", {
+      name: "Into the Mist (full 5-wave clear)",
+      leadSkillIds: ["melvorD:Attack"],
+      hours: 0.5,
+      sourceKind: "dungeon",
+      sourceId: "melvorF:Into_the_Mist",
+    });
+    const dungeonAdvice = estimatePetFarms(
+      dungeonSnap, indexCurrentMethods(dungeonSnap, [dungeonMethod]), DEFAULT_ESTIMATOR_CONFIG,
+    );
+    expect(dungeonAdvice.active?.expectedHours).toBeCloseTo((5 - 2) * 0.5, 9);
+  });
+
+  it("marks pet farm advice stopped when the scan is cut", () => {
+    const snapshot = withAttackSkill(makePetSnapshot({
+      pets: {
+        "melvorF:Pablo": {
+          id: "melvorF:Pablo",
+          name: "Pablo",
+          unlocked: false,
+          acquiredBy: "Into the Mist",
+          sourceKind: "dungeon",
+          sourceId: "melvorF:Into_the_Mist",
+          weight: 5,
+        },
+      },
+    }));
+    const methods = indexCurrentMethods(snapshot, [
+      farmMethod("combat:dungeon:itm", {
+        name: "Into the Mist (full 5-wave clear)",
+        leadSkillIds: ["melvorD:Attack"],
+        hours: 0.5,
+        sourceKind: "dungeon",
+        sourceId: "melvorF:Into_the_Mist",
+      }),
+    ]);
+    const cut = createPetFarmJob(snapshot, methods, DEFAULT_ESTIMATOR_CONFIG);
+    expect(cut.stepBatch(0)).toBe(false);
+    expect(cut.finalize()).toEqual({ searchStopped: true });
+    const complete = estimatePetFarms(snapshot, methods, DEFAULT_ESTIMATOR_CONFIG);
+    expect(complete.active?.petId).toBe("melvorF:Pablo");
+    expect(complete.searchStopped).toBeUndefined();
+  });
+
+  it("scores geometric dungeon, full-wave stronghold and Slayer-area pets per exact method batch", () => {
+    const dungeonSnap = withAttackSkill(makePetSnapshot({
+      dungeons: {
+        "melvorD:Chicken_Coop": {
+          id: "melvorD:Chicken_Coop",
+          name: "Chicken Coop",
+          completions: 0,
+          monsterIds: ["melvorD:Chicken"],
+          petId: "melvorD:Chick",
+          isGatekeeper: false,
+        },
+      },
+      pets: {
+        "melvorD:Chick": {
+          id: "melvorD:Chick",
+          name: "Chick",
+          unlocked: false,
+          acquiredBy: "Dungeon",
+          sourceKind: "dungeon",
+          sourceId: "melvorD:Chicken_Coop",
+          weight: 4,
+        },
+      },
+    }));
+    const coop = farmMethod("combat:dungeon:coop", {
+      name: "Chicken Coop full waves",
+      leadSkillIds: ["melvorD:Attack"],
+      hours: 1.5,
+      sourceKind: "dungeon",
+      sourceId: "melvorD:Chicken_Coop",
+    });
+    const coopAdvice = estimatePetFarms(dungeonSnap, indexCurrentMethods(dungeonSnap, [coop]), DEFAULT_ESTIMATOR_CONFIG);
+    expect(coopAdvice.active?.expectedHours).toBeCloseTo(4 * 1.5, 9);
+
+    const strongholdSnap = withAttackSkill(makePetSnapshot({
+      pets: {
+        "melvorF:GodStronghold": {
+          id: "melvorF:GodStronghold",
+          name: "God Stronghold",
+          unlocked: false,
+          acquiredBy: "Stronghold of the Gods",
+          sourceKind: "stronghold",
+          sourceId: "melvorF:StrongholdOfTheGods",
+          weight: 250,
+        },
+      },
+    }));
+    const stronghold = farmMethod("combat:stronghold:gods", {
+      name: "Stronghold of the Gods (40 required waves)",
+      leadSkillIds: ["melvorD:Attack"],
+      hours: 0.4,
+      sourceKind: "stronghold",
+      sourceId: "melvorF:StrongholdOfTheGods",
+    });
+    const strongholdAdvice = estimatePetFarms(
+      strongholdSnap, indexCurrentMethods(strongholdSnap, [stronghold]), DEFAULT_ESTIMATOR_CONFIG,
+    );
+    expect(strongholdAdvice.active?.expectedHours).toBeCloseTo(250 * 0.4, 9);
+
+    const boss = makePetSnapshot().monsters["melvorF:BossA"]!;
+    const areaMob = { ...boss, id: "melvorF:AreaMob", name: "Area Mob", slayerAreaId: "melvorF:Perilous_Peaks" };
+    const slayerSnap = withAttackSkill(makePetSnapshot({
+      monsters: { "melvorF:BossA": boss, "melvorF:AreaMob": areaMob },
+      pets: {
+        "melvorF:Peri": {
+          id: "melvorF:Peri",
+          name: "Peri",
+          unlocked: false,
+          acquiredBy: "Slayer Area",
+          sourceKind: "slayerArea",
+          sourceId: "melvorF:Perilous_Peaks",
+          weight: 4,
+        },
+      },
+    }));
+    const wrongMob = farmMethod("combat:monster:boss", {
+      leadSkillIds: ["melvorD:Attack"],
+      hours: 0.25,
+      sourceKind: "monster",
+      sourceId: "melvorF:BossA",
+    });
+    expect(estimatePetFarms(
+      slayerSnap, indexCurrentMethods(slayerSnap, [wrongMob]), DEFAULT_ESTIMATOR_CONFIG,
+    )).toEqual({});
+    const areaMobMethod = farmMethod("combat:monster:area", {
+      name: "Fight Area Mob",
+      leadSkillIds: ["melvorD:Attack"],
+      hours: 0.5,
+      sourceKind: "monster",
+      sourceId: "melvorF:AreaMob",
+    });
+    const slayerAdvice = estimatePetFarms(
+      slayerSnap, indexCurrentMethods(slayerSnap, [areaMobMethod]), DEFAULT_ESTIMATOR_CONFIG,
+    );
+    expect(slayerAdvice.active?.expectedHours).toBeCloseTo(4 * 0.5, 9);
+  });
+
+  it("defaults Township tick pets to 1/120 per hourly tick and excludes Township shop purchases", () => {
+    const township = makeSkill("melvorD:Township", "Township", 99, 13_000_000);
+    const tickSnap = makePetSnapshot({
+      skills: { ...makePetSnapshot().skills, "melvorD:Township": township },
+      pets: {
+        "melvorF:B": {
+          id: "melvorF:B",
+          name: "B",
+          unlocked: false,
+          acquiredBy: "Township",
+          sourceKind: "townshipTick",
+          skillId: "melvorD:Township",
+        },
+      },
+    });
+    const tickAdvice = estimatePetFarms(tickSnap, indexCurrentMethods(tickSnap, []), DEFAULT_ESTIMATOR_CONFIG);
+    expect(tickAdvice.passive?.petId).toBe("melvorF:B");
+    expect(tickAdvice.passive?.expectedHours).toBeCloseTo(120, 9);
+    const fasterTick = estimatePetFarms(
+      { ...tickSnap, townshipPetChancePerTick: 1 / 240 },
+      indexCurrentMethods(tickSnap, []),
+      DEFAULT_ESTIMATOR_CONFIG,
+    );
+    expect(fasterTick.passive?.expectedHours).toBeCloseTo(240, 9);
+    const zeroChance = estimatePetFarms(
+      { ...tickSnap, townshipPetChancePerTick: 0 },
+      indexCurrentMethods(tickSnap, []),
+      DEFAULT_ESTIMATOR_CONFIG,
+    );
+    expect(zeroChance).toEqual({});
+    const noTownshipSkill = makePetSnapshot({ pets: tickSnap.pets });
+    expect(estimatePetFarms(
+      noTownshipSkill, indexCurrentMethods(noTownshipSkill, []), DEFAULT_ESTIMATOR_CONFIG,
+    ).passive?.expectedHours).toBeCloseTo(120, 9);
+
+    const shop = {
+      id: "melvorF:Marcy",
+      name: "Marcy",
+      gpCost: 1_000_000,
+      scCost: 0,
+      itemCosts: [],
+      containsItemIds: [],
+      containsPetId: "melvorF:Marcy",
+      modifiers: [],
+      requiresSkillId: "melvorD:Township",
+      requiresSkillLevel: 35,
+      requiresTownshipBuildings: 1,
+    };
+    const affordableShopSnap = makePetSnapshot({
+      gp: 5_000_000,
+      skills: { ...makePetSnapshot().skills, "melvorD:Township": township },
+      pets: {
+        "melvorF:Marcy": {
+          id: "melvorF:Marcy",
+          name: "Marcy",
+          unlocked: false,
+          acquiredBy: "Township",
+          sourceKind: "townshipShop",
+          skillId: "melvorD:Township",
+          requiresTownshipBuildings: 1,
+        },
+      },
+      shopCatalog: [shop],
+    });
+    expect(estimatePetFarms(
+      affordableShopSnap, indexCurrentMethods(affordableShopSnap, []), DEFAULT_ESTIMATOR_CONFIG,
+    )).toEqual({});
+  });
+
+  it("requires current Summoning craft prep and tablet stock for Mark marks", () => {
+    const base = makePetSnapshot();
+    const action: MasteryActionSnapshot = {
+      id: "melvorF:Mole",
+      name: "Mole",
+      levelReq: 5,
+      masteryLevel: 1,
+      masteryXp: 0,
+      baseIntervalMs: 4850,
+      baseXp: 5,
+      productQty: 25,
+      productId: "melvorF:Summoning_Familiar_Mole",
+      inputs: [{ itemId: "melvorF:Summoning_Shard_Red", quantity: 6 }],
+      nonShardOptions: [],
+    };
+    const summoning = makeSkill("melvorD:Summoning", "Summoning", 99, 13_000_000);
+    summoning.masteryActions = [action];
+    const mining = farmMethod("skill:mining", {
+      name: "Mining: Mark action",
+      leadSkillIds: ["melvorD:Mining"],
+      hours: 1,
+      skillPetRolls: [{ skillId: "melvorD:Mining", actionId: "melvorD:Mining:Act", intervalMs: 3000, rolls: 1 }],
+    });
+    const makeMarkSnapshot = (
+      shards: number,
+      tablets: number,
+      mark: { count: number; tabletDiscovered: boolean },
+    ) => makePetSnapshot({
+      pets: {
+        "melvorF:Mark": {
+          id: "melvorF:Mark",
+          name: "Mark",
+          unlocked: false,
+          acquiredBy: "Summoning",
+          sourceKind: "summoningMark4",
+        },
+      },
+      skills: { ...base.skills, "melvorD:Summoning": summoning },
+      items: {
+        "melvorF:Summoning_Shard_Red": farmItem("melvorF:Summoning_Shard_Red", { bankQty: shards }),
+        "melvorF:Summoning_Familiar_Mole": farmItem("melvorF:Summoning_Familiar_Mole", { bankQty: tablets }),
+      },
+      summoningMarkCounts: { "melvorF:Mole": mark.count },
+      summoningMarks: [{
+        id: "melvorF:Mole",
+        tier: 1,
+        count: mark.count,
+        skillIds: ["melvorD:Mining"],
+        levelReq: 5,
+        tabletDiscovered: mark.tabletDiscovered,
+      }],
+    });
+    const unarmed = markDiscoveryChancePct(1, 3000, 1) / 100;
+    const armed = markDiscoveryChancePct(2.5, 3000, 1) / 100;
+    const craftHours = 4850 / 3_600_000;
+
+    const fresh = makeMarkSnapshot(2_000, 0, { count: 0, tabletDiscovered: false });
+    const freshAdvice = estimatePetFarms(fresh, indexCurrentMethods(fresh, [mining]), DEFAULT_ESTIMATOR_CONFIG);
+    const armedBatches = 30 / armed;
+    const restockBatches = 1 + Math.ceil((armedBatches - 25) / 25);
+    expect(freshAdvice.active?.petId).toBe("melvorF:Mark");
+    expect(freshAdvice.active?.expectedHours).toBeCloseTo(
+      (1 / unarmed) + restockBatches * craftHours + armedBatches, 9,
+    );
+
+    const noShards = makeMarkSnapshot(0, 0, { count: 0, tabletDiscovered: false });
+    expect(estimatePetFarms(
+      noShards, indexCurrentMethods(noShards, [mining]), DEFAULT_ESTIMATOR_CONFIG,
+    )).toEqual({});
+
+    // One mark already earned: skip the first roll and use banked tablets before restocking.
+    const partial = makeMarkSnapshot(1_000, 1_000, { count: 1, tabletDiscovered: true });
+    const partialAdvice = estimatePetFarms(
+      partial, indexCurrentMethods(partial, [mining]), DEFAULT_ESTIMATOR_CONFIG,
+    );
+    expect(partialAdvice.active?.expectedHours).toBeCloseTo(
+      Math.ceil((armedBatches - 1_000) / 25) * craftHours + armedBatches, 9,
+    );
+    const bankedTablets = makeMarkSnapshot(0, 3_200, { count: 1, tabletDiscovered: true });
+    expect(estimatePetFarms(
+      bankedTablets, indexCurrentMethods(bankedTablets, [mining]), DEFAULT_ESTIMATOR_CONFIG,
+    ).active?.expectedHours).toBeCloseTo(armedBatches, 9);
+    const noSummoningData = makeMarkSnapshot(0, 3_200, { count: 1, tabletDiscovered: true });
+    delete noSummoningData.skills["melvorD:Summoning"];
+    expect(estimatePetFarms(
+      noSummoningData, indexCurrentMethods(noSummoningData, [mining]), DEFAULT_ESTIMATOR_CONFIG,
+    ).active?.expectedHours).toBeCloseTo(30 / unarmed, 9);
+  });
+
+  it("separates manual route improvements from idle-safe picks", () => {
+    const snap = withAttackSkill(makePetSnapshot({
+      pets: {
+        "melvorF:ManualPet": {
+          id: "melvorF:ManualPet",
+          name: "Manual Pet",
+          unlocked: false,
+          acquiredBy: "Boss",
+          sourceKind: "monster",
+          sourceId: "melvorF:BossA",
+          weight: 4,
+        },
+      },
+    }));
+    const safe = farmMethod("combat:safe", {
+      name: "Fight Boss safely",
+      leadSkillIds: ["melvorD:Attack"],
+      hours: 1,
+      sourceKind: "monster",
+      sourceId: "melvorF:BossA",
+    });
+    const manual = farmMethod("combat:manual", {
+      name: "Fight Boss manually",
+      leadSkillIds: ["melvorD:Attack"],
+      hours: 0.5,
+      sourceKind: "monster",
+      sourceId: "melvorF:BossA",
+      idleSafe: false,
+      manualReason: "Manual eating required",
+    });
+    const blocked = estimatePetFarms(
+      snap,
+      indexCurrentMethods(snap, [safe, manual]),
+      { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: false },
+    );
+    expect(blocked.active?.expectedHours).toBeCloseTo(3, 9);
+    expect(blocked.manual).toBeUndefined();
+
+    const allowed = estimatePetFarms(
+      snap,
+      indexCurrentMethods(snap, [safe, manual]),
+      { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true },
+    );
+    expect(allowed.active?.expectedHours).toBeCloseTo(3, 9);
+    expect(allowed.manual?.expectedHours).toBeCloseTo(1.5, 9);
+    expect(allowed.manual?.setup.some((line) => line.includes("Manual eating required"))).toBe(true);
+
+    const slowerManual = { ...manual, id: "combat:manual-slow", hours: 1.5 };
+    const noImprovement = estimatePetFarms(
+      snap,
+      indexCurrentMethods(snap, [safe, slowerManual]),
+      { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true },
+    );
+    expect(noImprovement.manual).toBeUndefined();
+
+    const onlyManual = estimatePetFarms(
+      snap,
+      indexCurrentMethods(snap, [manual]),
+      { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true },
+    );
+    expect(onlyManual.active).toBeUndefined();
+    expect(onlyManual.manual?.expectedHours).toBeCloseTo(1.5, 9);
+    expect(estimatePetFarms(
+      snap,
+      indexCurrentMethods(snap, [manual]),
+      { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: false },
+    )).toEqual({});
+  });
+
+  it("returns no pick when nothing qualifies and budgets resumable work identically", () => {
+    const emptySnap = makePetSnapshot();
+    expect(estimatePetFarms(emptySnap, indexCurrentMethods(emptySnap, []), DEFAULT_ESTIMATOR_CONFIG)).toEqual({});
+
+    const township = makeSkill("melvorD:Township", "Township", 99, 13_000_000);
+    const pet: PetSnapshot = {
+      id: "melvorD:TestMiner",
+      name: "Test Miner",
+      unlocked: false,
+      acquiredBy: "Mining",
+      sourceKind: "skill",
+      skillId: "melvorD:Mining",
+    };
+    const snap = makePetSnapshot({
+      pets: {
+        [pet.id]: pet,
+        "melvorF:B": {
+          id: "melvorF:B",
+          name: "B",
+          unlocked: false,
+          acquiredBy: "Township",
+          sourceKind: "townshipTick",
+          skillId: "melvorD:Township",
+        },
+      },
+      skills: { ...makePetSnapshot().skills, "melvorD:Township": township },
+      items: { "melvorD:Test_Gloves": farmItem("melvorD:Test_Gloves", { bankQty: 20 }) },
+    });
+    const mining = farmMethod("skill:mining", {
+      leadSkillIds: ["melvorD:Mining"],
+      inputs: { "melvorD:Test_Gloves": 2 },
+      skillPetRolls: [{ skillId: "melvorD:Mining", actionId: "melvorD:Mining:Act", intervalMs: 60_000, rolls: 100 }],
+    });
+    const producer = farmMethod("make:gloves", {
+      leadSkillIds: ["melvorD:Woodcutting"],
+      hours: 2,
+      outputs: { "melvorD:Test_Gloves": 2 },
+    });
+    const methods = indexCurrentMethods(snap, [mining, producer]);
+    const job = createPetFarmJob(snap, methods, DEFAULT_ESTIMATOR_CONFIG);
+    expect(job.stepBatch(0)).toBe(false);
+    let calls = 1;
+    while (!job.stepBatch(0)) {
+      calls += 1;
+      if (calls > 1_000_000) throw new Error("pet farm job did not finish");
+    }
+    expect(calls).toBeGreaterThan(3);
+    const fromBudget = job.finalize();
+    const expected = estimatePetFarms(snap, methods, DEFAULT_ESTIMATOR_CONFIG);
+    expect(fromBudget).toEqual(expected);
+    expect(fromBudget.passive?.petId).toBe("melvorF:B");
+
+    const drained = createPetFarmJob(snap, methods, DEFAULT_ESTIMATOR_CONFIG);
+    expect(drained.stepBatch(Infinity)).toBe(true);
+    expect(drained.finalize()).toEqual(expected);
+    expect(drained.stepBatch(0)).toBe(true);
   });
 });

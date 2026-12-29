@@ -364,6 +364,86 @@ function readThievingGpBonuses(
   };
 }
 
+/** Reads base-game selectable recipe alternatives, keeping inputs and output multipliers together. */
+function readAlternativeCosts(
+  action: Record<string, unknown>
+): Pick<MasteryActionSnapshot, "alternativeCosts"> {
+  const rawAlternatives = action.alternativeCosts;
+  if (!Array.isArray(rawAlternatives)) return {};
+  const alternatives: NonNullable<MasteryActionSnapshot["alternativeCosts"]> = [];
+  for (const rawAlt of rawAlternatives) {
+    if (!rawAlt || typeof rawAlt !== "object") return {};
+    const alt = rawAlt as { itemCosts?: unknown; quantityMultiplier?: unknown };
+    if (!Array.isArray(alt.itemCosts)) return {};
+    const itemCosts: Array<{ itemId: string; quantity: number }> = [];
+    let baseOnly = true;
+    for (const rawCost of alt.itemCosts) {
+      const cost = rawCost as { item?: { id?: unknown }; itemId?: unknown; quantity?: unknown } | undefined;
+      const itemId =
+        typeof cost?.itemId === "string"
+          ? cost.itemId
+          : typeof cost?.item?.id === "string"
+            ? cost.item.id
+            : undefined;
+      const rawQuantity = num(cost?.quantity, 0);
+      if (!itemId || !(rawQuantity > 0)) return {};
+      if (!itemId.startsWith("melvorD:") && !itemId.startsWith("melvorF:")) baseOnly = false;
+      itemCosts.push({ itemId, quantity: Math.max(1, rawQuantity) });
+    }
+    if (!baseOnly) continue;
+    const quantityMultiplier = num(alt.quantityMultiplier, 0);
+    if (!(quantityMultiplier > 0)) return {};
+    alternatives.push({ itemCosts, quantityMultiplier });
+  }
+  return alternatives.length > 0 ? { alternativeCosts: alternatives } : {};
+}
+
+/** Reads undiscounted Summoning inputs separately from the current action's cost modifiers. */
+function readSummoningCosts(
+  action: Record<string, unknown>,
+  skill: AnySkill,
+  gameObj?: Game
+): Pick<MasteryActionSnapshot, "nonShardOptions" | "currencyCosts" | "summoningCostModifiers"> {
+  const result: Pick<MasteryActionSnapshot, "nonShardOptions" | "currencyCosts" | "summoningCostModifiers"> = {};
+  const capturedOptions = action.nonShardOptions as MasteryActionSnapshot["nonShardOptions"];
+  const liveOptions = action.nonShardItemCosts as Array<{ id: string; sellsFor?: { quantity?: number } }> | undefined;
+  if (capturedOptions !== undefined) {
+    result.nonShardOptions = capturedOptions.map(({ itemId, quantity }) => ({ itemId, quantity }));
+  } else if (Array.isArray(liveOptions)) {
+    const options: NonNullable<MasteryActionSnapshot["nonShardOptions"]> = [];
+    for (const item of liveOptions) {
+      const sale = item.sellsFor?.quantity;
+      if (typeof sale !== "number" || !Number.isFinite(sale)) break;
+      options.push({ itemId: item.id, quantity: Math.ceil(1000 / Math.max(20, sale)) });
+    }
+    if (options.length === liveOptions.length) result.nonShardOptions = options;
+  }
+
+  const currencyCosts = action.currencyCosts as Array<{ currency: { id: string }; quantity: number }> | undefined;
+  if (Array.isArray(currencyCosts)) {
+    result.currencyCosts = currencyCosts.map(({ currency, quantity }) => ({ currencyId: currency.id, quantity }));
+  }
+
+  const mods = gameObj?.modifiers as unknown as { getValue?: (id: string, query?: unknown) => number } | undefined;
+  const summoning = skill as unknown as { getActionModifierQuery?: (recipe: unknown) => unknown };
+  if (mods?.getValue && summoning.getActionModifierQuery) {
+    const query = summoning.getActionModifierQuery(action);
+    const read = (key: string, scope?: unknown): number => num(safeCall(() => mods.getValue!(`melvorD:${key}`, scope), 0));
+    const tier = action.tier;
+    const tierModifier = tier === 1 || tier === 2 || tier === 3 ? read(`flatTier${tier}SummoningShardCost`) : 0;
+    const shardCostReductionPct = read("skillCostReduction", query);
+    result.summoningCostModifiers = {
+      shardCostReductionPct,
+      nonShardCostReductionPct: shardCostReductionPct + read("nonShardSummoningCostReduction", query),
+      flatShardCost: read("flatSummoningShardCost", query) + tierModifier,
+      ...(action.id === "melvorF:Salamander" && read("disableSalamanderItemReduction") > 0
+        ? { disableNonShardItemReduction: true }
+        : {}),
+    };
+  }
+  return result;
+}
+
 function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSnapshot[] {
   const swm = skill as unknown as {
     actions?: { allObjects?: Iterable<unknown> };
@@ -508,6 +588,8 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
       productId: product?.id,
       productQty: Math.max(1, num(act.baseQuantity, 1)),
       inputs,
+      ...readAlternativeCosts(act),
+      ...(skill.id === "melvorD:Summoning" ? readSummoningCosts(act, skill, gameObj) : {}),
       category: typeof (act.category as { id?: string } | undefined)?.id === "string"
         ? (act.category as { id: string }).id
         : undefined,

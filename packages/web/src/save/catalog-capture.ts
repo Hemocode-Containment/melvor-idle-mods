@@ -34,6 +34,8 @@ import {
 // binding reachable as bare `game`, NOT a `globalThis.game` / `window.game` property.
 // Bare lookup also resolves a `globalThis.game` property when one exists.
 declare const game: unknown;
+declare const inCharacterSelection: boolean;
+declare const characterSelected: boolean;
 
 type LiveRecord = Record<string, unknown>;
 
@@ -90,6 +92,11 @@ function mapModEffects(rawMods: unknown): ModEffectSpec[] {
   return out;
 }
 
+export interface SkillActionAlternativeCostStatic {
+  itemCosts: Array<{ itemId: string; quantity: number }>;
+  quantityMultiplier: number;
+}
+
 export interface SkillActionStaticTemplate {
   id: string;
   name: string;
@@ -105,6 +112,9 @@ export interface SkillActionStaticTemplate {
   seedItemId?: string;
   seedCostQty?: number;
   itemCosts: Array<{ itemId: string; quantity: number }>;
+  alternativeCosts?: SkillActionAlternativeCostStatic[];
+  nonShardOptions?: Array<{ itemId: string; quantity: number }>;
+  currencyCosts?: Array<{ currencyId: string; quantity: number }>;
   potionIds: string[];
   currencyDrops: Array<{ currencyId: string; quantity: number }>;
   categoryId?: string;
@@ -244,6 +254,9 @@ export interface FishingAreaStatic {
   fishChance: number;
   specialChance: number;
   junkChance: number;
+  fishIds?: string[];
+  isSecret?: boolean;
+  requiredItemId?: string;
 }
 
 export interface WoodcuttingRandomProductStatic {
@@ -376,7 +389,70 @@ function readMasteryModifiedIntervalMs(skill: unknown): number | undefined {
   }
 }
 
-function mapSkillAction(rawAction: unknown, skillId: string): SkillActionStaticTemplate | undefined {
+/** Reads each undiscounted alternative from neutral game state, never from an active character. */
+function captureNonShardOptions(
+  action: LiveRecord,
+  neutralSummoning: LiveRecord | undefined
+): SkillActionStaticTemplate["nonShardOptions"] {
+  const items = action.nonShardItemCosts;
+  if (!Array.isArray(items)) return undefined;
+  if (items.length === 0) return [];
+  const getCosts = neutralSummoning?.getAltRecipeCosts;
+  if (typeof getCosts !== "function") return undefined;
+
+  const options: NonNullable<SkillActionStaticTemplate["nonShardOptions"]> = [];
+  try {
+    for (const item of items) {
+      const itemId = getPathId(item);
+      if (itemId === undefined) return undefined;
+      const costs = asRecord(getCosts.call(neutralSummoning, action, item));
+      if (typeof costs?.getItemQuantityArray !== "function") return undefined;
+      const matched = asArray(costs.getItemQuantityArray()).map(asRecord).find((cost) => getPathId(cost?.item) === itemId);
+      const quantity = readNum(matched?.quantity);
+      if (quantity === undefined || quantity <= 0) return undefined;
+      options.push({ itemId, quantity });
+    }
+  } catch {
+    return undefined;
+  }
+  return options;
+}
+
+/** Maps base-game selectable recipe alternatives, preserving costs and output multipliers together. */
+function captureAlternativeCosts(
+  raw: unknown
+): SkillActionStaticTemplate["alternativeCosts"] {
+  if (!Array.isArray(raw)) return undefined;
+  const options: NonNullable<SkillActionStaticTemplate["alternativeCosts"]> = [];
+  for (const rawAlt of raw) {
+    const alt = asRecord(rawAlt);
+    if (!alt || !Array.isArray(alt.itemCosts)) return undefined;
+    const itemCosts: Array<{ itemId: string; quantity: number }> = [];
+    let baseOnly = true;
+    for (const rawCost of alt.itemCosts) {
+      const cost = asRecord(rawCost);
+      const itemId = getPathId(cost?.item) ??
+        (typeof cost?.itemId === "string" ? cost.itemId : undefined);
+      const quantity = readNum(cost?.quantity);
+      if (!itemId || quantity === undefined || quantity <= 0) return undefined;
+      if (!itemId.startsWith("melvorD:") && !itemId.startsWith("melvorF:")) baseOnly = false;
+      itemCosts.push({ itemId, quantity });
+    }
+    const quantityMultiplier = readNum(alt.quantityMultiplier);
+    if (!(quantityMultiplier && quantityMultiplier > 0)) return undefined;
+    if (baseOnly && itemCosts.length > 0) {
+      options.push({ itemCosts, quantityMultiplier });
+    }
+  }
+  return options.length > 0 ? options : undefined;
+}
+
+/** Maps one static action while preserving neutral recipe and Summoning input alternatives. */
+export function mapSkillAction(
+  rawAction: unknown,
+  skillId: string,
+  neutralSummoning: LiveRecord | undefined
+): SkillActionStaticTemplate | undefined {
   const a = asRecord(rawAction);
   if (!a) return undefined;
   if (typeof a.id !== "string") return undefined;
@@ -394,6 +470,17 @@ function mapSkillAction(rawAction: unknown, skillId: string): SkillActionStaticT
     const quantity = readNum(cost?.quantity);
     return itemId ? [{ itemId, quantity: Math.max(1, quantity ?? 1) }] : [];
   });
+  const isSummoning = skillId === "melvorD:Summoning";
+  const nonShardOptions = isSummoning ? captureNonShardOptions(a, neutralSummoning) : undefined;
+  const alternativeCosts = captureAlternativeCosts(a.alternativeCosts);
+  const currencyCosts = isSummoning && Array.isArray(a.currencyCosts)
+    ? a.currencyCosts.flatMap((raw) => {
+      const cost = asRecord(raw);
+      const currencyId = getPathId(cost?.currency);
+      const quantity = readNum(cost?.quantity);
+      return currencyId && quantity !== undefined && quantity > 0 ? [{ currencyId, quantity }] : [];
+    })
+    : undefined;
   const potionIds = asArray(a.potions).flatMap((p) => {
     const id = getPathId(p);
     return id ? [id] : [];
@@ -446,6 +533,9 @@ function mapSkillAction(rawAction: unknown, skillId: string): SkillActionStaticT
     ...(log && typeof log.id === "string" ? { logItemId: log.id } : {}),
     ...(seedCost && getPathId(seedCost.item) ? { seedItemId: getPathId(seedCost.item), seedCostQty: Math.max(1, readNum(seedCost.quantity) ?? 1) } : {}),
     itemCosts,
+    ...(alternativeCosts !== undefined ? { alternativeCosts } : {}),
+    ...(nonShardOptions !== undefined ? { nonShardOptions } : {}),
+    ...(currencyCosts !== undefined ? { currencyCosts } : {}),
     potionIds,
     currencyDrops,
     ...(category && typeof category.id === "string" ? { categoryId: category.id } : {}),
@@ -459,7 +549,8 @@ function mapSkillAction(rawAction: unknown, skillId: string): SkillActionStaticT
   };
 }
 
-function buildSkillTemplates(liveGame: LiveRecord): SkillStaticTemplate[] {
+/** Builds static skill templates, keeping neutral recipe alternatives out of character-state paths. */
+function buildSkillTemplates(liveGame: LiveRecord, neutralSummoning: LiveRecord | undefined): SkillStaticTemplate[] {
   const skills = asRecord(liveGame.skills)?.allObjects;
   const defaultRealm = liveGame.defaultRealm;
   const cookingCategories = asArray(asRecord(asRecord(liveGame.cooking)?.categories)?.allObjects).flatMap((raw) => {
@@ -481,7 +572,7 @@ function buildSkillTemplates(liveGame: LiveRecord): SkillStaticTemplate[] {
 
     const rawActions = asArray(asRecord(s.actions)?.allObjects);
     const actions = rawActions.flatMap((a) => {
-      const mapped = mapSkillAction(a, s.id as string);
+      const mapped = mapSkillAction(a, s.id as string, neutralSummoning);
       return mapped ? [mapped] : [];
     });
     const poolBonusesRaw = (() => {
@@ -760,11 +851,19 @@ function buildFishingAreas(liveGame: LiveRecord): FishingAreaStatic[] {
     if (!area || typeof area.id !== "string") continue;
     if (area.namespace !== undefined && area.namespace !== "melvorD" && area.namespace !== "melvorF") continue;
     if (!area.id.startsWith("melvorD:") && !area.id.startsWith("melvorF:")) continue;
+    const fishIds = asArray(area.fish).flatMap((rawFish) => {
+      const fishId = getPathId(rawFish);
+      return fishId && (fishId.startsWith("melvorD:") || fishId.startsWith("melvorF:")) ? [fishId] : [];
+    });
+    const requiredItemId = getPathId(area.requiredItem);
     result.push({
       id: area.id,
       fishChance: readNum(area.fishChance) ?? 0,
       specialChance: readNum(area.specialChance) ?? 0,
       junkChance: readNum(area.junkChance) ?? 0,
+      ...(fishIds.length > 0 ? { fishIds } : {}),
+      ...(area.isSecret === true ? { isSecret: true } : {}),
+      ...(requiredItemId ? { requiredItemId } : {}),
     });
   }
   return result;
@@ -992,6 +1091,10 @@ export function buildCapeCatalog(nowIso: string = new Date().toISOString()): Cap
   if (!liveRecord) {
     throw new Error("In-game `game` is not an object.");
   }
+  const neutralSummoning = typeof inCharacterSelection !== "undefined" && inCharacterSelection &&
+    typeof characterSelected !== "undefined" && !characterSelected
+    ? asRecord(liveRecord.summoning)
+    : undefined;
   const fullCatalog = buildStaticBaseCatalog(liveGame as Parameters<typeof buildStaticBaseCatalog>[0]);
   const data = serializeStaticCatalog(fullCatalog);
   return {
@@ -1000,7 +1103,7 @@ export function buildCapeCatalog(nowIso: string = new Date().toISOString()): Cap
     generatedAt: nowIso,
     namespaces: ["melvorD", "melvorF"],
     data,
-    skillTemplates: buildSkillTemplates(liveRecord),
+    skillTemplates: buildSkillTemplates(liveRecord, neutralSummoning),
     petModifiers: buildPetModifiers(liveRecord),
     itemStatModifiers: buildItemStatModifiers(liveRecord),
     prayerModifiers: buildPrayerModifiers(liveRecord),

@@ -24,9 +24,12 @@ Use this index to locate static Melvor Idle v1.3.1 game mechanics and data befor
 | Completion Log & Base Game `Cape_of_Completion` rules | [completion-mechanics.md](./completion-mechanics.md) | `totalProgressBaseGame` (`melvorD` + `melvorF`), category counts (`24` skills, `55,044` mastery, `1,281` items, `161` monsters, `56` pets), `ignoreCompletion`, UI hooks |
 | Skill XP, Mastery XP, preservation, doubling & Pet formulas | [skill-and-mastery-formulas.md](./skill-and-mastery-formulas.md) | `modifyInterval` (`50 ms` tick, `250 ms` min), `getBaseMasteryXPToAddForAction`, pool 25%/50% split, `rollForSkillPet`, `Ty`/`Saki`/dungeon/stronghold pets |
 | Non-combat Base Game skill mechanics & bottlenecks | [non-combat-skills-completion.md](./non-combat-skills-completion.md) | Woodcutting multi-tree, Mining rock HP/respawn, Fishing junk/special, Thieving stealth/stun, Firemaking global mastery, Cooking/Herblore/Summoning/Farming/Agility/Astrology/Township |
+| Melvor Thieving target stats, areas, failure damage and loot | [thieving-targets.md](./thieving-targets.md) | All 23 Base Game NPCs: level, Area, Max Hit, Perception; Auto Eat threshold, unique/area/item-doubling formulas |
+| Mining Gloves and Gem Gloves charges, costs and effects | [mining-gloves.md](./mining-gloves.md) | `75,000 GP / 500` Mining Gloves (`150 GP/charge`), `500,000 GP / 2,000` Gem Gloves (`250 GP/charge`), gem table weights |
 | Combat TTK, idle-safety, Dungeons/Strongholds & rare items | [combat-and-drops-mechanics.md](./combat-and-drops-mechanics.md) | `computeHitchance`, Auto-Eat DR thresholds, Slayer XP/coins, `Impending_Darkness` rewards, Superior Stronghold pets, `Signet_Ring` / `Rhaelyx` / `Clue_Chasers_Insignia`, chest math |
 | Base Game speedup unlocks & synergy catalog | [completion-speedups-and-unlocks.md](./completion-speedups-and-unlocks.md) | Global XP/mastery unlocks, God Dungeon upgrades, 95% pool checkpoints, Astrology constellations, Agility pillars, Skillcapes, Potions |
 | Base Game Astrology constellations, Stardust slots, modifier scopes | [astrology-constellations.md](./astrology-constellations.md) | All 11 constellations and 66 slots (modifier IDs, scopes, unlock Mastery levels, rank counts), plus `currencyGain` / Mining / hidden-level modeling notes |
+| Potion consumption / `consumesOn` rules for skilling upkeep | [potion-consumption.md](./potion-consumption.md) | Pinned v1.3.1 `PotionItem.consumesOn` per skilling potion family, charge preservation/flat charges, conditional BonfireLit event |
 
 ## Granularity & Normalization Rules
 

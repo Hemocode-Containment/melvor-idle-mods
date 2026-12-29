@@ -1,4 +1,14 @@
-import type { CompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
+import type {
+  CapeRoute,
+  CapeStep,
+  CapeTarget,
+  CompletionEstimatePlan,
+  GpComparison,
+  GpPick,
+  PetFarmPick,
+  SkillcapeAdvice,
+  SkillcapeSkillAdvice,
+} from "@melvor-idle-mods/estimator-core";
 import type { BankSlotRecommendation, BankSlotSourceKind } from "../advice/bank-slot.ts";
 import type { DisplayNameMaps, SnapshotSummary } from "../worker/protocol.ts";
 import {
@@ -9,6 +19,7 @@ import {
   el,
   fmt,
   humanizeId,
+  type FilterableTableState,
 } from "./dom.ts";
 
 export interface DashboardRenderData {
@@ -16,6 +27,18 @@ export interface DashboardRenderData {
   snapshot: SnapshotSummary;
   bankAdvice: BankSlotRecommendation;
   names: DisplayNameMaps;
+  dailyUptimeHours: number;
+  searchBudgetMs?: number;
+  petsTableState?: FilterableTableState;
+  /** Open Skillcape and mastery disclosures for this estimate, including when Skills is off-screen. */
+  openSkillDisclosures?: Set<string>;
+  /** Deep-route search buttons for a completed plan; without it no skill offers a search. */
+  skillcapeActions?: {
+    search: (skillId: string) => void;
+    resume: () => void;
+    busy: boolean;
+    pausedBy?: "cancel";
+  };
 }
 
 export type TabKey =
@@ -141,11 +164,319 @@ function buildSummaryPanel(data: DashboardRenderData): HTMLElement {
   return panel;
 }
 
+/** Whether the steps use the same method, rate, supplies, and safety lane. */
+function sameCapeActivity(a: CapeStep, b: CapeStep): boolean {
+  return a.action === b.action && a.kind === b.kind && a.skillId === b.skillId
+    && fmt(a.xpPerHour, 0) === fmt(b.xpPerHour, 0) && Boolean(a.manual) === Boolean(b.manual)
+    && a.supplies.length === b.supplies.length && a.supplies.every((name, i) => name === b.supplies[i]);
+}
+
+const CAPE_TIME_EPSILON = 1e-8;
+
+/** Join adjacent repeats without hiding purchases, unlocks, waiting, or changes in setup or reason. */
+function mergeCapeSteps(steps: CapeStep[], activeScale: number): CapeStep[] {
+  const merged: CapeStep[] = [];
+  for (const step of steps) {
+    const prior = merged.at(-1);
+    const priorElapsedHours = prior ? (prior.kind === "passive" ? prior.hours : prior.hours * activeScale) : 0;
+    if (
+      prior && sameCapeActivity(prior, step) && prior.reason === step.reason
+      && step.kind !== "unlock" && step.kind !== "purchase" && prior.toLevel === step.fromLevel
+      && Math.abs(step.startsAtHour - (prior.startsAtHour + priorElapsedHours)) < CAPE_TIME_EPSILON
+    ) {
+      merged[merged.length - 1] = { ...prior, toLevel: step.toLevel, hours: prior.hours + step.hours };
+    } else {
+      merged.push(step);
+    }
+  }
+  return merged;
+}
+
+/** Ignore explanatory wording differences when two routes prescribe the same work. */
+function sameCapeRoute(a: CapeRoute, b: CapeRoute, activeScale: number): boolean {
+  if (
+    a.blockedBy !== b.blockedBy || fmt(a.elapsedHours, 2) !== fmt(b.elapsedHours, 2)
+    || fmt(a.trainingHours, 2) !== fmt(b.trainingHours, 2) || fmt(a.prepHours, 2) !== fmt(b.prepHours, 2)
+  ) return false;
+  const left = mergeCapeSteps(a.steps, activeScale);
+  const right = mergeCapeSteps(b.steps, activeScale);
+  return left.length === right.length && left.every((step, i) => {
+    const other = right[i]!;
+    return sameCapeActivity(step, other) && step.fromLevel === other.fromLevel && step.toLevel === other.toLevel
+      && fmt(step.hours, 2) === fmt(other.hours, 2) && fmt(step.startsAtHour, 2) === fmt(other.startsAtHour, 2);
+  });
+}
+
+/** Format the step's skill and stopping level, including any virtual levels. */
+function capeStepTarget(step: CapeStep, names: DisplayNameMaps): string {
+  const skill = step.skillId ? humanizeId(step.skillId, names.skills) : undefined;
+  const levels = step.toLevel === undefined ? undefined
+    : step.fromLevel === undefined || step.fromLevel === step.toLevel ? `Level ${step.toLevel}`
+    : `Level ${step.fromLevel} → ${step.toLevel}`;
+  return [skill, levels].filter(Boolean).join(" · ");
+}
+
+/** Label time as work or elapsed so passive steps are not added to play time. */
+function capeStepDuration(step: CapeStep): string {
+  if (step.kind === "purchase" && step.hours === 0) return "Instant";
+  return `${fmt(step.hours, 2)} h ${step.kind === "passive" ? "elapsed" : "work"}`;
+}
+
+/** Render the ordered instructions, keeping elapsed starts visible for concurrent steps. */
+function buildCapeStepTable(steps: CapeStep[], names: DisplayNameMaps, showXp: boolean): HTMLElement {
+  return createTable(
+    ["Step", "Activity", "Target", ...(showXp ? ["XP/h"] : []), "Supplies", "Time", "Why"],
+    steps.map((step, i) => [
+      String(i + 1),
+      step.manual ? `${step.action} (manual)` : step.action,
+      capeStepTarget(step, names) || "—",
+      ...(showXp ? [fmt(step.xpPerHour, 0)] : []),
+      step.supplies.join(", ") || "—",
+      `At ${fmt(step.startsAtHour, 2)} h · ${capeStepDuration(step)}`,
+      step.reason,
+    ]),
+    "No steps.",
+    { numericCols: showXp ? [0, 3] : [0] }
+  );
+}
+
+/** Show work separately from the elapsed finish predicted by the route. */
+function capeWorkSummary(route: CapeRoute): string {
+  return `${fmt(route.trainingHours, 2)} h training + ${fmt(route.prepHours, 2)} h preparation`;
+}
+
+/** Render a single optional skill route without claiming that blocked work will finish it. */
+function buildCapeRouteDetails(
+  title: string,
+  route: CapeRoute,
+  names: DisplayNameMaps,
+  activeScale: number,
+  showXp = true,
+  note?: string,
+): HTMLElement {
+  return el("section", undefined,
+    el("h5", undefined, title),
+    route.blockedBy ? el("p", { className: "muted" }, `Stops here: ${route.blockedBy}`) : null,
+    note ? el("p", { className: "muted" }, note) : null,
+    route.steps.length > 0 ? el("p", undefined,
+      `${capeWorkSummary(route)} · ${fmt(route.elapsedHours, 2)} h elapsed${route.blockedBy ? " before stopping" : ""}`
+    ) : null,
+    route.steps.length > 0 ? buildCapeStepTable(mergeCapeSteps(route.steps, activeScale), names, showXp) : null
+  );
+}
+
+/** Whether passive work overlaps the next step's elapsed window (or starts at the same instant). */
+function capeRunsAlongside(step: CapeStep, next: CapeStep, activeScale: number): boolean {
+  if (step.kind !== "passive") return false;
+  if (Math.abs(step.startsAtHour - next.startsAtHour) < CAPE_TIME_EPSILON) return true;
+  if (step.hours <= 0 || next.hours <= 0) return false;
+  const nextElapsedHours = next.kind === "passive" ? next.hours : next.hours * activeScale;
+  return step.startsAtHour < next.startsAtHour + nextElapsedHours - CAPE_TIME_EPSILON
+    && next.startsAtHour < step.startsAtHour + step.hours - CAPE_TIME_EPSILON;
+}
+
+/** Render the next action and any passive work that genuinely runs alongside it. */
+function buildCapeActionCard(title: string, steps: CapeStep[], names: DisplayNameMaps): HTMLElement {
+  return el("div", { className: "card rec-card" },
+    el("span", { className: "label" }, title),
+    ...steps.map((step) => el("div", undefined,
+      el("div", { className: "value" }, step.action),
+      el("p", undefined, step.reason),
+      el("p", { className: "muted" },
+        [capeStepTarget(step, names), capeStepDuration(step)].filter(Boolean).join(" · ")
+      ),
+      step.supplies.length > 0 ? el("p", { className: "muted" }, `Setup: ${step.supplies.join(", ")}`) : null,
+      step.manual ? el("p", { className: "muted" }, "Manual play required — not idle-safe") : null,
+    ))
+  );
+}
+
+/** Use the ordered Max route itself to choose the recommendation, not a second ranking. */
+function buildMaxSkillcapeRoadmap(
+  max: SkillcapeAdvice["max"],
+  names: DisplayNameMaps,
+  activeScale: number,
+  searchBudgetMs: number | undefined
+): HTMLElement {
+  const section = el("section", undefined, el("h3", undefined, "Max Skillcape roadmap"));
+  if (max.owned) {
+    section.append(el("p", undefined, "Max Skillcape owned."));
+    return section;
+  }
+
+  const { route, searchStopped } = max;
+  const budget = searchBudgetMs === undefined
+    ? "the selected budget"
+    : `the selected budget (${fmt(searchBudgetMs / 1000, 0)} seconds)`;
+  if (searchStopped === "safe") {
+    section.append(el("p", undefined,
+      `Max Skillcape search stopped at ${budget}. No verified finish.`
+    ));
+  }
+  const steps = mergeCapeSteps(route.steps, activeScale);
+  const first = steps[0];
+  if (first?.kind === "passive") {
+    const activeIndex = steps.findIndex((step) => step.kind !== "passive");
+    const active = steps[activeIndex];
+    if (active && Math.abs(active.startsAtHour - first.startsAtHour) < CAPE_TIME_EPSILON) {
+      // Put the first active instruction first only within the initial elapsed-time tie.
+      steps.splice(activeIndex, 1);
+      steps.unshift(active);
+    }
+  }
+  const next = steps[0];
+  if (next) {
+    const alongside = steps.filter((step, index) => index > 0 && capeRunsAlongside(step, next, activeScale));
+    section.append(el("div", { className: "rec-grid" },
+      buildCapeActionCard("What next", [next], names),
+      alongside.length > 0 ? buildCapeActionCard("Run alongside", alongside, names) : null
+    ));
+  }
+  if (searchStopped !== "safe") {
+    const summary = route.blockedBy
+      ? `Blocked: ${route.blockedBy}`
+      : `${fmt(route.elapsedHours, 2)} h elapsed to purchase (modeled) · ${capeWorkSummary(route)}`;
+    section.append(el("p", undefined, summary));
+  }
+  section.append(el("p", { className: "muted" }, `Purchase price: ${fmt(max.purchaseGp, 0)} GP`));
+  if (steps.length > 0) section.append(buildCapeStepTable(steps, names, false));
+  else if (!searchStopped && !route.blockedBy) {
+    section.append(el("p", { className: "muted" }, "No Max Skillcape route steps are available."));
+  }
+  if (searchStopped === "manual") {
+    section.append(el("p", { className: "muted" },
+      `The manual comparison did not finish within ${budget}.`
+    ));
+  } else if (!searchStopped && max.manual) {
+    section.append(buildCapeRouteDetails("Manual play required — not idle-safe", max.manual, names, activeScale, false));
+  }
+  return section;
+}
+
+/** Summarize the route in the closed skill disclosure: the current-supplies time until the deep search ran. */
+function capeTargetStatus(target: CapeTarget, deepState: SkillcapeSkillAdvice["deepSearch"]): string {
+  if (target.reached) return "Reached";
+  if (deepState === "complete") {
+    const primary = target.fastest ?? target.currentStock ?? target.manual;
+    if (!primary) return "Unavailable";
+    return primary.blockedBy ? "Blocked" : `${fmt(primary.elapsedHours, 2)} h elapsed`;
+  }
+  if (!target.currentStock) return target.fastest?.blockedBy ? "Blocked" : "Supplies route not searched";
+  const { elapsedHours, blockedBy } = target.currentStock;
+  return blockedBy
+    ? `${fmt(elapsedHours, 2)} h on current supplies, then restock`
+    : `${fmt(elapsedHours, 2)} h on current supplies`;
+}
+
+/** Display current supplies; the full routes join them once the skill's deep search ran, omitting repeats. */
+function buildCapeTarget(
+  target: CapeTarget,
+  deepState: SkillcapeSkillAdvice["deepSearch"],
+  names: DisplayNameMaps,
+  activeScale: number
+): HTMLElement {
+  const { reached, currentStock, fastest, highestXp, manual } = target;
+  const searched = deepState !== undefined;
+  const sameStock = currentStock && fastest && sameCapeRoute(currentStock, fastest, activeScale);
+  const repeatedXp = highestXp && [fastest, currentStock].some((route) => route && sameCapeRoute(highestXp, route, activeScale));
+  return el("section", undefined,
+    el("h4", undefined, target.level === 99 ? "Level 99 Skillcape" : "120 projection · base-game methods only"),
+    reached ? el("p", undefined, "Reached.") : null,
+    !reached && currentStock && !(searched && sameStock) ? buildCapeRouteDetails("With your current supplies", currentStock, names, activeScale) : null,
+    !reached && fastest ? buildCapeRouteDetails(
+      "Fastest modeled route", fastest, names, activeScale, true,
+      sameStock && !fastest.blockedBy ? "Your current supplies suffice for this route." : undefined
+    ) : null,
+    deepState === "complete" && !reached && !fastest ? el("p", { className: "muted" }, "No idle-safe route is available.") : null,
+    searched && !reached && highestXp && !repeatedXp ? buildCapeRouteDetails("Highest training XP/h", highestXp, names, activeScale) : null,
+    searched && !reached && manual ? buildCapeRouteDetails("Manual play required — not idle-safe", manual, names, activeScale) : null
+  );
+}
+
+/** One search control per skill: a deep search covers every level, so its button does too. */
+function buildDeepSearchControl(skill: SkillcapeSkillAdvice, data: DashboardRenderData): HTMLElement | null {
+  const actions = data.skillcapeActions;
+  if (!actions || skill.locked || skill.reached || skill.deepSearch === "complete") return null;
+  if (skill.targets.length > 0 && skill.targets.every((target) => target.reached)) return null;
+  const button = (label: string, attribute: "data-deep-search" | "data-deep-resume", onPress: () => void) => {
+    const node = el("button", { type: "button", className: "btn-secondary", [attribute]: "", disabled: actions.busy }, label);
+    node.addEventListener("click", onPress);
+    return node;
+  };
+  if (skill.deepSearch === "paused") {
+    return el("div", { className: "deep-search" },
+      el("p", { className: "muted" }, actions.pausedBy === "cancel" ? "Search paused." : "Search paused at the time limit."),
+      button("Keep searching", "data-deep-resume", () => actions.resume())
+    );
+  }
+  const perPress = data.searchBudgetMs === undefined
+    ? ""
+    : ` Runs up to ${fmt(data.searchBudgetMs / 1000, 0)} seconds per press.`;
+  return el("div", { className: "deep-search" },
+    skill.summaryStopped
+      ? el("p", { className: "muted" }, "Search budget reached before this skill's supplies route was searched.")
+      : null,
+    el("p", { className: "muted" }, `Searches the fastest, highest-XP and manual routes for this skill.${perPress}`),
+    button("Calculate grinding time", "data-deep-search", () => actions.search(skill.skillId))
+  );
+}
+
+/** Identify a disclosure by section and skill ID, not the repeated display name. */
+function skillDisclosureAttrs(section: "skillcape" | "mastery", skillId: string, open?: Set<string>) {
+  const key = `${section}:${skillId}`;
+  return { className: "skill-details", "data-skill-disclosure": key, open: open?.has(key) };
+}
+
+/** Keep individual targets separate from the shared Max Skillcape ledger. */
+function buildSkillcapeBreakdowns(
+  advice: SkillcapeAdvice,
+  names: DisplayNameMaps,
+  activeScale: number,
+  data: DashboardRenderData
+): HTMLElement {
+  return el("section", undefined,
+    el("h3", undefined, "Per-skill Skillcape breakdowns"),
+    el("p", { className: "muted" },
+      "Level 120 is a virtual XP projection using base-game methods only, not access to a cape. Elapsed time includes waiting; passive work can run alongside active training."
+    ),
+    ...advice.skills.map((skill) => el("details", skillDisclosureAttrs("skillcape", skill.skillId, data.openSkillDisclosures),
+      el("summary", undefined,
+        el("strong", undefined, skill.skillName),
+        skill.targets.length > 0
+          ? ` — ${skill.targets.map((target) => `${target.level}: ${capeTargetStatus(target, skill.deepSearch)}`).join(" · ")}`
+          : skill.reached ? " — Reached" : " — supplies route not searched"
+      ),
+      ...skill.targets.map((target) => buildCapeTarget(target, skill.deepSearch, names, activeScale)),
+      skill.reached && skill.targets.length === 0 ? el("p", undefined, "Reached.") : null,
+      buildDeepSearchControl(skill, data)
+    ))
+  );
+}
+
+/** Renders Skillcape advice before the existing filterable mastery overview and breakdowns. */
 function buildSkillsTab(data: DashboardRenderData): HTMLElement {
-  const { plan } = data;
+  const { plan, names } = data;
   const wrap = el("div", { className: "tab-content" });
+  if (plan.advicePending) {
+    wrap.append(
+      el("h3", undefined, "Max Skillcape roadmap"),
+      el("div", { className: "rec-grid" },
+        el("div", { className: "card rec-card" },
+          el("p", { className: "muted", role: "status" }, "Calculating current-save recommendations…")
+        )
+      )
+    );
+  } else if (plan.skillcapes) {
+    const activeScale = 24 / Math.max(1, Math.min(24, data.dailyUptimeHours));
+    wrap.append(
+      buildMaxSkillcapeRoadmap(plan.skillcapes.max, names, activeScale, data.searchBudgetMs),
+      buildSkillcapeBreakdowns(plan.skillcapes, names, activeScale, data)
+    );
+  }
+
+  wrap.append(el("h3", undefined, "Mastery overview"));
   if (plan.skillMasteryPlans.length === 0) {
-    wrap.appendChild(el("p", { className: "muted" }, "No remaining skill or mastery work."));
+    wrap.appendChild(el("p", { className: "muted" }, "No remaining mastery work."));
     return wrap;
   }
 
@@ -199,7 +530,7 @@ function buildSkillsTab(data: DashboardRenderData): HTMLElement {
     ]);
     const details = el(
       "details",
-      { className: "skill-details" },
+      skillDisclosureAttrs("mastery", skill.skillId, data.openSkillDisclosures),
       el(
         "summary",
         undefined,
@@ -376,56 +707,169 @@ function buildMonstersTab(data: DashboardRenderData): HTMLElement {
   );
 }
 
-function buildPetsTab(data: DashboardRenderData): HTMLElement {
-  const { plan } = data;
-  const rows = (plan.petRows ?? []).map((row) => ({
-    cells: [
-      row.petName,
-      row.sourceKind,
-      fmt(row.expectedHours, 2),
-      fmt(row.p50Hours, 2),
-      fmt(row.p90Hours, 2),
-      fmt(row.wallHours, 2),
-    ],
-  }));
+/** Shows the modeled time for a current-save pet method, not its credited completion time. */
+function buildPetFarmCard(
+  label: string,
+  pick?: PetFarmPick,
+  emptyText?: string,
+  searchStopped?: true
+): HTMLElement {
+  return el(
+    "div",
+    { className: "card rec-card" },
+    el("span", { className: "label" }, label),
+    el("div", { className: "value" }, pick?.petName ?? (
+      searchStopped ? "No farm found before the search budget." : "No modeled pet farm available"
+    )),
+    pick ? el("p", undefined, pick.method) : null,
+    pick
+      ? el("p", undefined, `~${fmt(pick.expectedHours, 2)} h expected elapsed hours (modeled, not a guarantee).`)
+      : !searchStopped && emptyText ? el("p", undefined, emptyText) : null,
+    ...(pick?.setup ?? []).map((step) => el("p", { className: "muted" }, `Setup: ${step}`))
+  );
+}
+
+/** Separates farms available now from the remaining pet contributions in the Cape plan. */
+function buildPetsTab({ plan, petsTableState }: DashboardRenderData): HTMLElement {
+  const progress = plan.categories.find((category) => category.key === "pets");
+  if (progress && progress.maximum > 0 && progress.current >= progress.maximum) {
+    return el("div", { className: "tab-content" }, el("p", undefined, "All base-game pets unlocked."));
+  }
+
+  const { petFarms } = plan;
+  const advice = el(
+    "div",
+    { className: "rec-grid" },
+    ...(plan.advicePending
+      ? [
+          el(
+            "div",
+            { className: "card rec-card" },
+            el("p", { className: "muted", role: "status" }, "Calculating current-save recommendations…")
+          ),
+        ]
+      : [
+          buildPetFarmCard(
+            petFarms?.searchStopped ? "Quickest active pet farm found so far" : "Quickest active pet farm now",
+            petFarms?.active,
+            "No remaining pet has an idle-safe active farm modeled for this save.",
+            petFarms?.searchStopped
+          ),
+          buildPetFarmCard(
+            petFarms?.searchStopped ? "Quickest passive pet farm found so far" : "Quickest passive pet now",
+            petFarms?.passive,
+            "No remaining pet has a passive farm modeled for this save.",
+            petFarms?.searchStopped
+          ),
+          petFarms?.manual
+            ? buildPetFarmCard("Manual play required — not idle-safe", petFarms.manual)
+            : null,
+        ])
+  );
+  const rows = (plan.petRows ?? []).map((row) => {
+    const passiveOnly =
+      row.wallHours !== undefined && row.expectedHours === 0 && row.p50Hours === 0 && row.p90Hours === 0;
+    const times = [
+      passiveOnly ? undefined : row.expectedHours,
+      passiveOnly ? undefined : row.p50Hours,
+      passiveOnly ? undefined : row.p90Hours,
+      row.wallHours,
+    ].map((hours) => (Number.isFinite(hours) ? hours : undefined));
+    return {
+      cells: [row.petName, row.sourceKind, ...times.map((hours) => fmt(hours, 2))],
+      sortValues: [row.petName, row.sourceKind, ...times],
+    };
+  });
   return el(
     "div",
     { className: "tab-content" },
+    advice,
+    el("h3", undefined, "Remaining pet time in the completion plan"),
     el(
       "p",
       { className: "muted" },
-      "Passive pets (Township and Farming) contribute wall hours only, so row active hours can be below the total RNG range."
+      "The completion plan credits rolls from scheduled training and item grinds before estimating remaining pet time. Expected, P50 and P90 are active hours; concurrent time is shown separately as wall hours."
     ),
     createFilterableTable({
-      headers: ["Pet", "Source", "Expected h", "P50 h", "P90 h", "Wall h"],
+      headers: ["Pet", "Source", "Expected active h", "P50 active h", "P90 active h", "Wall h"],
       rows,
       placeholder: "Filter pets or sources…",
-      emptyMessage: "All base-game pets unlocked.",
+      emptyMessage: "No remaining pet time is listed in this completion plan.",
       numericCols: [2, 3, 4, 5],
+      sortable: true,
+      state: petsTableState,
     })
   );
 }
 
-function buildGpAdvice(eco: NonNullable<CompletionEstimatePlan["economySummary"]>): HTMLElement {
-  const method = eco.currentGpMethod;
-  const methodCard = el(
+const GP_NOT_FOUND_BEFORE_BUDGET = "Not found before the search budget";
+
+/** Formats a current-save income pick or the lane's empty state. */
+function buildGpMethodCard(
+  label: string,
+  method?: Pick<GpPick, "name" | "gpPerHour" | "setup">,
+  emptyText = "None of the modeled methods is reachable at your current levels.",
+  searchStopped = false
+): HTMLElement {
+  return el(
     "div",
     { className: "card rec-card" },
-    el("span", { className: "label" }, "Best GP method now"),
-    el("div", { className: "value" }, method ? method.name : "No modeled method available"),
-    el(
-      "p",
-      undefined,
-      method
-        ? `~${fmt(method.gpPerHour, 0)} GP/h at your current levels (modeled).`
-        : "None of the modeled methods is reachable at your current levels."
-    ),
+    el("span", { className: "label" }, label),
+    el("div", { className: "value" }, method?.name ?? (
+      searchStopped ? GP_NOT_FOUND_BEFORE_BUDGET : "No modeled method available"
+    )),
+    method
+      ? el("p", undefined, `~${fmt(method.gpPerHour, 0)} GP/h at your current levels (modeled).`)
+      : !searchStopped ? el("p", undefined, emptyText) : null,
     ...(method?.setup ?? []).map((step) => el("p", { className: "muted" }, `Setup: ${step}`))
   );
-  const row = el("div", { className: "rec-grid" }, methodCard);
+}
 
+/** Keeps recurring income, manual alternatives, and Town Hall investment advice distinct. */
+function buildGpAdvice(plan: CompletionEstimatePlan): HTMLElement {
+  const { advicePending, gpComparison, economySummary: eco } = plan;
+  const row = el("div", { className: "rec-grid" });
+  if (advicePending) {
+    row.appendChild(
+      el(
+        "div",
+        { className: "card rec-card" },
+        el("p", { className: "muted", role: "status" }, "Calculating current-save recommendations…")
+      )
+    );
+  } else {
+    // A cut comparison ranks only the methods it reached, so its cards promise nothing more.
+    const searchStopped = Boolean(gpComparison?.searchStopped);
+    row.appendChild(
+      buildGpMethodCard(
+        searchStopped ? "Best GP method found so far" : "Best GP method now",
+        gpComparison ? gpComparison.active : eco?.currentGpMethod,
+        undefined,
+        searchStopped
+      )
+    );
+    if (gpComparison) {
+      row.appendChild(
+        buildGpMethodCard(
+          searchStopped ? "Best passive GP method found so far" : "Best passive GP method now",
+          gpComparison.passive,
+          "No profitable passive method is modeled at your current levels.",
+          searchStopped
+        )
+      );
+      if (gpComparison.manual) {
+        row.appendChild(
+          buildGpMethodCard(
+            searchStopped ? "Best manual GP method found so far — not idle-safe" : "Manual play required — not idle-safe",
+            gpComparison.manual
+          )
+        );
+      }
+    }
+  }
+
+  if (!eco?.townHallAdvice) return row;
   const advice = eco.townHallAdvice;
-  if (!advice) return row;
   const next = `Town Hall ${advice.builtHalls + 1} of ${advice.maxHalls}`;
   const [value, text] = {
     build: [`Build ${next}`, "Expected to repay its cost before you finish the Cape."],
@@ -469,12 +913,103 @@ function buildGpAdvice(eco: NonNullable<CompletionEstimatePlan["economySummary"]
   return row;
 }
 
+/** Compares picks by their visible method and setup, not their object identity. */
+function sameGpMethod(best: GpPick | undefined, direct: GpPick | undefined): boolean {
+  if (!best || !direct) return false;
+  if (
+    best.name !== direct.name ||
+    best.gpPerHour !== direct.gpPerHour ||
+    best.setup.length !== direct.setup.length
+  ) {
+    return false;
+  }
+  const directSetup = direct.setup;
+  return best.setup.every((step, index) => step === directSetup[index]);
+}
+
+/** Displays the core's picks in lane-specific order without choosing a new winner. */
+function buildGpComparison(comparison: GpComparison): HTMLElement {
+  const { searchStopped } = comparison;
+  const section = el(
+    "section",
+    { "aria-label": "GP by skill now", className: "gp-skill-comparison" },
+    el("h3", undefined, "GP by skill now"),
+    el(
+      "p",
+      { className: "muted" },
+      "Net rates include replacing recurring supplies. When suppliers depend on each other, only independently replenishable paths are used. Each skill that leads or supplies a method shows its full rate; repeated rates are not additive."
+    ),
+    searchStopped
+      ? el("p", { className: "muted" },
+        `Searched ${fmt(searchStopped.evaluatedMethods, 0)} of ${fmt(searchStopped.totalMethods, 0)} methods before the budget ran out; rates are the best found so far.`
+      )
+      : null
+  );
+
+  for (const lane of ["active", "passive"] as const) {
+    const rows = comparison.rows
+      .filter((row) => row.lane === lane)
+      .sort((a, b) => {
+        const aRate = a.best?.gpPerHour;
+        const bRate = b.best?.gpPerHour;
+        if (aRate === undefined && bRate !== undefined) return 1;
+        if (aRate !== undefined && bRate === undefined) return -1;
+        if (aRate !== undefined && bRate !== undefined && bRate !== aRate) return bRate - aRate;
+        return a.skillName.localeCompare(b.skillName);
+      })
+      .map(({ skillId, skillName, best, direct, manual, reason }) => {
+        const same = sameGpMethod(best, direct);
+        const contribution = best?.leadSkillIds.includes(skillId) ? "Leads this method" : "Supplies support";
+        let method = best ? `${best.name} (${contribution})` : (reason ?? "No profitable method");
+        if (searchStopped && !best && method === "No profitable method") method = GP_NOT_FOUND_BEFORE_BUDGET;
+        if (manual) {
+          const manualSummary = [
+            `${manual.name} (~${fmt(manual.gpPerHour, 0)} GP/h)`,
+            ...(manual.setup.length > 0 ? [`Setup: ${manual.setup.join("; ")}`] : []),
+          ].join("; ");
+          method = best
+            ? `${method}\nManual play required — not idle-safe: ${manualSummary}`
+            : `Manual only — not idle-safe: ${manualSummary}`;
+        }
+        return {
+          cells: [
+            skillName,
+            method,
+            fmt(best?.gpPerHour, 0),
+            same ? "Same" : (direct?.name ?? (
+              searchStopped ? GP_NOT_FOUND_BEFORE_BUDGET : "No profitable direct method"
+            )),
+            fmt(same ? undefined : direct?.gpPerHour, 0),
+          ],
+        };
+      });
+    if (rows.length === 0) continue;
+    const label = lane === "active" ? "Active methods" : "Passive methods";
+    section.appendChild(
+      el(
+        "section",
+        { "aria-label": label },
+        el("h4", undefined, label),
+        createFilterableTable({
+          headers: ["Skill", "Best method including support", "Net GP/h", "Best led by this skill", "Net GP/h"],
+          rows,
+          placeholder: `Search ${lane} GP skills or methods…`,
+          numericCols: [2, 4],
+        })
+      )
+    );
+  }
+
+  return section;
+}
+
 function buildItemsTab(data: DashboardRenderData): HTMLElement {
   const { plan, names } = data;
   const wrap = el("div", { className: "tab-content" });
   const eco = plan.economySummary;
+  if (plan.advicePending || plan.gpComparison || eco) wrap.appendChild(buildGpAdvice(plan));
+  if (!plan.advicePending && plan.gpComparison) wrap.appendChild(buildGpComparison(plan.gpComparison));
   if (eco) {
-    wrap.appendChild(buildGpAdvice(eco));
     wrap.appendChild(
       el(
         "div",
@@ -869,6 +1404,15 @@ export function renderDashboard(
     activeTab: () => currentTab,
     selectTab,
     dispose: () => {
+      // Skills can be detached while another tab is active, but its cached panel still holds the reader's state.
+      const skillsPanel = builtPanels.get("skills");
+      const openDisclosures = data.openSkillDisclosures;
+      if (skillsPanel && openDisclosures) {
+        openDisclosures.clear();
+        for (const details of skillsPanel.querySelectorAll<HTMLElement>("details[data-skill-disclosure][open]")) {
+          openDisclosures.add(details.dataset.skillDisclosure!);
+        }
+      }
       disposeScrollCues(root);
       for (const panel of builtPanels.values()) {
         disposeScrollCues(panel);

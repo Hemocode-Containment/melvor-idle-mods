@@ -3,17 +3,42 @@ import {
   bestMultiTreeXpPerHour,
   buildCompletionEstimatePlan,
   createCompletionPlanJob,
+  createCompletionProjectionJob,
   evaluateRemainingCompletion,
 } from "./planner.ts";
+import { BASE_SKILLS } from "./base-skills.ts";
 import { combatSkillArrival } from "./combat-sim.ts";
 import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
+import type { CurrentMethod } from "./current-method-model.ts";
+import { createCurrentMethodsJob, finishSupplySearch, indexCurrentMethods } from "./current-methods.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
-import { computeUnlockRecommendations, markGapHoursFor } from "./unlocks.ts";
+import { buildRoutedUnlocks, computeUnlockRecommendations, createRoutedUnlockJob, markGapHoursFor } from "./unlocks.ts";
 import type { UnlockPlannerContext } from "./unlocks.ts";
 import { xpForLevel } from "./rates.ts";
 import { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
-import type { CompletionSnapshot } from "./types.ts";
+import type {
+  BaseItemSnapshot,
+  CompletionEstimatePlan,
+  CompletionSnapshot,
+  MasteryActionSnapshot,
+  SkillSnapshot,
+} from "./types.ts";
+
+/** Measured search milliseconds differ per run; zero them so two plans compare strictly. */
+function stablePlan(plan: CompletionEstimatePlan): CompletionEstimatePlan {
+  for (const timing of [
+    plan.searchTimings?.gp,
+    plan.searchTimings?.pets,
+    plan.searchTimings?.routes,
+    plan.searchTimings?.max,
+    plan.skillcapes?.timings?.routes,
+    plan.skillcapes?.timings?.max,
+  ]) {
+    if (timing) timing.ms = 0;
+  }
+  return plan;
+}
 
 function makeBaseSnapshot(overrides: Partial<CompletionSnapshot> = {}): CompletionSnapshot {
   return {
@@ -365,6 +390,665 @@ function makeReuseSnapshot(): CompletionSnapshot {
   return snap;
 }
 
+const ADVICE_COMBAT_SKILLS: Record<string, true> = {
+  "melvorD:Attack": true,
+  "melvorD:Strength": true,
+  "melvorD:Defence": true,
+  "melvorD:Hitpoints": true,
+  "melvorD:Ranged": true,
+  "melvorD:Magic": true,
+  "melvorD:Prayer": true,
+  "melvorD:Slayer": true,
+};
+
+function makeAdviceSkill(
+  id: string,
+  name: string,
+  overrides: Partial<SkillSnapshot> = {},
+): SkillSnapshot {
+  return {
+    id,
+    name,
+    level: 99,
+    virtualLevel: 120,
+    xp: xpForLevel(120),
+    unlocked: true,
+    isCombat: ADVICE_COMBAT_SKILLS[id] === true,
+    hasMastery: ADVICE_COMBAT_SKILLS[id] !== true,
+    masteryPoolXp: 12_500_000,
+    baseMasteryPoolCap: 12_500_000,
+    effectiveMasteryPoolCap: 12_500_000,
+    masteryActions: [],
+    xpModPct: 0,
+    masteryXpModPct: 0,
+    intervalModPct: 0,
+    flatIntervalModMs: 0,
+    preservationPct: 0,
+    preservationCapPct: 80,
+    doublingPct: 0,
+    flatPrimaryQty: 0,
+    primaryQtyPct: 0,
+    petLocationChancePct: 0,
+    realmTotalMasteryActions: 0,
+    realmUnlockedMasteryActions: 0,
+    realmCurrentMasteryLevels: 0,
+    masteryTokenChancePct: 0,
+    ...overrides,
+  };
+}
+
+function makeAdviceAction(
+  id: string,
+  name: string,
+  overrides: Partial<MasteryActionSnapshot> = {},
+): MasteryActionSnapshot {
+  return {
+    id,
+    name,
+    levelReq: 1,
+    masteryLevel: 99,
+    masteryXp: 999_999_999,
+    baseIntervalMs: 2000,
+    baseXp: 50,
+    productQty: 1,
+    inputs: [],
+    ...overrides,
+  };
+}
+
+function makeAdviceItem(
+  id: string,
+  options: { name?: string; bankQty?: number; sellsForGp?: number } = {},
+): BaseItemSnapshot {
+  return {
+    id,
+    name: options.name ?? id,
+    discovered: true,
+    bankQty: options.bankQty ?? 0,
+    equipped: false,
+    sellsForGp: options.sellsForGp ?? 0,
+    type: "Misc",
+    category: "Misc",
+    sources: [],
+  };
+}
+
+/** Cheap advisory fixture: all skills at 120 XP except one stocked near-99 Firemaking target. */
+function makeAdviceSnapshot(complete = false): CompletionSnapshot {
+  const skills: Record<string, SkillSnapshot> = {};
+  for (const [id, name] of BASE_SKILLS) {
+    if (id === "melvorD:Woodcutting") {
+      skills[id] = makeAdviceSkill(id, name, {
+        masteryActions: [
+          makeAdviceAction("melvorD:Normal_Tree", "Normal Tree", {
+            productId: "melvorD:Normal_Logs",
+          }),
+        ],
+        realmTotalMasteryActions: 1,
+        realmUnlockedMasteryActions: 1,
+        realmCurrentMasteryLevels: 99,
+      });
+    } else if (id === "melvorD:Firemaking" && !complete) {
+      skills[id] = makeAdviceSkill(id, name, {
+        level: 98,
+        virtualLevel: 98,
+        xp: xpForLevel(99) - 500_000,
+        masteryActions: [
+          makeAdviceAction("melvorD:Yew_Logs", "Yew Logs", {
+            levelReq: 60,
+            baseIntervalMs: 6000,
+            baseXp: 10_000_000,
+            productId: "melvorD:Ash",
+            inputs: [{ itemId: "melvorD:Yew_Logs", quantity: 1 }],
+          }),
+        ],
+        realmTotalMasteryActions: 1,
+        realmUnlockedMasteryActions: 1,
+        realmCurrentMasteryLevels: 99,
+      });
+    } else {
+      skills[id] = makeAdviceSkill(id, name);
+    }
+  }
+
+  return makeBaseSnapshot({
+    gp: complete ? 250_000_000 : 5_000_000,
+    skills,
+    items: {
+      "melvorD:Normal_Logs": makeAdviceItem("melvorD:Normal_Logs", {
+        name: "Normal Logs",
+        sellsForGp: 10,
+      }),
+      "melvorD:Yew_Logs": makeAdviceItem("melvorD:Yew_Logs", {
+        name: "Yew Logs",
+        bankQty: 100,
+      }),
+      "melvorD:Ash": makeAdviceItem("melvorD:Ash", { name: "Ash" }),
+    },
+    monsters: {},
+    dungeons: {},
+    pets: {
+      "melvorD:Beavis": {
+        id: "melvorD:Beavis",
+        name: "Beavis",
+        unlocked: complete,
+        acquiredBy: "Woodcutting",
+        sourceKind: "skill",
+        skillId: "melvorD:Woodcutting",
+      },
+    },
+    shopPurchasedIds: [],
+    agilityBuiltObstacleIds: [],
+    astrologyPurchasedLevels: {},
+    summoningMarkCounts: {},
+    townshipTasksCompleted: 0,
+    townshipBuildingCount: 0,
+    farmingPlotCount: 0,
+    currentProgress: complete
+      ? {
+          skillLevelsCurrent: 2376,
+          skillLevelsMax: 2376,
+          masteryCurrent: 55_044,
+          masteryMax: 55_044,
+          itemsCurrent: 1281,
+          itemsMax: 1281,
+          monstersCurrent: 161,
+          monstersMax: 161,
+          petsCurrent: 56,
+          petsMax: 56,
+          totalPercent: 100,
+        }
+      : {
+          skillLevelsCurrent: 2375,
+          skillLevelsMax: 2376,
+          masteryCurrent: 55_044,
+          masteryMax: 55_044,
+          itemsCurrent: 1281,
+          itemsMax: 1281,
+          monstersCurrent: 161,
+          monstersMax: 161,
+          petsCurrent: 55,
+          petsMax: 56,
+          totalPercent: 99.5,
+        },
+  });
+}
+
+function buildProjectionEstimate(
+  snapshot: CompletionSnapshot,
+  config = DEFAULT_ESTIMATOR_CONFIG,
+): CompletionEstimatePlan {
+  const job = createCompletionProjectionJob(snapshot, config);
+  job.stepBatch(Infinity);
+  return job.finalize();
+}
+
+describe("current-save supplies", () => {
+  const logs = "melvorD:Normal_Logs";
+  const coal = "melvorD:Coal_Ore";
+  const ore = "melvorD:Copper_Ore";
+
+  function activity(id: string, overrides: Partial<CurrentMethod> = {}): CurrentMethod {
+    return {
+      id, name: id, hours: 1, lane: "active", setup: [], leadSkillIds: [],
+      xp: {}, inputs: {}, outputs: {}, gp: 0, gpCost: 0, idleSafe: true,
+      ...overrides,
+    };
+  }
+
+  it("adds newly unlocked methods without resampling an unaffected skill", () => {
+    const snapshot = makeBaseSnapshot();
+    const job = createCurrentMethodsJob(snapshot, DEFAULT_ESTIMATOR_CONFIG);
+    expect(job.stepBatch(0)).toBe(false);
+    expect(job.stepBatch(Infinity)).toBe(true);
+    const woodcutting = "melvorD:Woodcutting";
+    const firemaking = "melvorD:Firemaking";
+    const original = job.methods.forSkill(firemaking)[0];
+    expect(original?.name).toBeTruthy();
+    expect(job.methods.forSkill(woodcutting).some((method) => method.outputs["melvorD:Redwood_Logs"])).toBe(false);
+    const higher = {
+      ...snapshot,
+      skills: { ...snapshot.skills, [woodcutting]: { ...snapshot.skills[woodcutting]!, level: 90 } },
+    };
+    const next = createCurrentMethodsJob(higher, DEFAULT_ESTIMATOR_CONFIG, {
+      previous: job.methods, skills: new Set([woodcutting]), combat: false,
+    });
+    expect(next.stepBatch(Infinity)).toBe(true);
+    expect(next.methods.forSkill(woodcutting).some((method) => method.outputs["melvorD:Redwood_Logs"])).toBe(true);
+    expect(next.methods.forSkill(firemaking)[0]).toBe(original);
+  });
+
+  it("rejects a cyclic source while retaining the valid supplier and its actual input chain", () => {
+    const furnace = activity("furnace", { inputs: { [logs]: 1 }, outputs: { [coal]: 1 } });
+    const cycle = activity("cycle", { inputs: { [coal]: 1 }, outputs: { [logs]: 1 } });
+    const forest = activity("forest", { outputs: { [logs]: 2 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [cycle, furnace, forest]);
+    const [plan] = finishSupplySearch(methods.solve(furnace));
+    expect(plan?.steps.map(({ method, batches }) => [method.id, batches])).toEqual([
+      ["forest", 0.5],
+      ["furnace", 1],
+    ]);
+    expect(plan?.stock).toEqual({ [coal]: 1 });
+  });
+
+  it("preserves the time-versus-GP frontier and credits shared replacement output just once", () => {
+    const producer = activity("producer", { inputs: { [logs]: 1, [ore]: 1 }, gp: 1100 });
+    const fast = activity("fast", { hours: 0.5, gpCost: 100, outputs: { [logs]: 1, [ore]: 1 } });
+    const free = activity("free", { hours: 1, outputs: { [logs]: 1, [ore]: 1 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [producer, fast, free]);
+    const frontier = finishSupplySearch(methods.solve(producer));
+    expect(frontier.map((plan) => [plan.activeHours, plan.gp - plan.gpCost, plan.steps.length])).toEqual([
+      [1.5, 1000, 2],
+      [2, 1100, 2],
+    ]);
+    expect(frontier.map((plan) => plan.stock)).toEqual([{}, {}]);
+  });
+
+  it.each([
+    { opening: "acyclic", cyclic: false },
+    { opening: "cyclic", cyclic: true },
+  ])("keeps ordered cash, sale, reserve and XP alternatives with a $opening opening graph", ({ cyclic }) => {
+    const woodcutting = "melvorD:Woodcutting";
+    const gem = "melvorD:Topaz";
+    const snapshot = makeBaseSnapshot();
+    snapshot.items[ore] = makeAdviceItem(ore, { sellsForGp: 2 });
+    snapshot.items[gem] = makeAdviceItem(gem, { sellsForGp: 4 });
+    const outputs = { [logs]: 1 };
+    const consumer = activity("consumer", { inputs: { [logs]: 2 }, gpCost: 1 });
+    const methods = indexCurrentMethods(snapshot, [
+      // The disconnected cycle exercises opening-price fallback without affecting ordered plans.
+      ...(cyclic ? [
+        activity("open-a", {
+          sourceKind: "chest", sourceId: "melvorD:ChestA", hours: 0, outputs: { "melvorD:ChestB": 1 },
+        }),
+        activity("open-b", {
+          sourceKind: "chest", sourceId: "melvorD:ChestB", hours: 0, outputs: { "melvorD:ChestA": 1 },
+        }),
+      ] : []),
+      // The byproducts both sell for 4 GP; the earlier method ID wins, not the first indexed supplier.
+      activity("z-tied", { outputs: { ...outputs, [gem]: 1 }, gp: 5 }),
+      activity("a-tied", { outputs: { ...outputs, [ore]: 2 }, gp: 5 }),
+      activity("more-cash", { outputs, hours: 2, gp: 9 }),
+      activity("more-sale-value", { outputs: { ...outputs, [gem]: 2 }, hours: 2, gp: 3 }),
+      // These out-earn more-sale-value in cash so stock and XP rejections reach the cash partition.
+      activity("reserves-coal", { outputs: { ...outputs, [coal]: 1 }, hours: 3, gp: 4 }),
+      activity("trains", { outputs, hours: 4, gp: 4, xp: { [woodcutting]: 25 } }),
+    ]);
+    const options = { stock: { [logs]: 1 }, discrete: true };
+    const tradeoffs = [
+      [[["a-tied", 1], ["consumer", 1]], 2, { [ore]: 2 }, 4, {}],
+      [[["more-cash", 1], ["consumer", 1]], 3, {}, 8, {}],
+      [[["more-sale-value", 1], ["consumer", 1]], 3, { [gem]: 2 }, 2, {}],
+    ];
+
+    const unreserved = finishSupplySearch(methods.solve(consumer, options));
+    expect(finishSupplySearch(methods.solve(consumer, { ...options, cashFirstForecast: true }))).toEqual(unreserved);
+    expect(unreserved.map((plan) => [
+      plan.steps.map(({ method, batches }) => [method.id, batches]),
+      plan.activeHours,
+      plan.stock,
+      plan.gp - plan.gpCost,
+      plan.xp,
+    ])).toEqual(tradeoffs);
+    const reservedOptions = { ...options, reserve: new Set([coal]), goals: new Set([woodcutting]) };
+    const baseline = finishSupplySearch(methods.solve(consumer, reservedOptions));
+    const forecast = finishSupplySearch(methods.solve(consumer, {
+      ...reservedOptions,
+      cashFirstForecast: true,
+    }));
+    expect(forecast).toEqual(baseline);
+
+    expect(baseline.map((plan) => [
+      plan.steps.map(({ method, batches }) => [method.id, batches]),
+      plan.activeHours,
+      plan.stock,
+      plan.gp - plan.gpCost,
+      plan.xp,
+    ])).toEqual([
+      ...tradeoffs,
+      [[["reserves-coal", 1], ["consumer", 1]], 4, { [coal]: 1 }, 3, {}],
+      [[["trains", 1], ["consumer", 1]], 5, {}, 3, { [woodcutting]: 25 }],
+    ]);
+  });
+
+  it("prefers more zero-sale stock on an otherwise exact tie only when reserved", () => {
+    const woodcutting = "melvorD:Woodcutting";
+    const reserveItem = "melvorD:Yew_Logs";
+    const snapshot = makeBaseSnapshot();
+    snapshot.items[reserveItem] = makeAdviceItem(reserveItem, { sellsForGp: 0 });
+    const consumer = activity("consumer", { inputs: { [logs]: 1 }, gpCost: 1 });
+    const methods = indexCurrentMethods(snapshot, [
+      activity("a-source", {
+        outputs: { [logs]: 1, [reserveItem]: 1 }, gp: 5, xp: { [woodcutting]: 25 },
+      }),
+      activity("z-source", {
+        outputs: { [logs]: 1, [reserveItem]: 2 }, gp: 5, xp: { [woodcutting]: 25 },
+      }),
+    ]);
+    const options = { discrete: true, goals: new Set([woodcutting]) };
+    const reserved = finishSupplySearch(methods.solve(consumer, { ...options, reserve: new Set([reserveItem]) }));
+    const unreserved = finishSupplySearch(methods.solve(consumer, options));
+
+    expect(reserved).toHaveLength(1);
+    expect(reserved[0]!.steps.map(({ method, batches }) => [method.id, batches]))
+      .toEqual([["z-source", 1], ["consumer", 1]]);
+    expect(reserved[0]!.stock).toEqual({ [reserveItem]: 2 });
+    expect({
+      activeHours: reserved[0]!.activeHours,
+      netGp: reserved[0]!.gp - reserved[0]!.gpCost,
+      xp: reserved[0]!.xp,
+    }).toEqual({ activeHours: 2, netGp: 4, xp: { [woodcutting]: 25 } });
+
+    expect(unreserved).toHaveLength(1);
+    expect(unreserved[0]!.steps.map(({ method, batches }) => [method.id, batches]))
+      .toEqual([["a-source", 1], ["consumer", 1]]);
+    expect(unreserved[0]!.stock).toEqual({ [reserveItem]: 1 });
+    expect({
+      activeHours: unreserved[0]!.activeHours,
+      netGp: unreserved[0]!.gp - unreserved[0]!.gpCost,
+      xp: unreserved[0]!.xp,
+    }).toEqual({ activeHours: 2, netGp: 4, xp: { [woodcutting]: 25 } });
+  });
+
+  it("keeps stocked supply alternatives in insertion order after pruning a wide frontier", () => {
+    const outputs = { [logs]: 1 };
+    const consumer = activity("consumer", { inputs: { [logs]: 2, [ore]: 1 }, gpCost: 2 });
+    const tradeoffs = Array.from({ length: 240 }, (_, i) => 240 - i);
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [
+      // Higher payouts take longer, so the entire descending ladder survives the initial offers.
+      ...tradeoffs.map((hours) => activity(`source-${hours}`, { outputs, hours, gp: hours })),
+      // Replace every source from 120 through 210 hours, then settle ties by method ID.
+      activity("z-replacement", { outputs, hours: 120, gp: 210 }),
+      activity("a-replacement", { outputs, hours: 120, gp: 210 }),
+      activity("b-replacement", { outputs, hours: 120, gp: 210 }),
+      // This faster source replaces the cheapest rung and rejects the next offer.
+      activity("quick", { outputs, hours: 0.5, gp: 1 }),
+      activity("later-quick", { outputs, hours: 0.75, gp: 1 }),
+      activity("slower-for-same-cash", { outputs, hours: 300, gp: 240 }),
+    ]);
+    const result = finishSupplySearch(methods.solve(consumer, {
+      stock: { [logs]: 1, [ore]: 3 }, discrete: true,
+    }));
+    const expected = (id: string, activeHours: number, gp: number, startingGp = 0) => ({
+      steps: [[id, 1], ["consumer", 1]],
+      activeHours,
+      gp,
+      gpCost: 2,
+      startingGp,
+      stock: { [ore]: 2 },
+    });
+
+    expect(result.map(({ steps, activeHours, gp, gpCost, startingGp, stock }) => ({
+      steps: steps.map(({ method, batches }) => [method.id, batches]),
+      activeHours, gp, gpCost, startingGp, stock,
+    }))).toEqual([
+      ...tradeoffs.filter((hours) => hours > 210 || (hours >= 2 && hours < 120))
+        .map((hours) => expected(`source-${hours}`, hours + 1, hours)),
+      expected("a-replacement", 121, 210),
+      expected("quick", 1.5, 1, 1),
+    ]);
+  });
+
+  it("requires a full first batch without charging the same preserved units twice", () => {
+    const oven = activity("oven", { inputs: { [ore]: 1 }, firstBatchInputs: { [ore]: 10 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [oven]);
+    expect(finishSupplySearch(methods.solve(oven, { stock: { [ore]: 9 }, discrete: true }))).toEqual([]);
+    const stock = { [ore]: 10 };
+    const [plan] = finishSupplySearch(methods.solve(oven, { stock, discrete: true }));
+    expect(plan?.stock).toEqual({ [ore]: 9 });
+    expect(stock).toEqual({ [ore]: 10 });
+  });
+
+  it("reuses a supplied byproduct and preserves inventory outside the dependency graph", () => {
+    const reserve = "melvorD:Unrelated";
+    const gather = activity("gather", { outputs: { [logs]: 1, [ore]: 2 } });
+    const refine = activity("refine", { inputs: { [ore]: 1 }, outputs: { [coal]: 1 } });
+    const consumer = activity("consumer", { inputs: { [logs]: 1, [coal]: 1 }, outputs: { [reserve]: 1 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [consumer, refine, gather]);
+    const inputStock = { [reserve]: 80 };
+    const [plan] = finishSupplySearch(methods.solve(consumer, { stock: inputStock, discrete: true }));
+    expect(plan?.steps.map(({ method }) => method.id)).toEqual(["gather", "refine", "consumer"]);
+    expect(plan?.stock).toEqual({ [ore]: 1, [reserve]: 81 });
+    expect(inputStock).toEqual({ [reserve]: 80 });
+  });
+
+  it("keeps a byproduct needed by a later supplier even when it cannot be sold", () => {
+    const logger = activity("logger", { outputs: { [logs]: 1 } });
+    const gather = activity("gather", { hours: 2, outputs: { [logs]: 1, [ore]: 2 } });
+    const refine = activity("refine", { inputs: { [ore]: 2 }, outputs: { [coal]: 1 } });
+    const consumer = activity("consumer", { inputs: { [logs]: 1, [coal]: 1 }, gp: 1000 });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [logger, gather, refine]);
+    const [plan] = finishSupplySearch(methods.solve(consumer, { economy: true }));
+    expect(plan?.batchHours).toBe(4);
+    expect(plan?.steps.map(({ method }) => method.id)).toEqual(["gather", "refine", "consumer"]);
+  });
+
+  it("uses shared output up to its next useful breakpoint regardless of input order", () => {
+    const logger = activity("logger", { outputs: { [logs]: 1 } });
+    const gather = activity("gather", { hours: 2, outputs: { [logs]: 1, [ore]: 2 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [logger, gather]);
+    for (const inputs of [{ [logs]: 2, [ore]: 2 }, { [ore]: 2, [logs]: 2 }]) {
+      const consumer = activity("consumer", { inputs, gp: 1000 });
+      const [plan] = finishSupplySearch(methods.solve(consumer, { economy: true }));
+      expect(plan?.batchHours).toBe(4);
+      expect(plan?.steps.filter(({ method }) => method.id !== "consumer").map(({ batches }) => batches)).toEqual([1, 1]);
+    }
+  });
+
+  it("keeps ordered plans on the economy frontier and preserves distinct stock and XP benefits", () => {
+    const woodcutting = "melvorD:Woodcutting";
+    const outputs = { [logs]: 1 };
+    const candidates = [
+      activity("fast", { outputs, gp: 1 }),
+      activity("profitable", { outputs, hours: 3, gp: 9 }),
+      activity("below-hull", { outputs, hours: 2, gp: 2 }),
+      activity("dominated", { outputs, hours: 4 }),
+      activity("reserves-ore", { outputs: { ...outputs, [ore]: 1 }, hours: 4 }),
+      activity("trains", { outputs, hours: 4, xp: { [woodcutting]: 1 } }),
+    ];
+    const snapshot = makeBaseSnapshot();
+    const consumer = activity("consumer", { inputs: { [logs]: 1 } });
+    const options = { discrete: true, economy: true, reserve: new Set([ore]), goals: new Set([woodcutting]) };
+    const plans = finishSupplySearch(indexCurrentMethods(snapshot, candidates).solve(consumer, options));
+    expect(plans.map(({ steps }) => steps[0]!.method.id)).toEqual(["fast", "profitable", "reserves-ore", "trains"]);
+  });
+
+  it("can use preserved first-batch stock across preparation actions without locking it", () => {
+    const logger = activity("logger", { inputs: { [ore]: 1 }, firstBatchInputs: { [ore]: 10 }, outputs: { [logs]: 1 } });
+    const farm = activity("farm", { firstBatchInputs: { [ore]: 10 }, outputs: { [coal]: 1 } });
+    const consumer = activity("consumer", {
+      inputs: { [ore]: 1, [logs]: 1, [coal]: 1 },
+      firstBatchInputs: { [ore]: 10 },
+    });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [logger, farm]);
+    const [plan] = finishSupplySearch(methods.solve(consumer, { stock: { [ore]: 11 }, discrete: true }));
+    expect(plan?.steps.map(({ method }) => method.id)).toEqual(["logger", "farm", "consumer"]);
+    expect(plan?.stock).toEqual({ [ore]: 9 });
+    expect(finishSupplySearch(methods.solve(consumer, { stock: { [ore]: 10 }, discrete: true }))).toEqual([]);
+  });
+
+  it("replaces net steady-state inputs without letting an unseeded loop start itself", () => {
+    const coins = "melvorD:SlayerCoins";
+    const extended = activity("extended", { inputs: { [coins]: 10 }, outputs: { [coins]: 20 } });
+    const bootstrap = activity("bootstrap", { hours: 10, outputs: { [coins]: 10 } });
+    const consumer = activity("consumer", { inputs: { [coins]: 10 }, gp: 1000 });
+    const unseeded = indexCurrentMethods(makeBaseSnapshot({ slayerCoins: 0 }), [extended]);
+    expect(finishSupplySearch(unseeded.solve(consumer, { economy: true }))).toEqual([]);
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [extended, bootstrap]);
+    const [plan] = finishSupplySearch(methods.solve(consumer, { economy: true }));
+    expect(plan?.batchHours).toBe(2);
+    expect(plan?.steps.map(({ method }) => method.id)).toEqual(["extended", "consumer"]);
+    expect(plan?.stock).toEqual({});
+    const [fromStock] = finishSupplySearch(unseeded.solve(extended, {
+      stock: { [coins]: 10 }, discrete: true, batches: 3,
+    }));
+    expect(fromStock?.steps.map(({ batches }) => batches)).toEqual([3]);
+    expect(fromStock?.stock).toEqual({ [coins]: 40 });
+  });
+
+  it("keeps primary activities in cycles but sources their inputs independently", () => {
+    const sourceLogs = activity("source-logs", { hours: 10, outputs: { [logs]: 1 } });
+    const sourceCoal = activity("source-coal", { hours: 2, outputs: { [coal]: 1 } });
+    const sourceOre = activity("source-ore", { hours: 0.25, outputs: { [ore]: 1 } });
+    const logsFromCoal = activity("logs-from-coal", { inputs: { [coal]: 1 }, outputs: { [logs]: 1 } });
+    const coalFromOre = activity("coal-from-ore", { hours: 0.25, inputs: { [ore]: 1 }, outputs: { [coal]: 1 } });
+    const oreFromLogs = activity("ore-from-logs", { hours: 0.25, inputs: { [logs]: 1 }, outputs: { [ore]: 1 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [
+      sourceLogs, sourceCoal, sourceOre, logsFromCoal, coalFromOre, oreFromLogs,
+    ]);
+    const orderLogs = activity("order-logs", { inputs: { [logs]: 1 }, gp: 1000 });
+    const [logsPlan] = finishSupplySearch(methods.solve(orderLogs, { economy: true }));
+    expect(logsPlan?.steps.map(({ method }) => method.id)).toEqual(["source-logs", "order-logs"]);
+    const [logsFromCoalPlan] = finishSupplySearch(methods.solve(logsFromCoal, { economy: true }));
+    const [coalFromOrePlan] = finishSupplySearch(methods.solve(coalFromOre, { economy: true }));
+    expect(logsFromCoalPlan?.steps.map(({ method }) => method.id)).toEqual(["source-coal", "logs-from-coal"]);
+    expect(coalFromOrePlan?.steps.map(({ method }) => method.id)).toEqual(["source-ore", "coal-from-ore"]);
+  });
+
+  it("keeps a grounded cyclic anchor source when a faster cyclic producer depends on the cycle", () => {
+    const raw = "melvorF:Raw_Anchor_Fish";
+    const fish = "melvorF:Anchor_Fish";
+    const familiar = "melvorF:Anchor_Familiar";
+    const gather = activity("gather-anchor", { hours: 2, outputs: { [raw]: 1 } });
+    const cook = activity("cook-anchor", { hours: 3, inputs: { [raw]: 1 }, outputs: { [fish]: 1 } });
+    const summon = activity("summon-anchor", { hours: 1, inputs: { [fish]: 1 }, outputs: { [familiar]: 1 } });
+    const boosted = activity("boosted-anchor", {
+      hours: 0.5, inputs: { [familiar]: 1 }, outputs: { [fish]: 0.5, [raw]: 0.5 },
+    });
+    const consumer = activity("consume-anchor", { inputs: { [fish]: 1 }, gp: 1000 });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [gather, cook, summon, boosted]);
+    const [plan] = finishSupplySearch(methods.solve(consumer, { economy: true }));
+    expect(plan?.steps.map(({ method }) => method.id)).toEqual(["gather-anchor", "cook-anchor", "consume-anchor"]);
+  });
+
+  it("retains a joint output through a cyclic supply chain when the parent reserves it", () => {
+    const beef = "melvorF:Joint_Beef";
+    const leather = "melvorF:Joint_Leather";
+    const potion = "melvorF:Joint_Potion";
+    const cow = activity("cow-joint", { hours: 10, outputs: { [leather]: 1, [beef]: 1 } });
+    const leatherOnly = activity("a-leather-only", { hours: 9, outputs: { [leather]: 1 } });
+    const beefOnly = activity("beef-only", { hours: 9, outputs: { [beef]: 1 } });
+    const brew = activity("brew-potion", { hours: 1, inputs: { [leather]: 1 }, outputs: { [potion]: 1 } });
+    const recycle = activity("recycle-leather", {
+      hours: 0.1, inputs: { [potion]: 1 }, outputs: { [leather]: 1 },
+    });
+    const meal = activity("joint-meal", {
+      hours: 1, inputs: { [potion]: 1, [beef]: 1 }, gp: 1000,
+    });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [
+      cow, leatherOnly, beefOnly, brew, recycle, meal,
+    ]);
+    const plans = finishSupplySearch(methods.solve(meal, { economy: true }));
+    const best = [...plans].sort((a, b) => a.batchHours - b.batchHours)[0];
+    expect(best?.steps.map(({ method }) => method.id)).toEqual(["cow-joint", "brew-potion", "joint-meal"]);
+  });
+
+  it("allows saved stock to start a self-replenishing method without liquidating it", () => {
+    const seed = "melvorD:Starter_Seed";
+    const snapshot = makeBaseSnapshot();
+    snapshot.items[seed] = {
+      id: seed, name: "Starter seed", bankQty: 2, discovered: true, equipped: false,
+      type: "", category: "", sellsForGp: 10_000, sources: [],
+    };
+    const harvest = activity("harvest", { lane: "passive", firstBatchInputs: { [seed]: 2 }, outputs: { [ore]: 1 } });
+    const [plan] = finishSupplySearch(indexCurrentMethods(snapshot, [harvest]).solve(harvest, { economy: true }));
+    expect(plan?.stock).toEqual({ [ore]: 1 });
+    const short = { ...snapshot, items: { ...snapshot.items, [seed]: { ...snapshot.items[seed]!, bankQty: 1 } } };
+    expect(finishSupplySearch(indexCurrentMethods(short, [harvest]).solve(harvest, { economy: true }))).toEqual([]);
+  });
+
+  it("retains a slower supplier when the route can use its incidental XP", () => {
+    const skill = "melvorD:Woodcutting";
+    const consumer = activity("consumer", { inputs: { [logs]: 1 } });
+    const fast = activity("fast", { outputs: { [logs]: 1 } });
+    const trainer = activity("trainer", { hours: 2, xp: { [skill]: 25 }, outputs: { [logs]: 1 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [consumer, fast, trainer]);
+    expect(finishSupplySearch(methods.solve(consumer)).map((plan) => plan.activeHours)).toEqual([2]);
+    expect(finishSupplySearch(methods.solve(consumer, { goals: new Set([skill]) })).map((plan) => [
+      plan.activeHours,
+      plan.xp[skill] ?? 0,
+    ])).toEqual([[2, 0], [3, 25]]);
+  });
+
+  it("does not use a locked or limited shop purchase as a recurring supplier", () => {
+    const itemId = "melvorD:Iron_Ore";
+    const unlimited = "melvorD:Unlimited";
+    const snapshot = makeBaseSnapshot();
+    snapshot.items[itemId] = {
+      id: itemId, name: "Iron Ore", bankQty: 1000, discovered: true, equipped: false,
+      type: "", category: "", sellsForGp: 1,
+      sources: [
+        { kind: "shop", sourceId: unlimited, sourceName: "Unlimited", quantity: 1, probability: 1, gpCost: 5 },
+        { kind: "shop", sourceId: "melvorD:Locked", sourceName: "Locked", quantity: 1, probability: 1, gpCost: 1, requiresTownshipTasks: 99 },
+        { kind: "shop", sourceId: "melvorD:Limited", sourceName: "Limited", quantity: 1, probability: 1, gpCost: 2 },
+      ],
+    };
+    snapshot.shopCatalog = [{
+      id: "melvorD:Limited", name: "Limited", gpCost: 2, scCost: 0,
+      itemCosts: [], containsItemIds: [itemId], modifiers: [], buyLimit: 1,
+    }];
+    const consumer = activity("consumer", { inputs: { [itemId]: 1 } });
+    const methods = indexCurrentMethods(snapshot, [consumer]);
+    const [plan] = finishSupplySearch(methods.solve(consumer));
+    expect(plan?.steps[0]?.method.sourceId).toBe(unlimited);
+    expect(plan?.gpCost).toBe(5);
+  });
+
+  it("requires renewable Slayer Coins to price an item that costs Slayer Coins", () => {
+    const sc = "melvorD:SlayerCoins";
+    const bolt = "melvorD:Shop_Bolt";
+    const snapshot = makeBaseSnapshot({ slayerCoins: 2000 });
+    snapshot.items[bolt] = {
+      id: bolt, name: "Shop bolt", bankQty: 0, discovered: false, equipped: false,
+      type: "", category: "", sellsForGp: 3,
+      sources: [{
+        kind: "shop", sourceId: "melvorD:Buy_Shop_Bolt", sourceName: "Buy shop bolt",
+        quantity: 1, probability: 1, slayerCoinCost: 10,
+      }],
+    };
+    const consumer = activity("consumer", { inputs: { [bolt]: 1 }, gp: 100 });
+    const task = activity("task", { outputs: { [sc]: 20 } });
+    expect(finishSupplySearch(indexCurrentMethods(snapshot, []).solve(consumer))).toEqual([]);
+    const methods = indexCurrentMethods(snapshot, [task]);
+    const [plan] = finishSupplySearch(methods.solve(consumer));
+    expect(plan?.steps.map(({ method, batches }) => [method.sourceKind ?? method.id, batches])).toEqual([
+      ["task", 0.5], ["shop", 1], ["consumer", 1],
+    ]);
+    expect(plan?.stock).toEqual({});
+  });
+
+  it("can sell a chest or its expected contents, but not both", () => {
+    const chest = "melvorD:Chest";
+    const snapshot = makeBaseSnapshot();
+    snapshot.items[chest] = {
+      id: chest, name: "Chest", bankQty: 0, discovered: false, equipped: false,
+      type: "Openable", category: "", sellsForGp: 10, sources: [],
+    };
+    snapshot.items[ore] = {
+      id: ore, name: "Ore", bankQty: 0, discovered: false, equipped: false,
+      type: "", category: "", sellsForGp: 20,
+      sources: [{ kind: "chest", sourceId: chest, sourceName: "Open Chest", probability: 0.5, quantity: 2 }],
+    };
+    const source = activity("source", { outputs: { [chest]: 1 } });
+    const consumer = activity("consumer", { inputs: { [ore]: 1 } });
+    const methods = indexCurrentMethods(snapshot, [source, consumer]);
+    expect(methods.saleValue({ [chest]: 1 })).toBe(20);
+    const [plan] = finishSupplySearch(methods.solve(consumer));
+    expect(plan?.steps.map(({ method }) => method.name)).toEqual(["source", "Open Chest", "consumer"]);
+    expect(plan?.stock).toEqual({});
+  });
+
+  it("does not promote an unsafe supplier into an idle-safe route", () => {
+    const oven = activity("oven", { inputs: { [ore]: 1 } });
+    const dungeon = activity("dungeon", { outputs: { [ore]: 1 }, idleSafe: false });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [oven, dungeon]);
+    expect(finishSupplySearch(methods.solve(oven))).toEqual([]);
+    const [plan] = finishSupplySearch(methods.solve(oven, { manual: true }));
+    expect(plan?.idleSafe).toBe(false);
+    expect(plan?.steps[0]?.method.id).toBe("dungeon");
+  });
+});
+
 describe("bestMultiTreeXpPerHour", () => {
   it("anchors the slowest cycle instead of rate-sorting trees", () => {
     const trees = [
@@ -409,7 +1093,7 @@ describe("planner", () => {
 
   it("prices a below-99 combat style skillcape from its combat-gated arrival hours", () => {
     const snap = makeBaseSnapshot();
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const attackCape = all.find((r) => r?.id === "attack-99-cape");
     expect(attackCape).toBeDefined();
@@ -442,7 +1126,7 @@ describe("planner", () => {
   });
 
   it("computes remaining hours, RNG range, and both long-term + ROI unlock hints", () => {
-    const plan = buildCompletionEstimatePlan(makeBaseSnapshot(), DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(makeBaseSnapshot(), DEFAULT_ESTIMATOR_CONFIG);
 
     expect(plan.isComplete).toBe(false);
     expect(plan.totalExpectedHours).toBeGreaterThan(20);
@@ -456,7 +1140,7 @@ describe("planner", () => {
 
   it("populates the five detail sets with rows reconciling against categories", () => {
     const snap = makeBaseSnapshot();
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = createCompletionProjectionJob(snap, DEFAULT_ESTIMATOR_CONFIG).initialPlan;
 
     expect(plan.combatXpDetail).toBeDefined();
     expect(Object.keys(plan.combatXpDetail!.bySkillHours).length).toBeGreaterThan(0);
@@ -504,39 +1188,61 @@ describe("planner", () => {
 
   it("scales total wall-clock estimate inversely with dailyUptimeHours", () => {
     const snap = makeBaseSnapshot();
-    const fullDay = buildCompletionEstimatePlan(snap, { ...DEFAULT_ESTIMATOR_CONFIG, dailyUptimeHours: 24 });
-    const halfDay = buildCompletionEstimatePlan(snap, { ...DEFAULT_ESTIMATOR_CONFIG, dailyUptimeHours: 12 });
+    const fullDay = createCompletionProjectionJob(snap, { ...DEFAULT_ESTIMATOR_CONFIG, dailyUptimeHours: 24 }).initialPlan;
+    const halfDay = createCompletionProjectionJob(snap, { ...DEFAULT_ESTIMATOR_CONFIG, dailyUptimeHours: 12 }).initialPlan;
 
     // Offline uptime doubles active wall-clock plus minor Farming offline check-in replant lag.
     expect(halfDay.totalExpectedHours).toBeGreaterThanOrEqual(fullDay.totalExpectedHours * 2);
     expect(halfDay.totalExpectedHours).toBeLessThan(fullDay.totalExpectedHours * 2.02);
   });
 
-  it("returns zero remaining hours when Base Game completion is 100%", () => {
-    const snap = makeBaseSnapshot({
-      gp: 250_000_000,
-      currentProgress: {
-        skillLevelsCurrent: 2376,
-        skillLevelsMax: 2376,
-        masteryCurrent: 55_044,
-        masteryMax: 55_044,
-        itemsCurrent: 1281,
-        itemsMax: 1281,
-        monstersCurrent: 161,
-        monstersMax: 161,
-        petsCurrent: 56,
-        petsMax: 56,
-        totalPercent: 100,
-      },
+  it("adds current-save advice without adding completion time at 100%", () => {
+    const snap = makeAdviceSnapshot(true);
+    const job = createCompletionPlanJob(snap, DEFAULT_ESTIMATOR_CONFIG);
+    expect(job.initialPlan).toMatchObject({
+      isComplete: true,
+      advicePending: true,
+      unlocksPending: false,
+      totalExpectedHours: 0,
     });
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
-    expect(plan.isComplete).toBe(true);
-    expect(plan.totalExpectedHours).toBe(0);
-    expect(plan.bestLongTermUnlock).toBeNull();
+    expect(job.initialPlan.gpComparison).toBeUndefined();
+    expect(job.initialPlan.skillcapes).toBeUndefined();
+    expect(job.initialPlan.petFarms).toBeUndefined();
+    let zeroSlices = 0;
+    while (!job.stepBatch(0)) {
+      zeroSlices += 1;
+      expect(zeroSlices).toBeLessThan(1_000);
+    }
+    expect(zeroSlices).toBeGreaterThan(0);
+
+    const plan = job.finalize();
+    expect(job.finalize()).toBe(plan);
+    expect(plan).toMatchObject({
+      isComplete: true,
+      advicePending: false,
+      unlocksPending: false,
+      totalExpectedHours: 0,
+      totalActiveHours: 0,
+      totalConcurrentWallHours: 0,
+      bestLongTermUnlock: null,
+      bestRoiUnlock: null,
+      runnerUpUnlocks: [],
+      categories: job.initialPlan.categories,
+    });
+    expect(plan.fidelityTier).toBeUndefined();
+    expect(plan.economySummary).toBeUndefined();
+    expect(plan.gpComparison?.active?.leadSkillIds).toEqual(["melvorD:Woodcutting"]);
+    expect(plan.skillcapes?.skills.find(({ skillId }) => skillId === "melvorD:Woodcutting")?.targets)
+      .toMatchObject([{ level: 99, reached: true }, { level: 120, reached: true }]);
+    expect(plan.petFarms).toEqual({});
+
+    const drained = createCompletionPlanJob(snap, DEFAULT_ESTIMATOR_CONFIG);
+    expect(drained.stepBatch(Infinity)).toBe(true);
+    expect(stablePlan({ ...drained.finalize(), computedAt: plan.computedAt })).toStrictEqual(stablePlan(plan));
   });
 
   it("returns sorted per-skill mastery plans with a concrete first action", () => {
-    const plan = buildCompletionEstimatePlan(makeBaseSnapshot(), DEFAULT_ESTIMATOR_CONFIG);
+    const plan = createCompletionProjectionJob(makeBaseSnapshot(), DEFAULT_ESTIMATOR_CONFIG).initialPlan;
     expect(plan.skillMasteryPlans.length).toBeGreaterThan(0);
     const totals = plan.skillMasteryPlans.map((p) => p.totalActiveHours + p.totalGatherHours + p.totalWallHours);
     expect([...totals].sort((a, b) => b - a)).toEqual(totals);
@@ -547,7 +1253,7 @@ describe("planner", () => {
   it("never offers Firemaking 10% pool globally since 10% is Firemaking-only", () => {
     const snap = makeBaseSnapshot();
     snap.skills["melvorD:Firemaking"]!.masteryPoolXp = 0;
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const ids = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks].map((r) => r?.id);
     expect(ids).not.toContain("firemaking-10-pool");
   });
@@ -555,7 +1261,7 @@ describe("planner", () => {
   it("only credits +5% global Mastery XP for the Firemaking 95% pool checkpoint", () => {
     const snap = makeBaseSnapshot();
     snap.skills["melvorD:Firemaking"]!.masteryPoolXp = 1_000_000;
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const pool95 = all.find((r) => r?.id === "firemaking-95-pool");
     if (pool95) {
@@ -642,7 +1348,7 @@ describe("planner", () => {
         },
       ],
     };
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const skillsHours = plan.categories.find((c) => c.key === "skills")!.remainingActiveHours;
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const maxCape = all.find((r) => r?.id === "max-skillcape");
@@ -693,7 +1399,7 @@ describe("planner", () => {
         ],
       },
     ];
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const banked = all.find((r) => r?.id === "astrology-spend-banked");
     expect(banked).toBeDefined();
@@ -823,7 +1529,7 @@ describe("planner", () => {
       sources: [],
     };
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const potionPrep = all.find((r) => r?.id === "prep-potion-secret-stardust");
     const astro = all.find((r) => r?.id === "astrology-mastery-max");
@@ -869,9 +1575,9 @@ describe("planner", () => {
       category: "Misc",
       sources: [],
     };
-    const planBoth = buildCompletionEstimatePlan(missingBoth, DEFAULT_ESTIMATOR_CONFIG);
-    const planOne = buildCompletionEstimatePlan(hasCirclet, DEFAULT_ESTIMATOR_CONFIG);
-    const getCrown = (p: ReturnType<typeof buildCompletionEstimatePlan>) =>
+    const planBoth = buildProjectionEstimate(missingBoth, DEFAULT_ESTIMATOR_CONFIG);
+    const planOne = buildProjectionEstimate(hasCirclet, DEFAULT_ESTIMATOR_CONFIG);
+    const getCrown = (p: CompletionEstimatePlan) =>
       [p.bestLongTermUnlock, p.bestRoiUnlock, ...p.runnerUpUnlocks].find((r) => r?.id === "crown-of-rhaelyx");
     const cBoth = getCrown(planBoth);
     const cOne = getCrown(planOne);
@@ -963,7 +1669,7 @@ describe("planner", () => {
       },
     ];
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const astro = all.find((r) => r?.id === "astrology-mastery-max");
     expect(astro).toBeDefined();
@@ -1117,7 +1823,7 @@ describe("planner", () => {
       },
     ];
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const banked = all.find((r) => r?.id === "astrology-spend-banked");
     const full = all.find((r) => r?.id === "astrology-mastery-max");
@@ -1254,7 +1960,7 @@ describe("planner", () => {
       },
     ];
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const banked = all.find((r) => r?.id === "astrology-spend-banked");
     expect(banked).toBeDefined();
@@ -1297,7 +2003,7 @@ describe("planner", () => {
       },
     ];
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const banked = all.find((r) => r?.id === "astrology-spend-banked");
     expect(banked).toBeUndefined();
@@ -1337,7 +2043,7 @@ describe("planner", () => {
     return snap;
   };
   const bankedPlan = (snap: CompletionSnapshot) => {
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     return all.find((r) => r?.id === "astrology-spend-banked");
   };
@@ -1562,7 +2268,7 @@ describe("planner", () => {
       sources: [{ kind: "skill", sourceId: "melvorD:Mining", sourceName: "Mining: Coal", probability: 1, quantity: 1 }],
     };
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const ids = all.map((r) => r?.id);
     expect(ids).not.toContain("crafting-99-cape");
@@ -1595,7 +2301,7 @@ describe("planner", () => {
     snap.pets = {};
     snap.shopPurchasedIds = ["melvorD:Multi_Tree"];
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const ids = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks].map((r) => r?.id);
     expect(ids).not.toContain("clue-chasers-insignia");
   });
@@ -1673,7 +2379,7 @@ describe("planner", () => {
       isGatekeeper: false,
     };
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const crown = all.find((r) => r?.id === "crown-of-rhaelyx");
     const cookPot = all.find((r) => r?.id === "prep-potion-cooking");
@@ -1689,7 +2395,7 @@ describe("planner", () => {
     // Equipping Pig + Devil skips recommending it on top of itself.
     const equippedSnap = structuredClone(snap);
     equippedSnap.activeSummoningSynergyKey = "melvorF:Devil|melvorF:Pig";
-    const planEquipped = buildCompletionEstimatePlan(equippedSnap, DEFAULT_ESTIMATOR_CONFIG);
+    const planEquipped = buildProjectionEstimate(equippedSnap, DEFAULT_ESTIMATOR_CONFIG);
     const equippedIds = [
       planEquipped.bestLongTermUnlock,
       planEquipped.bestRoiUnlock,
@@ -1698,25 +2404,85 @@ describe("planner", () => {
     expect(equippedIds).not.toContain("prep-syn-pig-devil");
   });
 
-  it("produces identical estimates when chunked via createCompletionPlanJob(0ms slices) vs buildCompletionEstimatePlan", () => {
-    const snap = makeBaseSnapshot();
-    const syncPlan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
-    const job = createCompletionPlanJob(snap, DEFAULT_ESTIMATOR_CONFIG);
-    expect(job.initialPlan.unlocksPending).toBe(true);
-    expect(job.initialPlan.totalExpectedHours).toBeCloseTo(syncPlan.totalExpectedHours, 6);
+  it("produces identical completion and current-save advice in chunked slices and synchronously", () => {
+    const snap = makeAdviceSnapshot();
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, simulationFidelity: "full" as const };
+    const syncPlan = buildCompletionEstimatePlan(snap, config);
+    const job = createCompletionPlanJob(snap, config);
+    const baseline = job.initialPlan;
+    expect(baseline).toMatchObject({ isComplete: false, unlocksPending: true, advicePending: true });
+    expect(baseline.gpComparison).toBeUndefined();
+    expect(baseline.skillcapes).toBeUndefined();
+    expect(baseline.petFarms).toBeUndefined();
+    expect(baseline.economySummary?.currentGpMethod).toBeUndefined();
 
+    // A zero-budget slice advances at least one boundary without draining the job.
+    expect(job.stepBatch(0)).toBe(false);
     let chunks = 0;
     while (!job.stepBatch(0)) {
       chunks += 1;
-      expect(chunks).toBeLessThan(500);
+      expect(chunks).toBeLessThan(200_000);
     }
+    expect(chunks).toBeGreaterThan(0);
+
     const chunkedPlan = job.finalize();
-    expect(chunkedPlan.unlocksPending).toBe(false);
-    expect(chunkedPlan.totalExpectedHours).toBeCloseTo(syncPlan.totalExpectedHours, 6);
-    expect(chunkedPlan.bestLongTermUnlock?.id).toBe(syncPlan.bestLongTermUnlock?.id);
-    expect(chunkedPlan.bestRoiUnlock?.id).toBe(syncPlan.bestRoiUnlock?.id);
-    expect(chunkedPlan.runnerUpUnlocks.map((u) => u.id)).toEqual(syncPlan.runnerUpUnlocks.map((u) => u.id));
-    expect(chunkedPlan.unlockRoadmap).toEqual(syncPlan.unlockRoadmap);
+    expect(job.finalize()).toBe(chunkedPlan);
+    expect(job.stepBatch(0)).toBe(true);
+    expect(stablePlan({ ...chunkedPlan, computedAt: syncPlan.computedAt })).toStrictEqual(stablePlan(syncPlan));
+    expect(chunkedPlan).toMatchObject({
+      unlocksPending: false,
+      advicePending: false,
+      totalExpectedHours: baseline.totalExpectedHours,
+      totalActiveHours: baseline.totalActiveHours,
+      totalConcurrentWallHours: baseline.totalConcurrentWallHours,
+    });
+    expect(chunkedPlan.categories).toStrictEqual(baseline.categories);
+    expect(chunkedPlan.rngRange).toStrictEqual(baseline.rngRange);
+    expect(chunkedPlan.combatSummary).toStrictEqual(baseline.combatSummary);
+    expect(chunkedPlan.skillMasteryPlans).toStrictEqual(baseline.skillMasteryPlans);
+    expect(chunkedPlan.petRows).toStrictEqual(baseline.petRows);
+
+    const active = chunkedPlan.gpComparison?.active;
+    expect(active?.leadSkillIds).toEqual(["melvorD:Woodcutting"]);
+    expect(active?.gpPerHour).toBeGreaterThan(0);
+    expect(chunkedPlan.economySummary).toStrictEqual({
+      ...baseline.economySummary,
+      currentGpMethod: { name: active!.name, gpPerHour: active!.gpPerHour, setup: active!.setup },
+    });
+    expect(chunkedPlan.skillcapes?.skills).toHaveLength(BASE_SKILLS.length);
+    expect(chunkedPlan.skillcapes?.skills.find(({ skillId }) => skillId === "melvorD:Firemaking")?.targets)
+      .toMatchObject([{ level: 99, reached: false }, { level: 120, reached: false }]);
+    expect(chunkedPlan.petFarms?.active).toMatchObject({
+      petId: "melvorD:Beavis",
+      petName: "Beavis",
+    });
+    expect(chunkedPlan.petFarms?.active?.expectedHours).toBeGreaterThan(0);
+  });
+
+  it("stops every advice phase at a zero budget and reports partial results", () => {
+    const job = createCompletionPlanJob(makeAdviceSnapshot(), { ...DEFAULT_ESTIMATOR_CONFIG, searchBudgetMs: 0 });
+    expect(job.stepBatch(Infinity)).toBe(true);
+    const plan = job.finalize();
+    expect(plan.searchTimings).toMatchObject({
+      gp: { stopped: true },
+      pets: { stopped: true },
+      routes: { stopped: true },
+      max: { stopped: true },
+    });
+    expect(plan.gpComparison?.searchStopped).toMatchObject({ evaluatedMethods: 0, totalMethods: expect.any(Number) });
+    expect(plan.petFarms?.searchStopped).toBe(true);
+    expect(plan.skillcapes?.skills).toHaveLength(BASE_SKILLS.length);
+    expect(plan.skillcapes?.skills.every((skill) => skill.summaryStopped && skill.targets.length === 0)).toBe(true);
+    expect(plan.skillcapes?.max.searchStopped).toBe("safe");
+  });
+
+  it("deepSearch before completion throws", () => {
+    const job = createCompletionPlanJob(makeAdviceSnapshot(), DEFAULT_ESTIMATOR_CONFIG);
+    expect(() => job.deepSearch("melvorD:Firemaking")).toThrow("Deep search is available after the estimate completes.");
+    job.stepBatch(Infinity);
+    const deep = job.deepSearch("melvorD:Firemaking");
+    expect(deep.stepBatch(Infinity)).toBe("done");
+    expect(deep.finalize()).toMatchObject({ skillId: "melvorD:Firemaking", deepSearch: "complete" });
   });
 
   it("models sequential unlockRoadmap, Township Skilling Outfits, Charge Stone, Agility swap, and combat/economy summaries", () => {
@@ -1777,7 +2543,7 @@ describe("planner", () => {
       sources: [],
     };
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const allRecs = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks].filter(Boolean);
     const ids = allRecs.map((r) => r!.id);
 
@@ -2209,7 +2975,7 @@ describe("planner", () => {
       sources: [],
     };
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     expect(all.find((r) => r?.id === "prep-potion-secret-stardust")).toBeUndefined();
     const astro = all.find((r) => r?.id === "astrology-mastery-max");
@@ -2240,7 +3006,7 @@ describe("planner", () => {
       category: "Mining",
       sources: [],
     };
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = createCompletionProjectionJob(snap, DEFAULT_ESTIMATOR_CONFIG).initialPlan;
     expect(plan.economySummary?.activeGpPerHour).toBeGreaterThan(0);
     expect(plan.economySummary?.bestGpMethodName.length).toBeGreaterThan(0);
   });
@@ -2351,7 +3117,7 @@ describe("planner", () => {
       },
     ];
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const ids = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks].map((r) => r?.id);
     expect(ids).toContain("agility-course-optimal");
     expect(ids).toContain("agility-pillar-skilling");
@@ -2448,8 +3214,8 @@ describe("planner", () => {
       },
     ];
 
-    const roiPlan = buildCompletionEstimatePlan(snap, { ...DEFAULT_ESTIMATOR_CONFIG, roadmapOrder: "roi" });
-    const netPlan = buildCompletionEstimatePlan(snap, { ...DEFAULT_ESTIMATOR_CONFIG, roadmapOrder: "netTimeSaved" });
+    const roiPlan = buildProjectionEstimate(snap, { ...DEFAULT_ESTIMATOR_CONFIG, roadmapOrder: "roi" });
+    const netPlan = buildProjectionEstimate(snap, { ...DEFAULT_ESTIMATOR_CONFIG, roadmapOrder: "netTimeSaved" });
     const allIds = [roiPlan.bestLongTermUnlock, roiPlan.bestRoiUnlock, ...roiPlan.runnerUpUnlocks].map((r) => r?.id);
 
     expect(allIds).toContain("shop-dragon-axe");
@@ -2464,8 +3230,8 @@ describe("planner", () => {
     expect((netPlan.unlockRoadmap ?? []).length).toBeGreaterThan(0);
 
     // Simulation Fidelity modes report their active tier cleanly.
-    const fullPlan = buildCompletionEstimatePlan(snap, { ...DEFAULT_ESTIMATOR_CONFIG, simulationFidelity: "full" });
-    const fastPlan = buildCompletionEstimatePlan(snap, { ...DEFAULT_ESTIMATOR_CONFIG, simulationFidelity: "fast" });
+    const fullPlan = buildProjectionEstimate(snap, { ...DEFAULT_ESTIMATOR_CONFIG, simulationFidelity: "full" });
+    const fastPlan = buildProjectionEstimate(snap, { ...DEFAULT_ESTIMATOR_CONFIG, simulationFidelity: "fast" });
     expect(fullPlan.fidelityTier).toBe("full");
     expect(fastPlan.fidelityTier).toBe("fast");
     expect((fastPlan.unlockRoadmap ?? []).length).toBeLessThanOrEqual(4);
@@ -2537,7 +3303,7 @@ describe("planner", () => {
       },
     ];
 
-    const plan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const plan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const all = [plan.bestLongTermUnlock, plan.bestRoiUnlock, ...plan.runnerUpUnlocks];
     const banked = all.find((r) => r?.id === "astrology-spend-banked");
     expect(banked).toBeDefined();
@@ -2630,7 +3396,7 @@ describe("planner", () => {
     };
 
     // 1. Owned in bank (4 copies) -> must NOT be recommended.
-    const ownedPlan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const ownedPlan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const ownedIds = [ownedPlan.bestLongTermUnlock, ownedPlan.bestRoiUnlock, ...ownedPlan.runnerUpUnlocks].map(
       (r) => r?.id
     );
@@ -2653,7 +3419,7 @@ describe("planner", () => {
       modifiers: [{ modifierId: "melvorD:skillInterval", value: -15, skillId: "melvorD:Woodcutting" }],
     };
     snap.gp = 5_000_000;
-    const discardedPlan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const discardedPlan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const discardedIds = [
       discardedPlan.bestLongTermUnlock,
       discardedPlan.bestRoiUnlock,
@@ -2673,7 +3439,7 @@ describe("planner", () => {
     snap.skills["melvorD:Thieving"]!.xp = 13_500_000;
     snap.skills["melvorD:Thieving"]!.masteryActions[0]!.masteryLevel = 99;
     snap.skills["melvorD:Thieving"]!.masteryActions[0]!.masteryXp = 13_500_000;
-    const noGlobalDblPlan = buildCompletionEstimatePlan(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const noGlobalDblPlan = buildProjectionEstimate(snap, DEFAULT_ESTIMATOR_CONFIG);
     const noGlobalIds = [
       noGlobalDblPlan.bestLongTermUnlock,
       noGlobalDblPlan.bestRoiUnlock,
@@ -2865,5 +3631,249 @@ describe("markGapHoursFor", () => {
     // fraction ≈ 9.77e-6, below the 1e-5 floor, so the floor applies (100,000 actions).
     const ctx = makeMarkCtx({ markCount: 0, isCombat: false, intervalMs: 2000 });
     expect(markGapHoursFor(ctx, "melvorD:Pig", 31, 32)).toBeCloseTo(100_000 * U, 9);
+  });
+});
+
+describe("routed unlock definitions", () => {
+  it("builds structured unlock metadata without completion evaluation or baseline hours", () => {
+    const snap = makeBaseSnapshot();
+    const job = createRoutedUnlockJob(snap, DEFAULT_ESTIMATOR_CONFIG);
+    expect(job.stepBatch(0)).toBe(false);
+    const routed = job.finalize();
+    expect(routed.length).toBeGreaterThan(0);
+    expect(buildRoutedUnlocks(snap, DEFAULT_ESTIMATOR_CONFIG).map((entry) => entry.id)).toEqual(
+      routed.map((entry) => entry.id),
+    );
+
+    const cape = routed.find((entry) => entry.id === "woodcutting-99-cape");
+    expect(cape).toBeDefined();
+    expect(cape!.setup).toEqual(["Woodcutting Skillcape"]);
+    expect(cape!.conflictGroup).toBe("woodcutting-99-cape");
+    expect(cape!.prerequisites).toContainEqual({
+      kind: "level",
+      skillId: "melvorD:Woodcutting",
+      level: 99,
+    });
+    expect(cape!.prerequisites).toContainEqual({ kind: "gp", quantity: 1_000_000 });
+    expect(cape!.effects).toContainEqual({
+      kind: "ownedItem",
+      itemId: "melvorD:Woodcutting_Skillcape",
+    });
+    const capeMods = emptySimModifiers();
+    cape!.applyModifiers(capeMods);
+    expect(capeMods.skillIntervalBonusPct["melvorD:Woodcutting"]).toBe(-15);
+
+    const clue = routed.find((entry) => entry.id === "clue-chasers-insignia");
+    expect(clue).toBeDefined();
+    expect(clue!.prerequisites.filter((requirement) => requirement.kind === "item")).toHaveLength(6);
+    expect(clue!.prerequisites.every((requirement) => requirement.kind !== "item" || requirement.consume === false)).toBe(true);
+
+    const dungeonUpgrade = routed.find((entry) => entry.id === "god-perpetual-haste");
+    expect(dungeonUpgrade).toBeDefined();
+    expect(dungeonUpgrade!.prerequisites).toContainEqual({
+      kind: "clear",
+      dungeonId: "melvorD:Volcanic_Cave",
+      count: 1,
+    });
+    expect(dungeonUpgrade!.prerequisites).toContainEqual({
+      kind: "clear",
+      dungeonId: "melvorF:Air_God_Dungeon",
+      count: 1,
+    });
+    expect(dungeonUpgrade!.prerequisites).toContainEqual({ kind: "gp", quantity: 50_000_000 });
+  });
+
+  it("emits evaluator-free per-slot Agility swaps with slot conflict groups", () => {
+    const snap = makeBaseSnapshot();
+    snap.skills["melvorD:Agility"] = {
+      ...snap.skills["melvorD:Woodcutting"]!,
+      id: "melvorD:Agility",
+      name: "Agility",
+      level: 30,
+      virtualLevel: 30,
+      masteryActions: [],
+    };
+    snap.agilityBuiltObstacleIds = ["melvorF:CargoNet"];
+    snap.agilityCatalog = {
+      obstacles: [
+        {
+          id: "melvorF:CargoNet",
+          name: "Cargo Net",
+          category: 0,
+          level: 1,
+          baseIntervalMs: 5000,
+          baseXp: 10,
+          gpReward: 0,
+          liveGpCost: 0,
+          liveItemCosts: [],
+          modifiers: [{ modifierId: "melvorD:skillXP", value: 5, skillId: "melvorD:Woodcutting" }],
+        },
+        {
+          id: "melvorF:RopeJump",
+          name: "Rope Jump",
+          category: 0,
+          level: 10,
+          baseIntervalMs: 5000,
+          baseXp: 12,
+          gpReward: 0,
+          liveGpCost: 1000,
+          liveItemCosts: [{ itemId: "melvorD:Oak_Logs", quantity: 250 }],
+          modifiers: [{ modifierId: "melvorD:skillInterval", value: -4, skillId: "melvorD:Firemaking" }],
+        },
+        {
+          id: "melvorF:MonkeyBars",
+          name: "Monkey Bars",
+          category: 1,
+          level: 10,
+          baseIntervalMs: 5000,
+          baseXp: 15,
+          gpReward: 0,
+          liveGpCost: 0,
+          liveItemCosts: [],
+          modifiers: [{ modifierId: "melvorD:skillXP", value: 3, skillId: "melvorD:Woodcutting" }],
+        },
+      ],
+      pillars: [],
+    };
+
+    const routed = buildRoutedUnlocks(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const swap = routed.find((entry) => entry.id === "agility-slot-0-rope-jump");
+    expect(swap).toBeDefined();
+    expect(swap!.conflictGroup).toBe("agility-slot:0");
+    expect(swap!.effects).toContainEqual({
+      kind: "agilityObstacle",
+      obstacleId: "melvorF:RopeJump",
+      category: 0,
+      replacesId: "melvorF:CargoNet",
+    });
+    expect(swap!.prerequisites).toContainEqual({
+      kind: "level",
+      skillId: "melvorD:Agility",
+      level: 10,
+    });
+    expect(swap!.prerequisites).toContainEqual({ kind: "gp", quantity: 1000 });
+    expect(swap!.prerequisites).toContainEqual({
+      kind: "item",
+      itemId: "melvorD:Oak_Logs",
+      quantity: 250,
+      consume: true,
+    });
+    expect(routed.some((entry) => entry.id === "agility-slot-0-cargo-net")).toBe(false);
+    const slotOne = routed.find((entry) => entry.id === "agility-slot-1-monkey-bars");
+    expect(slotOne?.conflictGroup).toBe("agility-slot:1");
+  });
+
+  it("models mastery-gated potion tiers and Summoning mark synergies as structured prerequisites", () => {
+    const snap = makeBaseSnapshot();
+    snap.skills["melvorD:Herblore"] = {
+      ...snap.skills["melvorD:Woodcutting"]!,
+      id: "melvorD:Herblore",
+      name: "Herblore",
+      level: 50,
+      virtualLevel: 50,
+      masteryActions: [
+        {
+          id: "melvorF:Crafting_Potion",
+          name: "Crafting Potion",
+          levelReq: 50,
+          masteryLevel: 60,
+          masteryXp: 200_000,
+          baseIntervalMs: 2000,
+          baseXp: 0,
+          productId: "melvorF:Crafting_Potion_I",
+          productQty: 1,
+          inputs: [{ itemId: "melvorD:Herb", quantity: 1 }],
+        },
+      ],
+    };
+    snap.skills["melvorD:Summoning"] = {
+      ...snap.skills["melvorD:Woodcutting"]!,
+      id: "melvorD:Summoning",
+      name: "Summoning",
+      level: 60,
+      virtualLevel: 60,
+      masteryActions: [],
+    };
+    snap.potionCatalog = [
+      {
+        actionId: "melvorF:Crafting_Potion",
+        name: "Crafting Potion",
+        targetSkillId: "melvorD:Crafting",
+        levelReq: 50,
+        itemCosts: [],
+        tiers: [
+          {
+            itemId: "melvorF:Crafting_Potion_I",
+            tier: 1,
+            charges: 10,
+            modifiers: [{ modifierId: "melvorD:skillItemDoublingChance", value: 5, skillId: "melvorD:Crafting" }],
+          },
+          {
+            itemId: "melvorF:Crafting_Potion_II",
+            tier: 2,
+            charges: 10,
+            modifiers: [{ modifierId: "melvorD:skillItemDoublingChance", value: 10, skillId: "melvorD:Crafting" }],
+          },
+        ],
+      },
+    ];
+    snap.synergyCatalog = [
+      {
+        key: "melvorF:Devil|melvorF:Pig",
+        familiarAId: "melvorF:Pig",
+        familiarBId: "melvorF:Devil",
+        tierA: 2,
+        tierB: 3,
+        levelA: 25,
+        levelB: 90,
+        skillIds: ["melvorD:Cooking"],
+        modifiers: [{ modifierId: "melvorD:masteryXP", value: 8, skillId: "melvorD:Cooking" }],
+      },
+    ];
+
+    const routed = buildRoutedUnlocks(snap, DEFAULT_ESTIMATOR_CONFIG);
+    const potion = routed.find((entry) => entry.id === "prep-potion-crafting-tier-2");
+    expect(potion).toBeDefined();
+    expect(potion!.skillIds).toEqual(["melvorD:Crafting"]);
+    expect(potion!.prerequisites).toContainEqual({
+      kind: "level",
+      skillId: "melvorD:Herblore",
+      level: 50,
+    });
+    expect(potion!.prerequisites).toContainEqual({
+      kind: "mastery",
+      skillId: "melvorD:Herblore",
+      actionId: "melvorF:Crafting_Potion",
+      level: 20,
+    });
+    expect(potion!.recurring?.items[0]).toMatchObject({
+      itemId: "melvorF:Crafting_Potion_II",
+      firstActionQuantity: 1,
+    });
+    const potionMods = emptySimModifiers();
+    potion!.applyModifiers(potionMods);
+    expect(potionMods.skillDoublingBonusPct["melvorD:Crafting"]).toBe(10);
+
+    const synergy = routed.find((entry) => entry.id === "prep-syn-pig-devil");
+    expect(synergy).toBeDefined();
+    expect(synergy!.skillIds).toEqual(["melvorD:Cooking"]);
+    expect(synergy!.prerequisites).toContainEqual({
+      kind: "level",
+      skillId: "melvorD:Summoning",
+      level: 90,
+    });
+    expect(synergy!.prerequisites).toContainEqual(
+      expect.objectContaining({ kind: "mark", familiarId: "melvorF:Pig" }),
+    );
+    expect(synergy!.prerequisites).toContainEqual(
+      expect.objectContaining({ kind: "mark", familiarId: "melvorF:Devil" }),
+    );
+    expect(synergy!.recurring?.items).toEqual([
+      { itemId: "melvorF:Pig", quantityPerAction: 2, firstActionQuantity: 2 },
+      { itemId: "melvorF:Devil", quantityPerAction: 1, firstActionQuantity: 1 },
+    ]);
+    const synergyMods = emptySimModifiers();
+    synergy!.applyModifiers(synergyMods);
+    expect(synergyMods.skillMasteryBonusPct["melvorD:Cooking"]).toBe(8);
   });
 });

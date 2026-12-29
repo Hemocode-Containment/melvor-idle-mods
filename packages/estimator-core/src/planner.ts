@@ -10,16 +10,20 @@ import {
 } from "./combat-sim.ts";
 import type { CombatCompletionSimulation, CombatGrindCredit, DetailedMonsterFightResult, ScheduledFight } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
+import { createGpComparisonJob } from "./current-gp-comparison.ts";
+import { createCurrentMethodsJob } from "./current-methods.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
 import { simulateFarmingLeveling, simulateTownshipProgression } from "./farming-township-sim.ts";
-import { simulateCombatPets, simulateNonCombatPets } from "./pets-sim.ts";
+import { createPetFarmJob, simulateCombatPets, simulateNonCombatPets } from "./pets-sim.ts";
 import type { PetRow } from "./pets-sim.ts";
 import {
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
   DEFAULT_THIEVING_PERCEPTION,
-  FALLBACK_COOKING_SUCCESS_PCT,
+  bestMultiTreeSelection,
+  cookingSuccessRatio,
+  fishingCatchChances,
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
@@ -37,6 +41,9 @@ import {
   emptySimModifiers,
   simulateAllMastery,
 } from "./mastery-sim.ts";
+import { createSearchBudget, stepWithinBudget } from "./search-budget.ts";
+import { createSkillcapeAdviceSession } from "./skillcape-routes.ts";
+import type { SkillcapeAdviceOptions, SkillcapeAdviceSession, SkillcapeDeepSearchJob } from "./skillcape-routes.ts";
 import { createUnlockRecommendationEvaluator, describeMasteryPlanSteps } from "./unlocks.ts";
 import type { SimModifiers, SimulateAllResult } from "./mastery-sim.ts";
 import type {
@@ -65,16 +72,7 @@ export function bestMultiTreeXpPerHour(
   trees: ReadonlyArray<{ intervalSec: number; xpPerAct: number }>,
   treeLimit: number
 ): number {
-  let best = 0;
-  for (const anchor of trees) {
-    const eligible = trees
-      .filter((t) => t.intervalSec <= anchor.intervalSec)
-      .sort((a, b) => b.xpPerAct - a.xpPerAct)
-      .slice(0, treeLimit);
-    const rate = (eligible.reduce((s, t) => s + t.xpPerAct, 0) * 3600) / anchor.intervalSec;
-    if (rate > best) best = rate;
-  }
-  return best;
+  return bestMultiTreeSelection(trees, treeLimit).xpPerHour;
 }
 
 function bestActionForLevel(
@@ -209,15 +207,11 @@ function estimateSingleNonCombatSkillHours(
       }
       let successFactor = 1;
       if (skill.id === "melvorD:Cooking") {
-        successFactor = Math.max(
-          0.5,
-          Math.min(1, ((act.successChancePct ?? FALLBACK_COOKING_SUCCESS_PCT) + (mods.successfulCookChancePct ?? 0)) / 100)
-        );
+        successFactor = Math.max(0.5, cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct));
       } else if (skill.id === "melvorD:Fishing") {
         const area = snapshot.skillCatalog?.fishingAreas.find((a) => a.fishIds.includes(act.id));
         if (area && area.fishChance > 0) {
-          const junk = snapshot.globalModifiers.cannotFishJunk ? 0 : area.junkChance;
-          successFactor = Math.max(0.5, Math.min(1, (area.fishChance + (snapshot.globalModifiers.cannotFishJunk ? area.junkChance : 0)) / Math.max(1, area.fishChance + junk + area.specialChance)));
+          successFactor = Math.max(0.5, Math.min(1, fishingCatchChances(area, snapshot.globalModifiers.cannotFishJunk).fish));
         }
       }
       const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor;
@@ -1175,23 +1169,119 @@ function serializeSimModifiers(mods: SimModifiers): string {
   return parts.join(";");
 }
 
-export interface CompletionPlanJob {
-  /** Stage-1 baseline plan ready immediately (categories, mastery plans; `unlocksPending` may be `true`). */
+export interface CompletionProjectionJob {
+  /** Completion baseline before unlock scoring or current-save advice. */
   initialPlan: CompletionEstimatePlan;
-  /** Runs up to `budgetMs` of incremental unlock evaluation; returns `true` when finished. */
+  /** Advances unlock scoring within `budgetMs`; returns `true` when finished. */
   stepBatch: (budgetMs?: number) => boolean;
-  /** Finalizes the full `CompletionEstimatePlan` with `unlocksPending: false`. */
+  /** Finalizes completion projections and unlock recommendations with `advicePending: true`. */
   finalize: () => CompletionEstimatePlan;
 }
 
-/**
- * Starts a two-stage Base Game Cape of Completion estimate job so UI callers can render the
- * fast baseline immediately and spread unlock candidate simulations across async frame slices.
- */
-export function createCompletionPlanJob(
+/** Full completion plan job: projection/unlocks followed by incremental current-save advice. */
+export interface CompletionPlanJob extends CompletionProjectionJob {
+  /** One skill's deep routes, searched from the completed plan's shared caches. */
+  deepSearch(skillId: string, options?: Pick<SkillcapeAdviceOptions, "now">): SkillcapeDeepSearchJob;
+}
+
+type PlanPhase = (budgetMs: number) => boolean;
+
+/** Compose the projection/unlock job with incremental current-save advice. */
+function createPlanAdviceJob(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig,
+  projection: CompletionProjectionJob,
+): CompletionPlanJob {
+  let session: SkillcapeAdviceSession | undefined;
+  function* phases(): Generator<PlanPhase, CompletionEstimatePlan> {
+    yield (budgetMs) => projection.stepBatch(budgetMs);
+    const projected = projection.finalize();
+
+    const methodsJob = createCurrentMethodsJob(snapshot, config);
+    yield (budgetMs) => methodsJob.stepBatch(budgetMs);
+    const { methods } = methodsJob;
+
+    const gpJob = createGpComparisonJob(snapshot, methods, config);
+    const gpBudget = createSearchBudget(config.searchBudgetMs);
+    yield (budgetMs) => stepWithinBudget(gpJob, gpBudget, budgetMs) !== "running";
+    const gpResult = gpJob.finalize();
+
+    const petJob = createPetFarmJob(snapshot, methods, config);
+    const petsBudget = createSearchBudget(config.searchBudgetMs);
+    yield (budgetMs) => stepWithinBudget(petJob, petsBudget, budgetMs) !== "running";
+
+    session = createSkillcapeAdviceSession(snapshot, methods, config, gpResult);
+    const capeJob = session.summary();
+    yield (budgetMs) => capeJob.stepBatch(budgetMs);
+    const cape = capeJob.finalize();
+    const petFarms = petJob.finalize();
+
+    const { comparison } = gpResult;
+    const active = comparison.active;
+    return {
+      ...projected,
+      computedAt: Math.max(Date.now(), projected.computedAt + 1),
+      unlocksPending: false,
+      advicePending: false,
+      searchTimings: {
+        gp: { ms: gpBudget.spentMs, stopped: Boolean(comparison.searchStopped) },
+        pets: { ms: petsBudget.spentMs, stopped: Boolean(petFarms.searchStopped) },
+        routes: cape.timings!.routes,
+        max: cape.timings!.max,
+      },
+      gpComparison: comparison,
+      petFarms,
+      skillcapes: cape,
+      ...(projected.economySummary && active && {
+        economySummary: {
+          ...projected.economySummary,
+          currentGpMethod: { name: active.name, gpPerHour: active.gpPerHour, setup: active.setup },
+        },
+      }),
+    };
+  }
+
+  const work = phases();
+  let phase: PlanPhase | undefined;
+  let finalPlan: CompletionEstimatePlan | undefined;
+
+  function stepBatch(budgetMs = 12): boolean {
+    if (finalPlan) return true;
+    const deadline = performance.now() + Math.max(0, budgetMs);
+    do {
+      if (!phase) {
+        const next = work.next();
+        if (next.done) {
+          finalPlan = next.value;
+          return true;
+        }
+        phase = next.value;
+      }
+      if (!phase(Math.max(0, deadline - performance.now()))) return false;
+      phase = undefined;
+    } while (performance.now() < deadline);
+    return false;
+  }
+
+  return {
+    initialPlan: projection.initialPlan,
+    stepBatch,
+    finalize() {
+      if (!finalPlan) stepBatch(Infinity);
+      return finalPlan!;
+    },
+    deepSearch(skillId, options) {
+      if (!finalPlan || !session) throw new Error("Deep search is available after the estimate completes.");
+      return session.deepSearch(skillId, options);
+    },
+  };
+}
+
+/** Build completion projections and unlock recommendations before current-save advice. */
+export function createCompletionProjectionJob(
   snapshot: CompletionSnapshot,
   config: EstimatorConfig
-): CompletionPlanJob {
+): CompletionProjectionJob {
   const progressPercent = snapshot.currentProgress.totalPercent;
   const isComplete = progressPercent >= 100;
 
@@ -1204,6 +1294,7 @@ export function createCompletionPlanJob(
       progressPercent: 100,
       isComplete: true,
       unlocksPending: false,
+      advicePending: true,
       totalExpectedHours: 0,
       totalActiveHours: 0,
       totalConcurrentWallHours: 0,
@@ -1380,17 +1471,7 @@ export function createCompletionPlanJob(
 
   const gpEco = baseline.reuseContext.finalGpEconomy;
   const scEco = baseline.reuseContext.scEconomy;
-  const ownedGp = estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "owned" });
   const economySummary: EconomyEstimateSummary = {
-    ...(ownedGp.activeGpPerHour > 0
-      ? {
-          currentGpMethod: {
-            name: ownedGp.bestMethodName,
-            gpPerHour: ownedGp.activeGpPerHour,
-            setup: ownedGp.bestMethodSetup,
-          },
-        }
-      : {}),
     ...(gpEco.townHallAdvice ? { townHallAdvice: gpEco.townHallAdvice } : {}),
     currentGp: snapshot.gp,
     totalGpNeeded: gpEco.totalGpNeeded,
@@ -1480,32 +1561,42 @@ export function createCompletionPlanJob(
     ...baseFields,
     computedAt: Date.now(),
     unlocksPending: true,
+    advicePending: true,
     bestLongTermUnlock: null,
     bestRoiUnlock: null,
     runnerUpUnlocks: [],
     unlockRoadmap: [],
   };
 
-  let finalizedPlan: CompletionEstimatePlan | null = null;
+  let projectedPlan: CompletionEstimatePlan | null = null;
   return {
     initialPlan,
     stepBatch: (budgetMs = 12) => evaluator.stepBatch(budgetMs),
     finalize: () => {
-      if (finalizedPlan) return finalizedPlan;
+      if (projectedPlan) return projectedPlan;
       const recs = evaluator.finalize();
-      finalizedPlan = {
-        ...baseFields,
+      projectedPlan = {
+        ...initialPlan,
         computedAt: Math.max(Date.now(), initialPlan.computedAt + 1),
         unlocksPending: false,
+        advicePending: true,
         bestLongTermUnlock: recs.bestLongTerm,
         bestRoiUnlock: recs.bestRoi,
         runnerUpUnlocks: recs.runnersUp,
         unlockRoadmap: recs.unlockRoadmap,
         fidelityTier: recs.fidelityTier,
       };
-      return finalizedPlan;
+      return projectedPlan;
     },
   };
+}
+
+/** Start a fast Base Game completion baseline followed by unlocks and current-save advice. */
+export function createCompletionPlanJob(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig
+): CompletionPlanJob {
+  return createPlanAdviceJob(snapshot, config, createCompletionProjectionJob(snapshot, config));
 }
 
 /**

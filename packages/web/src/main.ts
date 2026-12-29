@@ -1,15 +1,21 @@
 import type {
+  CompletionEstimatePlan,
   EstimatorConfig,
   HintMetric,
   SimulationFidelity,
 } from "@melvor-idle-mods/estimator-core";
 import { CATALOG_URL as defaultCatalogUrl } from "./save/catalog-url.ts";
-import { el } from "./ui/dom.ts";
+import { el, type FilterableTableState } from "./ui/dom.ts";
 import { renderDashboard, type DashboardRenderData, type TabKey } from "./ui/views.ts";
-import type { RunEstimateRequest, WorkerResponse } from "./worker/protocol.ts";
+import type {
+  CompleteMessage,
+  SkillRoutesMessage,
+  WorkerRequest,
+  WorkerResponse,
+} from "./worker/protocol.ts";
 
 export interface WorkerLike {
-  postMessage: (msg: RunEstimateRequest) => void;
+  postMessage: (msg: WorkerRequest) => void;
   terminate: () => void;
   onmessage: ((ev: MessageEvent<WorkerResponse>) => void) | null;
   onerror: ((ev: ErrorEvent) => void) | null;
@@ -18,6 +24,29 @@ export interface WorkerLike {
 export interface MountAppOptions {
   catalogUrl?: string;
   createWorker?: () => WorkerLike;
+}
+
+/** The payload a completed estimate keeps, so a deep search can re-render it with one skill replaced. */
+type CompletedPayload = Pick<CompleteMessage, "plan" | "snapshot" | "bankAdvice" | "names">;
+type RenderSettings = Pick<
+  DashboardRenderData,
+  "dailyUptimeHours" | "searchBudgetMs" | "petsTableState" | "openSkillDisclosures"
+>;
+
+const STOPPED_PHASE_NAMES = [
+  ["gp", "GP comparison"],
+  ["pets", "pet farms"],
+  ["routes", "Skillcape routes"],
+  ["max", "Max Skillcape"],
+] as const;
+
+function completionStatus(plan: CompletionEstimatePlan): string {
+  const stopped = STOPPED_PHASE_NAMES
+    .filter(([key]) => plan.searchTimings?.[key].stopped)
+    .map(([, name]) => name);
+  return stopped.length > 0
+    ? `Plan ready; search budget reached for ${stopped.join(", ")}.`
+    : "Plan complete.";
 }
 
 function defaultCreateWorker(): WorkerLike {
@@ -48,6 +77,16 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     el("option", { value: "auto" }, "Auto"),
     el("option", { value: "fast" }, "Fast")
   );
+  const searchBudgetSelect = el(
+    "select",
+    { id: "search-budget", "aria-describedby": "search-budget-help" },
+    el("option", { value: "60000", selected: true }, "60 seconds"),
+    el("option", { value: "30000" }, "30 seconds"),
+    el("option", { value: "15000" }, "15 seconds"),
+    el("option", { value: "" }, "No limit")
+  );
+  // Remove this control and routeDetours once the timing report measures detours under one minute.
+  const routeDetoursInput = el("input", { id: "route-detours", type: "checkbox", checked: true });
   const uptimeInput = el("input", {
     type: "number",
     id: "uptime",
@@ -100,10 +139,18 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       { className: "controls" },
       fileField,
       runButton,
-      cancelButton,
       el("label", { className: "setting-field" }, "Fidelity", fidelitySelect),
       el("label", { className: "setting-field" }, "Uptime (h/day)", uptimeInput),
-      el("label", { className: "setting-field" }, "Roadmap metric", metricSelect)
+      el("label", { className: "setting-field" }, "Roadmap metric", metricSelect),
+      el("label", { className: "setting-field", for: "search-budget" },
+        "Search budget per phase", searchBudgetSelect
+      ),
+      el("label", { className: "setting-field", for: "route-detours" },
+        "Include unlock detours in Skillcape routes", routeDetoursInput
+      )
+    ),
+    el("p", { id: "search-budget-help", className: "muted" },
+      "Each search phase (GP comparison, pets, Skillcape routes, Max Skillcape) and each press of a skill's button runs up to this much working time. Simulation detail is set separately."
     ),
     loadedFilePill,
     textAreaLabel,
@@ -120,6 +167,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       "Runs 100% locally in your browser — your save file never leaves your device."
     ),
     statusEl,
+    cancelButton,
     controlsPanel
   );
 
@@ -132,6 +180,17 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   let activeTab: TabKey = "roadmap";
   let hasCollapsedForResults = false;
   let disposeActiveDashboard: (() => void) | null = null;
+  /** Settings the current estimate was submitted with; every render of it uses the same. */
+  let renderSettings: RenderSettings = {
+    dailyUptimeHours: 24,
+    searchBudgetMs: undefined,
+    petsTableState: { filter: "", descending: false },
+  };
+  /** The completed estimate that deep searches run against; one skill row at a time is replaced. */
+  let completed: CompletedPayload | undefined;
+  let pausedSummary: NonNullable<CompletionEstimatePlan["skillcapes"]>["skills"][number] | undefined;
+  let pausedBy: SkillRoutesMessage["pausedBy"];
+  let deepSearchRunning = false;
 
   function clearUploadedFile(): void {
     uploadedSaveText = null;
@@ -166,16 +225,31 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     return {
       enabled: true,
       allowManualBossClears: true,
+      routeDetours: routeDetoursInput.checked,
       dailyUptimeHours: Number.isFinite(uptime) && uptime > 0 ? Math.min(24, uptime) : 24,
       defaultHintMetric: metricSelect.value as HintMetric,
       roadmapOrder: metricSelect.value as HintMetric,
       simulationFidelity: fidelitySelect.value as SimulationFidelity,
+      ...(searchBudgetSelect.value
+        ? { searchBudgetMs: Number(searchBudgetSelect.value) }
+        : {}),
     };
   }
 
   function setBusy(busy: boolean): void {
     runButton.disabled = busy;
     cancelButton.hidden = !busy;
+  }
+
+  /** A deep search keeps the rendered plan; only its buttons lock while the worker searches. */
+  function setDeepSearchBusy(busy: boolean): void {
+    deepSearchRunning = busy;
+    setBusy(busy);
+    for (const button of outputEl.querySelectorAll<HTMLButtonElement>(
+      "button[data-deep-search], button[data-deep-resume]"
+    )) {
+      button.disabled = busy;
+    }
   }
 
   function stopWorker(): void {
@@ -202,6 +276,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   }
 
   function renderResults(data: DashboardRenderData): void {
+    const scrollY = window.scrollY;
     if (!hasCollapsedForResults) {
       controlsPanel.open = false;
       hasCollapsedForResults = true;
@@ -212,10 +287,53 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     });
     disposeActiveDashboard = rendered.dispose;
     outputEl.replaceChildren(rendered.element);
+    window.scrollTo({ top: scrollY });
+  }
+
+  const skillcapeActions: NonNullable<DashboardRenderData["skillcapeActions"]> = {
+    search(skillId) {
+      const row = completed?.plan.skillcapes?.skills.find((skill) => skill.skillId === skillId);
+      if (row) beginDeepSearch({ type: "skillRoutes", skillId }, row.skillName);
+    },
+    resume() {
+      const paused = completed?.plan.skillcapes?.skills.find((skill) => skill.deepSearch === "paused");
+      if (paused) beginDeepSearch({ type: "resumeSkillRoutes" }, paused.skillName);
+    },
+    get busy() {
+      return deepSearchRunning;
+    },
+    get pausedBy() {
+      return pausedBy;
+    },
+  };
+
+  function renderPlan(payload: CompletedPayload): void {
+    renderResults({ ...payload, ...renderSettings, skillcapeActions });
+  }
+
+  function beginDeepSearch(
+    request: { type: "skillRoutes"; skillId: string } | { type: "resumeSkillRoutes" },
+    skillName: string
+  ): void {
+    setDeepSearchBusy(true);
+    statusEl.textContent = `Searching routes for ${skillName}…`;
+    activeWorker!.postMessage({ ...request, id: runToken });
   }
 
   function startEstimate(rawSave: string): void {
     const token = ++runToken;
+    const config = currentConfig();
+    const { dailyUptimeHours, searchBudgetMs } = config;
+    renderSettings = {
+      dailyUptimeHours,
+      searchBudgetMs,
+      petsTableState: { filter: "", descending: false } as FilterableTableState,
+      openSkillDisclosures: new Set(),
+    };
+    completed = undefined;
+    pausedSummary = undefined;
+    pausedBy = undefined;
+    deepSearchRunning = false;
     stopWorker();
     hasCollapsedForResults = false;
     setBusy(true);
@@ -244,19 +362,44 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
         return;
       }
       if (msg.type === "baseline") {
-        renderResults(msg);
-        statusEl.textContent = "Baseline ready; evaluating unlock roadmap…";
+        renderPlan(msg);
+        statusEl.textContent = "Baseline ready; evaluating unlock roadmap and current-save advice…";
         return;
       }
       if (msg.type === "complete") {
-        renderResults(msg);
-        statusEl.textContent = "Plan complete.";
+        completed = msg;
+        renderPlan(msg);
+        statusEl.textContent = completionStatus(msg.plan);
         setBusy(false);
         return;
       }
+      if (msg.type === "skillRoutes") {
+        setDeepSearchBusy(false);
+        const { plan } = completed!;
+        const skillcapes = plan.skillcapes!;
+        let nextPausedSummary: typeof pausedSummary;
+        const skills = skillcapes.skills.map((row) => {
+          if (row.skillId === msg.skill.skillId) {
+            if (msg.status === "paused") {
+              nextPausedSummary = row.deepSearch === "paused" ? pausedSummary : row;
+            }
+            return msg.skill;
+          }
+          // Starting a different skill discards the old continuation in the worker.
+          return row.deepSearch === "paused" ? pausedSummary! : row;
+        });
+        pausedSummary = nextPausedSummary;
+        pausedBy = msg.pausedBy;
+        completed = { ...completed!, plan: { ...plan, skillcapes: { ...skillcapes, skills } } };
+        statusEl.textContent = msg.status === "complete"
+          ? `${msg.skill.skillName} routes ready.`
+          : `${msg.skill.skillName} search paused${pausedBy === "cancel" ? "" : " at the time limit"}. Keep searching to continue.`;
+        renderPlan(completed);
+        return;
+      }
       if (msg.type === "error") {
+        setDeepSearchBusy(false);
         showError(msg.message);
-        setBusy(false);
       }
     };
 
@@ -271,7 +414,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       type: "run",
       id: token,
       rawSave,
-      config: currentConfig(),
+      config,
       catalogUrl,
     });
   }
@@ -329,6 +472,11 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   });
 
   cancelButton.addEventListener("click", () => {
+    if (deepSearchRunning) {
+      // The paused search stays in the worker for Keep searching; the plan on screen stays too.
+      activeWorker!.postMessage({ type: "pauseSkillRoutes", id: runToken });
+      return;
+    }
     runToken += 1;
     stopWorker();
     setBusy(false);

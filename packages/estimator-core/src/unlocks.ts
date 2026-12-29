@@ -69,10 +69,44 @@ export interface UnlockPlannerContext {
   estimateMonsterSeconds: (monsterId: string) => { seconds: number; isGatekeeperBlocked: boolean };
 }
 
-interface UnlockCandidate {
+export type RoutedUnlockRequirement =
+  | { kind: "level"; skillId: string; level: number }
+  | { kind: "gp" | "slayerCoins"; quantity: number }
+  | { kind: "item"; itemId: string; quantity: number; consume?: boolean }
+  | { kind: "clear"; dungeonId: string; count: number }
+  | { kind: "monster"; monsterId: string; count: number }
+  | { kind: "mastery"; skillId: string; actionId: string; level: number }
+  | { kind: "mark"; familiarId: string; count: number }
+  | { kind: "townshipTasks" | "townshipBuildings" | "slayerTasks"; count: number };
+
+export type RoutedUnlockEffect =
+  | { kind: "agilityObstacle"; obstacleId: string; category: number; replacesId?: string }
+  | { kind: "agilityPillar"; pillarId: string }
+  | { kind: "shopPurchase"; purchaseId: string }
+  | { kind: "ownedItem"; itemId: string };
+
+export interface RoutedUnlock {
   id: string;
   name: string;
+  applyModifiers: (mods: SimModifiers) => void;
+  setup: string[];
+  conflictGroup: string;
+  /** Includes affected support skills; undefined can affect any skill. */
+  skillIds?: readonly string[];
+  prerequisites: readonly RoutedUnlockRequirement[];
+  effects?: readonly RoutedUnlockEffect[];
+  /** Applied per lead action, not a free permanent supply of charges. */
+  recurring?: {
+    skillIds?: readonly string[];
+    items: readonly { itemId: string; quantityPerAction: number; firstActionQuantity: number }[];
+  };
+}
+
+type RoutedUnlockMeta = Omit<RoutedUnlock, "id" | "name" | "applyModifiers">;
+
+interface UnlockCandidate extends Pick<RoutedUnlock, "id" | "name" | "applyModifiers"> {
   category: string;
+  routed?: RoutedUnlockMeta;
   acquisitionHours: number;
   earlyPenaltyHours: number;
   /** True when the unlock is earned mid-run and should scale savings by remaining post-unlock queue fraction. */
@@ -81,8 +115,6 @@ interface UnlockCandidate {
   rawSavingsScale?: number;
   /** Optional additive savings (hours) outside mastery-sim (e.g. faster Stardust farming). */
   rawSavingsAddonHours?: number;
-  /** Optional explicit cap on eligible savings (e.g. Max Skillcape excludes skill leveling explicitly). */
-  applyModifiers: (mods: SimModifiers) => void;
   prerequisites: string[];
   actionPlan?: string[];
   actionPlanTooltips?: Array<string | undefined>;
@@ -132,11 +164,66 @@ function gpDeficitHours(ctx: UnlockPlannerContext, costGp: number): number {
   return gap / Math.max(1, ctx.gpPerHour);
 }
 
-function shopGpCost(ctx: UnlockPlannerContext, purchaseIdOrItemId: string, fallbackGp: number): number {
-  const entry = ctx.snapshot.shopCatalog?.find(
+function shopGpCost(snapshot: CompletionSnapshot, purchaseIdOrItemId: string, fallbackGp: number): number {
+  const entry = snapshot.shopCatalog?.find(
     (p) => p.id === purchaseIdOrItemId || p.containsItemIds.includes(purchaseIdOrItemId)
   );
   return entry && entry.gpCost > 0 ? entry.gpCost : fallbackGp;
+}
+
+function itemRequirements(
+  costs: ReadonlyArray<{ itemId: string; quantity: number }>,
+): RoutedUnlockRequirement[] {
+  return costs.filter(({ quantity }) => quantity > 0).map((cost) => ({ kind: "item", ...cost, consume: true }));
+}
+
+function shopRouteRequirements(
+  snapshot: CompletionSnapshot,
+  purchase: NonNullable<CompletionSnapshot["shopCatalog"]>[number],
+): RoutedUnlockRequirement[] | null {
+  const p = purchase;
+  // Township task/building and Slayer-task gates have no replayable acquisition model yet.
+  if ((p.requiresTownshipTasks ?? 0) > snapshot.townshipTasksCompleted) return null;
+  if ((p.requiresTownshipBuildings ?? 0) > 0 || (p.requiresSlayerTasks ?? 0) > 0) return null;
+  return [
+    ...(p.requiresSkillId && p.requiresSkillLevel
+      ? [{ kind: "level" as const, skillId: p.requiresSkillId, level: p.requiresSkillLevel }]
+      : []),
+    ...(p.requiresDungeonId
+      ? [{ kind: "clear" as const, dungeonId: p.requiresDungeonId, count: p.requiresDungeonCount ?? 1 }]
+      : []),
+    ...(p.gpCost > 0 ? [{ kind: "gp" as const, quantity: p.gpCost }] : []),
+    ...(p.scCost > 0 ? [{ kind: "slayerCoins" as const, quantity: p.scCost }] : []),
+    ...itemRequirements(p.itemCosts),
+  ];
+}
+
+function shopRouteRequirementsForId(
+  snapshot: CompletionSnapshot,
+  id: string,
+): RoutedUnlockRequirement[] | null {
+  const purchase = snapshot.shopCatalog?.find((p) => p.id === id || p.containsItemIds.includes(id));
+  return purchase ? shopRouteRequirements(snapshot, purchase) : [];
+}
+
+function shopPurchaseIdForItem(snapshot: CompletionSnapshot, itemId: string): string {
+  return snapshot.shopCatalog?.find((p) => p.id === itemId || p.containsItemIds.includes(itemId))?.id ?? itemId;
+}
+
+function withRoute(
+  candidate: UnlockCandidate,
+  route: Omit<RoutedUnlockMeta, "conflictGroup"> & { conflictGroup?: string },
+): UnlockCandidate {
+  const { conflictGroup: group, ...details } = route;
+  return {
+    ...candidate,
+    routed: { ...details, conflictGroup: group ?? conflictGroup(candidate) },
+  };
+}
+
+function effectedSkills(effects: ReadonlyArray<{ skillId?: string }>): readonly string[] | undefined {
+  if (effects.length === 0 || effects.some((effect) => !effect.skillId)) return undefined;
+  return [...new Set(effects.map((effect) => effect.skillId!))];
 }
 
 function skillRemainingTotal(ctx: UnlockPlannerContext, skillId: string): number {
@@ -1000,7 +1087,62 @@ function buildAstrologyRemainingCandidate(ctx: UnlockPlannerContext): UnlockCand
   };
 }
 
-function buildFiremakingCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] {
+function buildAstrologyRouteCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] {
+  const constellations = ctx.snapshot.astrologyConstellations;
+  if (!constellations || constellations.length === 0) return [];
+  const out: UnlockCandidate[] = [];
+  for (const constellation of constellations) {
+    for (const slot of constellation.slots) {
+      if (slot.bought >= slot.maxCount) continue;
+      const probe = emptySimModifiers();
+      if (!slot.effects.some((effect) => applyAstrologyEffect(effect, 1, probe))) continue;
+      const itemId = slot.kind === "unique" ? "melvorF:Golden_Stardust" : "melvorF:Stardust";
+      const itemName = slot.kind === "unique" ? "Golden Stardust" : "Stardust";
+      const slotLabel = summarizeConstellationSlot(constellation, slot.index, slot.kind);
+      const skillIds = effectedSkills(slot.effects);
+      for (let rank = slot.bought; rank < slot.maxCount; rank += 1) {
+        const cost = slot.costs[rank] ?? (slot.kind === "standard" ? 10 * 2 ** rank : 50 * 2 ** rank);
+        if (!(cost > 0)) continue;
+        const candidate: UnlockCandidate = {
+          id: `astrology-rank-${constellation.id}-${slot.kind}-${slot.index}-${rank + 1}`,
+          name: `Astrology ${constellation.name}: ${slotLabel} Rank ${rank + 1}`,
+          category: "Astrology",
+          acquisitionHours: 0,
+          earlyPenaltyHours: 0,
+          scaleByRemainingFraction: false,
+          prerequisites: [`Buy ${constellation.name} ${slotLabel} rank ${rank + 1}`],
+          applyModifiers: (m) => {
+            for (const effect of slot.effects) applyAstrologyEffect(effect, 1, m);
+          },
+          rationale: `Astrology slot rank using ${formatCount(cost)} ${itemName}.`,
+          navTarget: { kind: "skill", skillId: ASTROLOGY_SKILL_ID, label: "Go to Astrology" },
+        };
+        out.push(
+          withRoute(candidate, {
+            setup: [`${constellation.name}: ${slotLabel}`],
+            prerequisites: [
+              { kind: "level", skillId: ASTROLOGY_SKILL_ID, level: constellation.levelReq },
+              {
+                kind: "mastery",
+                skillId: ASTROLOGY_SKILL_ID,
+                actionId: constellation.id,
+                level: slot.unlockMasteryLevel,
+              },
+              { kind: "item", itemId, quantity: cost, consume: true },
+            ],
+            skillIds,
+          }),
+        );
+      }
+    }
+  }
+  return out;
+}
+
+function buildFiremakingCandidates(
+  ctx: UnlockPlannerContext,
+  routeOnly = false,
+): UnlockCandidate[] {
   const out: UnlockCandidate[] = [];
   const fm = ctx.snapshot.skills[FIREMAKING_SKILL_ID];
   if (!fm) return out;
@@ -1025,7 +1167,7 @@ function buildFiremakingCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
     };
   };
 
-  if (fm.masteryPoolXp < fm.baseMasteryPoolCap * 0.95) {
+  if (!routeOnly && fm.masteryPoolXp < fm.baseMasteryPoolCap * 0.95) {
     const m = poolMilestone(95);
     out.push({
       id: "firemaking-95-pool",
@@ -1048,34 +1190,60 @@ function buildFiremakingCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
 
   const unmaxed = fm.masteryActions.filter((a) => a.masteryLevel < 99).length;
   if (unmaxed > 0) {
-    const mods0 = emptySimModifiers();
-    const res = simulateSkillMastery({
-      snapshot: ctx.snapshot,
-      skill: fm,
-      mods: mods0,
-      unitHours: ctx.unitHours,
-      bankBudget: new Map(Object.values(ctx.snapshot.items).map((i) => [i.id, i.bankQty])),
-      stopAtAllBase99: true,
-    });
-    const penalty = computeDepletionPenaltyHours(res.consumed, ctx.longAlloc, ctx.unitHours);
-    out.push({
-      id: "firemaking-99-logs",
-      name: "Firemaking Lv 99 on every log",
-      category: "Global Mastery XP",
-      acquisitionHours: Math.max(0.1, res.plan.totalActiveHours + res.plan.totalGatherHours),
-      earlyPenaltyHours: 0.25 + penalty,
-      scaleByRemainingFraction: true,
-      prerequisites: [res.plan.nextActionSummary],
-      actionPlan: describeMasteryPlanSteps(res.plan, "Burn"),
-      whyOrderNote: res.plan.whyNote,
-      applyModifiers: (mods) => {
-        mods.globalMasteryXpPct += 0.25 * unmaxed;
-        addSkillRec(mods.skillMasteryBonusPct, FIREMAKING_SKILL_ID, -0.25 * unmaxed);
-        mods.firemaking99LogsCredited = true;
-      },
-      rationale: "Each Firemaking log at Mastery 99 grants +0.25% global Mastery XP.",
-      navTarget: { kind: "skill", skillId: FIREMAKING_SKILL_ID, label: "Go to Firemaking" },
-    });
+    let hours = 0;
+    let penalty = 0;
+    let prerequisites = ["Reach Mastery 99 on every Firemaking log"];
+    let actionPlan: string[] = [];
+    let whyOrderNote: string | undefined;
+    if (!routeOnly) {
+      const mods0 = emptySimModifiers();
+      const res = simulateSkillMastery({
+        snapshot: ctx.snapshot,
+        skill: fm,
+        mods: mods0,
+        unitHours: ctx.unitHours,
+        bankBudget: new Map(Object.values(ctx.snapshot.items).map((i) => [i.id, i.bankQty])),
+        stopAtAllBase99: true,
+      });
+      const depletionPenalty = computeDepletionPenaltyHours(res.consumed, ctx.longAlloc, ctx.unitHours);
+      hours = Math.max(0.1, res.plan.totalActiveHours + res.plan.totalGatherHours);
+      penalty = 0.25 + depletionPenalty;
+      prerequisites = [res.plan.nextActionSummary];
+      actionPlan = describeMasteryPlanSteps(res.plan, "Burn");
+      whyOrderNote = res.plan.whyNote;
+    }
+    out.push(
+      withRoute(
+        {
+          id: "firemaking-99-logs",
+          name: "Firemaking Lv 99 on every log",
+          category: "Global Mastery XP",
+          acquisitionHours: hours,
+          earlyPenaltyHours: penalty,
+          scaleByRemainingFraction: true,
+          prerequisites,
+          actionPlan,
+          whyOrderNote,
+          applyModifiers: (mods) => {
+            mods.globalMasteryXpPct += 0.25 * unmaxed;
+            addSkillRec(mods.skillMasteryBonusPct, FIREMAKING_SKILL_ID, -0.25 * unmaxed);
+            mods.firemaking99LogsCredited = true;
+          },
+          rationale: "Each Firemaking log at Mastery 99 grants +0.25% global Mastery XP.",
+          navTarget: { kind: "skill", skillId: FIREMAKING_SKILL_ID, label: "Go to Firemaking" },
+        },
+        {
+          setup: ["Firemaking: every log at Mastery 99"],
+          prerequisites: fm.masteryActions.map((action) => ({
+            kind: "mastery" as const,
+            skillId: FIREMAKING_SKILL_ID,
+            actionId: action.id,
+            level: 99,
+          })),
+          skillIds: undefined,
+        },
+      ),
+    );
   }
 
   return out;
@@ -1316,7 +1484,10 @@ const SKILLCAPE_SPECS: readonly SkillcapeSpec[] = [
   },
 ];
 
-function buildSkillcapeCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] {
+function buildSkillcapeCandidates(
+  ctx: UnlockPlannerContext,
+  routeOnly = false,
+): UnlockCandidate[] {
   const out: UnlockCandidate[] = [];
   for (const spec of SKILLCAPE_SPECS) {
     const sk = ctx.snapshot.skills[spec.skillId];
@@ -1325,43 +1496,60 @@ function buildSkillcapeCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] 
     const lvlHours = sk.level < 99 ? ctx.estimateSkillHours(spec.skillId) : 0;
     const duringCombat =
       sk.level < 99 && sk.isCombat && (ctx.isCombatGatedArrival?.(spec.skillId, 99) ?? false);
-    const capeGp = shopGpCost(ctx, spec.capeItemId, 1_000_000);
+    const capeGp = shopGpCost(ctx.snapshot, spec.capeItemId, 1_000_000);
     const gpHours = gpDeficitHours(ctx, capeGp);
     const acqHours = Math.max(0.05, lvlHours + gpHours);
-    out.push({
-      id: spec.id,
-      name: spec.name,
-      category: "Skillcape",
-      acquisitionHours: acqHours,
-      earlyPenaltyHours: Math.max(0.05, gpHours),
-      scaleByRemainingFraction: false,
-      prerequisites:
-        sk.level < 99
-          ? [
-              `Reach ${sk.name} Lv 99 (~${formatHoursShort(lvlHours)}${duringCombat ? ", during combat" : ""})`,
-              `Buy ${spec.name} (1M GP)`,
-            ]
-          : [`Buy ${spec.name} (1M GP)`],
-      applyModifiers: (m) => {
-        applyItemModifiersOrFallback(ctx.snapshot, spec.capeItemId, m, spec.apply);
-        if (sk.level < 99) {
-          m.excludedSkillLevelingIds = new Set([spec.skillId]);
-        }
-      },
-      rationale: spec.rationale,
-      navTarget: { kind: "skill", skillId: spec.skillId, label: `Go to ${sk.name}` },
-    });
+    out.push(
+      withRoute(
+        {
+          id: spec.id,
+          name: spec.name,
+          category: "Skillcape",
+          acquisitionHours: acqHours,
+          earlyPenaltyHours: Math.max(0.05, gpHours),
+          scaleByRemainingFraction: false,
+          prerequisites:
+            sk.level < 99
+              ? [
+                  `Reach ${sk.name} Lv 99 (~${formatHoursShort(lvlHours)}${duringCombat ? ", during combat" : ""})`,
+                  `Buy ${spec.name} (1M GP)`,
+                ]
+              : [`Buy ${spec.name} (1M GP)`],
+          applyModifiers: (m) => {
+            applyItemModifiersOrFallback(ctx.snapshot, spec.capeItemId, m, spec.apply);
+            if (sk.level < 99) {
+              m.excludedSkillLevelingIds = new Set([spec.skillId]);
+            }
+          },
+          rationale: spec.rationale,
+          navTarget: { kind: "skill", skillId: spec.skillId, label: `Go to ${sk.name}` },
+        },
+        {
+          setup: [spec.name],
+          prerequisites: [
+            { kind: "level", skillId: spec.skillId, level: 99 },
+            ...(capeGp > 0 ? [{ kind: "gp" as const, quantity: capeGp }] : []),
+          ],
+          skillIds:
+            spec.id === "firemaking-99-cape" || spec.id === "slayer-99-cape" || spec.id === "prayer-99-cape"
+              ? undefined
+              : [spec.skillId],
+          effects: [{ kind: "ownedItem", itemId: spec.capeItemId }],
+        },
+      ),
+    );
   }
 
   const ast = ctx.snapshot.skills[ASTROLOGY_SKILL_ID];
   if (
+    !routeOnly &&
     ast &&
     ctx.snapshot.astrologyConstellations &&
     ctx.snapshot.astrologyConstellations.length > 0 &&
     !(ast.level >= 99 && hasItemInBankOrEquipped(ctx.snapshot.items["melvorF:Astrology_Skillcape"]))
   ) {
     const lvlHours = ast.level < 99 ? ctx.estimateSkillHours(ASTROLOGY_SKILL_ID) : 0;
-    const gpHours = gpDeficitHours(ctx, shopGpCost(ctx, "melvorF:Astrology_Skillcape", 1_000_000));
+    const gpHours = gpDeficitHours(ctx, shopGpCost(ctx.snapshot, "melvorF:Astrology_Skillcape", 1_000_000));
     const acqHours = Math.max(0.05, lvlHours + gpHours);
     const baseB = planAstrologyFutureBudget(ctx, 1, 1);
     const capeB = planAstrologyFutureBudget(ctx, 1, 2);
@@ -1391,45 +1579,65 @@ function buildSkillcapeCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] 
   if (!hasItemInBankOrEquipped(ctx.snapshot.items["melvorF:Max_Skillcape"])) {
     const unmaxed = Object.values(ctx.snapshot.skills).filter((sk) => sk.level < 99).length;
     const realSkillHours = ctx.baselineSkillActiveTotalHours;
-    const maxCapeGp = shopGpCost(ctx, "melvorF:Max_Skillcape", 23_000_000);
+    const maxCapeGp = shopGpCost(ctx.snapshot, "melvorF:Max_Skillcape", 23_000_000);
     const gpHours = gpDeficitHours(ctx, maxCapeGp);
     const acqHours = Math.max(0.1, realSkillHours + gpHours);
     const hasFarmingCape = hasItemInBankOrEquipped(ctx.snapshot.items["melvorD:Farming_Skillcape"]);
-    out.push({
-      id: "max-skillcape",
-      name: "Max Skillcape",
-      category: "Cape Slot",
-      acquisitionHours: acqHours,
-      earlyPenaltyHours: gpHours,
-      scaleByRemainingFraction: false,
-      prerequisites: [
-        unmaxed > 0
-          ? `Reach Level 99 in remaining ${unmaxed} skills (~${formatHoursShort(realSkillHours)})`
-          : "All 24 Base Game skills are Lv 99",
-        `Buy Max Skillcape (${formatCount(maxCapeGp)} GP)`,
-      ],
-      applyModifiers: (m) => {
-        // Incremental multi-cape stacking beyond 1M GP single-skill capes you can already swap to individually.
-        m.hasSlayerBypass = true;
-        m.damageDealtToSlayerTasksPct = (m.damageDealtToSlayerTasksPct ?? 0) + 5;
-        m.slayerAreaNegationFlat = (m.slayerAreaNegationFlat ?? 0) + 25;
-        m.prayerPointCostPct = (m.prayerPointCostPct ?? 0) - 50;
-        m.magicDoubleRuneProvision = true;
-        m.summoningChargePreservationPct += 10;
-        if (!hasFarmingCape) m.farmingYieldBonusPct += 25;
-        // Max Skillcape cannot unlock before all 24 Base Game skills reach Lv 99, so skill leveling gets 0 speedup.
-        m.excludedSkillLevelingIds = "all";
-      },
-      rationale:
-        "Combines all 24 Base Game skillcapes (23M GP after all Lv 99s); credits only multi-cape stacking beyond individual 1M GP capes (Slayer, Prayer, Magic, Summoning, and Farming).",
-      navTarget: { kind: "shop", label: "Go to Shop" },
-    });
+    out.push(
+      withRoute(
+        {
+          id: "max-skillcape",
+          name: "Max Skillcape",
+          category: "Cape Slot",
+          acquisitionHours: acqHours,
+          earlyPenaltyHours: gpHours,
+          scaleByRemainingFraction: false,
+          prerequisites: [
+            unmaxed > 0
+              ? `Reach Level 99 in remaining ${unmaxed} skills (~${formatHoursShort(realSkillHours)})`
+              : "All 24 Base Game skills are Lv 99",
+            `Buy Max Skillcape (${formatCount(maxCapeGp)} GP)`,
+          ],
+          applyModifiers: (m) => {
+            // Incremental multi-cape stacking beyond 1M GP single-skill capes you can already swap to individually.
+            m.hasSlayerBypass = true;
+            m.damageDealtToSlayerTasksPct = (m.damageDealtToSlayerTasksPct ?? 0) + 5;
+            m.slayerAreaNegationFlat = (m.slayerAreaNegationFlat ?? 0) + 25;
+            m.prayerPointCostPct = (m.prayerPointCostPct ?? 0) - 50;
+            m.magicDoubleRuneProvision = true;
+            m.summoningChargePreservationPct += 10;
+            if (!hasFarmingCape) m.farmingYieldBonusPct += 25;
+            // Max Skillcape cannot unlock before all 24 Base Game skills reach Lv 99, so skill leveling gets 0 speedup.
+            m.excludedSkillLevelingIds = "all";
+          },
+          rationale:
+            "Combines all 24 Base Game skillcapes (23M GP after all Lv 99s); credits only multi-cape stacking beyond individual 1M GP capes (Slayer, Prayer, Magic, Summoning, and Farming).",
+          navTarget: { kind: "shop", label: "Go to Shop" },
+        },
+        {
+          setup: ["Max Skillcape"],
+          prerequisites: [
+            ...Object.values(ctx.snapshot.skills).map((skill) => ({
+              kind: "level" as const,
+              skillId: skill.id,
+              level: 99,
+            })),
+            ...(maxCapeGp > 0 ? [{ kind: "gp" as const, quantity: maxCapeGp }] : []),
+          ],
+          skillIds: undefined,
+          effects: [{ kind: "ownedItem", itemId: "melvorF:Max_Skillcape" }],
+        },
+      ),
+    );
   }
 
   return out;
 }
 
-function buildGodDungeonCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] {
+function buildGodDungeonCandidates(
+  ctx: UnlockPlannerContext,
+  routeOnly = false,
+): UnlockCandidate[] {
   const specs = [
     {
       id: "god-perpetual-haste",
@@ -1437,6 +1645,7 @@ function buildGodDungeonCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
       dungeonId: "melvorF:Air_God_Dungeon",
       prereqDungeons: ["melvorD:Volcanic_Cave"],
       name: "Perpetual Haste (Air God Upgrade)",
+      skillIds: ["melvorD:Crafting", "melvorD:Fletching"],
       apply: (m: SimModifiers) => {
         addSkillRec(m.skillIntervalBonusPct, "melvorD:Crafting", -15);
         addSkillRec(m.skillIntervalBonusPct, "melvorD:Fletching", -15);
@@ -1449,6 +1658,7 @@ function buildGodDungeonCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
       dungeonId: "melvorF:Water_God_Dungeon",
       prereqDungeons: ["melvorD:Volcanic_Cave", "melvorF:Air_God_Dungeon"],
       name: "Expanded Knowledge (Water God Upgrade)",
+      skillIds: ["melvorD:Herblore", "melvorD:Runecrafting"],
       apply: (m: SimModifiers) => {
         addSkillRec(m.skillIntervalBonusPct, "melvorD:Herblore", -15);
         addSkillRec(m.skillIntervalBonusPct, "melvorD:Runecrafting", -15);
@@ -1461,6 +1671,7 @@ function buildGodDungeonCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
       dungeonId: "melvorF:Earth_God_Dungeon",
       prereqDungeons: ["melvorD:Volcanic_Cave", "melvorF:Air_God_Dungeon", "melvorF:Water_God_Dungeon"],
       name: "Master of Nature (Earth God Upgrade)",
+      skillIds: ["melvorD:Mining", "melvorD:Woodcutting"],
       apply: (m: SimModifiers) => {
         addSkillRec(m.skillIntervalBonusPct, "melvorD:Mining", -15);
         addSkillRec(m.skillIntervalBonusPct, "melvorD:Woodcutting", -15);
@@ -1478,6 +1689,7 @@ function buildGodDungeonCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
         "melvorF:Earth_God_Dungeon",
       ],
       name: "Art of Control (Fire God Upgrade)",
+      skillIds: ["melvorD:Cooking", "melvorD:Firemaking", "melvorD:Smithing"],
       apply: (m: SimModifiers) => {
         addSkillRec(m.skillIntervalBonusPct, "melvorD:Cooking", -15);
         addSkillRec(m.skillIntervalBonusPct, "melvorD:Firemaking", -15);
@@ -1504,11 +1716,11 @@ function buildGodDungeonCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
         prerequisites.push(`Clear ${reqDung.name} first (~${formatHoursShort(hrs)})`);
       }
     }
-    const upgradeGp = shopGpCost(ctx, spec.upgradeId, 50_000_000);
+    const upgradeGp = shopGpCost(ctx.snapshot, spec.upgradeId, 50_000_000);
     const gpHrs = gpDeficitHours(ctx, upgradeGp);
     let readyDrPenalty = 0;
     let targetDrPct = 35;
-    if (!done) {
+    if (!done && !routeOnly) {
       const ownedClear = evaluateDetailedDungeonClear({
         snapshot: ctx.snapshot,
         dungeonId: spec.dungeonId,
@@ -1541,7 +1753,7 @@ function buildGodDungeonCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
     }
     if (gpHrs > 0) prerequisites.push(`Save ${formatCount(upgradeGp)} GP (~${formatHoursShort(gpHrs)})`);
 
-    out.push({
+    const candidate: UnlockCandidate = {
       id: spec.id,
       name: spec.name,
       category: "God Dungeon Upgrade",
@@ -1563,12 +1775,35 @@ function buildGodDungeonCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
       },
       rationale: spec.rationale,
       navTarget: { kind: "shop", label: "Go to Shop" },
-    });
+    };
+    const shopReqs = shopRouteRequirementsForId(ctx.snapshot, spec.upgradeId);
+    out.push(
+      shopReqs === null
+        ? candidate
+        : withRoute(candidate, {
+            setup: [spec.name],
+            prerequisites: [
+              ...spec.prereqDungeons.map((dungeonId) => ({
+                kind: "clear" as const,
+                dungeonId,
+                count: 1,
+              })),
+              { kind: "clear", dungeonId: spec.dungeonId, count: 1 },
+              ...shopReqs.filter((requirement) => requirement.kind !== "gp"),
+              { kind: "gp", quantity: upgradeGp },
+            ],
+            skillIds: spec.skillIds,
+            effects: [{ kind: "shopPurchase", purchaseId: spec.upgradeId }],
+          }),
+    );
   }
   return out;
 }
 
-function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] {
+function buildStaticGearAndFeatureCandidates(
+  ctx: UnlockPlannerContext,
+  routeOnly = false,
+): UnlockCandidate[] {
   const s = ctx.snapshot;
   const out: UnlockCandidate[] = [];
 
@@ -1583,24 +1818,39 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
     ];
     const missing = reqIds.filter((id) => (s.items[id]?.bankQty ?? 0) < 1);
     const gatherHrs = missing.reduce((sum, id) => sum + (ctx.unitHours.get(id) ?? 0.05), 0);
-    out.push({
-      id: "clue-chasers-insignia",
-      name: "Clue Chasers Insignia",
-      category: "Skilling Amulet",
-      acquisitionHours: Math.max(0.05, gatherHrs),
-      earlyPenaltyHours: Math.max(0.02, gatherHrs),
-      prerequisites:
-        missing.length > 0
-          ? [`Gather ${missing.length} bank-order items in Tab 0`]
-          : ["Arrange the 6 items in Bank Tab 0 slots 1-6"],
-      applyModifiers: (m) => {
-        applyItemModifiersOrFallback(s, "melvorD:Clue_Chasers_Insignia", m, (mods) => {
-          mods.offItemChancePct += 10;
-        });
-      },
-      rationale: "+10% chance for Global Rares, Mastery Tokens, Bird Nests, Gems, and Coal across skilling.",
-      navTarget: { kind: "skill", skillId: "melvorD:Woodcutting", label: "Go to Woodcutting" },
-    });
+    out.push(
+      withRoute(
+        {
+          id: "clue-chasers-insignia",
+          name: "Clue Chasers Insignia",
+          category: "Skilling Amulet",
+          acquisitionHours: Math.max(0.05, gatherHrs),
+          earlyPenaltyHours: Math.max(0.02, gatherHrs),
+          prerequisites:
+            missing.length > 0
+              ? [`Gather ${missing.length} bank-order items in Tab 0`]
+              : ["Arrange the 6 items in Bank Tab 0 slots 1-6"],
+          applyModifiers: (m) => {
+            applyItemModifiersOrFallback(s, "melvorD:Clue_Chasers_Insignia", m, (mods) => {
+              mods.offItemChancePct += 10;
+            });
+          },
+          rationale: "+10% chance for Global Rares, Mastery Tokens, Bird Nests, Gems, and Coal across skilling.",
+          navTarget: { kind: "skill", skillId: "melvorD:Woodcutting", label: "Go to Woodcutting" },
+        },
+        {
+          setup: ["Clue Chasers Insignia"],
+          prerequisites: reqIds.map((itemId) => ({
+            kind: "item" as const,
+            itemId,
+            quantity: 1,
+            consume: false,
+          })),
+          skillIds: undefined,
+          effects: [{ kind: "ownedItem", itemId: "melvorD:Clue_Chasers_Insignia" }],
+        },
+      ),
+    );
   }
 
   // Ancient Ring of Mastery / Skills: Secret Area geometric expectation from live fishingAreas & fishingSpecialWeights.
@@ -1717,8 +1967,10 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
   }
 
   if (!s.shopPurchasedIds.includes("melvorD:Multi_Tree")) {
-    const gpHrs = gpDeficitHours(ctx, shopGpCost(ctx, "melvorD:Multi_Tree", 1_000_000));
-    out.push({
+    const multiTreeGp = shopGpCost(ctx.snapshot, "melvorD:Multi_Tree", 1_000_000);
+    const gpHrs = gpDeficitHours(ctx, multiTreeGp);
+    const shopReqs = shopRouteRequirementsForId(ctx.snapshot, "melvorD:Multi_Tree");
+    const candidate: UnlockCandidate = {
       id: "multi-tree",
       name: "Multi-Tree Upgrade",
       category: "Shop Upgrade",
@@ -1730,7 +1982,21 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
       },
       rationale: "Lets you cut two trees simultaneously, nearly doubling Woodcutting XP and Mastery speed.",
       navTarget: { kind: "shop", label: "Go to Shop" },
-    });
+    };
+    out.push(
+      shopReqs === null
+        ? candidate
+        : withRoute(candidate, {
+            setup: ["Multi-Tree Upgrade"],
+            prerequisites: [
+              ...shopReqs.filter((requirement) => requirement.kind !== "gp" && requirement.kind !== "slayerCoins"),
+              ...(multiTreeGp > 0 ? [{ kind: "gp" as const, quantity: multiTreeGp }] : []),
+              ...shopReqs.filter((requirement) => requirement.kind === "slayerCoins"),
+            ],
+            skillIds: ["melvorD:Woodcutting"],
+            effects: [{ kind: "shopPurchase", purchaseId: "melvorD:Multi_Tree" }],
+          }),
+    );
   }
 
   const ag = s.skills[AGILITY_SKILL_ID];
@@ -1750,28 +2016,42 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
         if (missing > 0) itemHrs += missing * (ctx.unitHours.get(ic.itemId) ?? 0.002);
       }
       const acqHours = Math.max(0.2, agHrs + gpHrs + itemHrs);
-      out.push({
-        id: pillar.id === "melvorF:PillarofSkilling" ? "agility-pillar-skilling" : `agility-pillar-${pillar.id.replace(/^melvor[DF]:/, "").toLowerCase()}`,
-        name: `Agility ${pillar.name}`,
-        category: "Agility",
-        acquisitionHours: acqHours,
-        earlyPenaltyHours: Math.max(0.15, itemHrs + gpHrs * 0.4),
-        scaleByRemainingFraction: agHrs > 2,
-        prepTargetSkillId: AGILITY_SKILL_ID,
-        prerequisites: [
-          ...(ag && ag.level < pillar.level ? [`Reach Agility ${pillar.level} (~${formatHoursShort(agHrs)})`] : []),
-          ...(gpHrs > 0 ? [`Save ${formatCount(pillar.liveGpCost)} GP (~${formatHoursShort(gpHrs)})`] : [`Build ${pillar.name} in Slot 10`]),
-        ],
-        applyModifiers: (m) => {
-          if (builtPillar) {
-            for (const eff of builtPillar.modifiers) applyModEffect(eff, -1, m);
-          }
-          for (const eff of pillar.modifiers) applyModEffect(eff, 1, m);
-          if (ag && ag.level < pillar.level) m.excludedSkillLevelingIds = new Set([AGILITY_SKILL_ID]);
-        },
-        rationale: `Builds ${pillar.name} in Agility Slot 10 using live build costs and modifiers.`,
-        navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
-      });
+      out.push(
+        withRoute(
+          {
+            id: pillar.id === "melvorF:PillarofSkilling" ? "agility-pillar-skilling" : `agility-pillar-${pillar.id.replace(/^melvor[DF]:/, "").toLowerCase()}`,
+            name: `Agility ${pillar.name}`,
+            category: "Agility",
+            acquisitionHours: acqHours,
+            earlyPenaltyHours: Math.max(0.15, itemHrs + gpHrs * 0.4),
+            scaleByRemainingFraction: agHrs > 2,
+            prepTargetSkillId: AGILITY_SKILL_ID,
+            prerequisites: [
+              ...(ag && ag.level < pillar.level ? [`Reach Agility ${pillar.level} (~${formatHoursShort(agHrs)})`] : []),
+              ...(gpHrs > 0 ? [`Save ${formatCount(pillar.liveGpCost)} GP (~${formatHoursShort(gpHrs)})`] : [`Build ${pillar.name} in Slot 10`]),
+            ],
+            applyModifiers: (m) => {
+              if (builtPillar) {
+                for (const eff of builtPillar.modifiers) applyModEffect(eff, -1, m);
+              }
+              for (const eff of pillar.modifiers) applyModEffect(eff, 1, m);
+              if (ag && ag.level < pillar.level) m.excludedSkillLevelingIds = new Set([AGILITY_SKILL_ID]);
+            },
+            rationale: `Builds ${pillar.name} in Agility Slot 10 using live build costs and modifiers.`,
+            navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
+          },
+          {
+            setup: [pillar.name],
+            prerequisites: [
+              { kind: "level", skillId: AGILITY_SKILL_ID, level: pillar.level },
+              ...(pillar.liveGpCost > 0 ? [{ kind: "gp" as const, quantity: pillar.liveGpCost }] : []),
+              ...itemRequirements(pillar.liveItemCosts),
+            ],
+            skillIds: effectedSkills(pillar.modifiers),
+            effects: [{ kind: "agilityPillar", pillarId: pillar.id }],
+          },
+        ),
+      );
     }
   } else if (s.agilityBuiltPillarId !== "melvorF:PillarofSkilling") {
     const ag = s.skills[AGILITY_SKILL_ID];
@@ -1783,29 +2063,44 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
       goldNeed * (ctx.unitHours.get("melvorD:Gold_Bar") ?? 0.002) +
       silverNeed * (ctx.unitHours.get("melvorD:Silver_Bar") ?? 0.002);
     const acqHours = Math.max(0.5, agHrs + gpHrs + barHrs);
-    out.push({
-      id: "agility-pillar-skilling",
-      name: "Agility Pillar of Skilling",
-      category: "Agility",
-      acquisitionHours: acqHours,
-      earlyPenaltyHours: Math.max(0.25, barHrs + gpHrs * 0.4),
-      scaleByRemainingFraction: true,
-      prepTargetSkillId: AGILITY_SKILL_ID,
-      prerequisites: [
-        ...(ag && ag.level < 99 ? [`Reach Agility 99 (~${formatHoursShort(agHrs)})`] : []),
-        ...(barHrs > 0.2 ? [`Supply ${formatCount(goldNeed)} Gold & ${formatCount(silverNeed)} Silver Bars`] : []),
-        ...(gpHrs > 0 ? [`Save 50M GP (~${formatHoursShort(gpHrs)})`] : ["Build Pillar of Skilling in Slot 10"]),
-      ],
-      applyModifiers: (m) => {
-        m.globalDoublingPct += 3;
-        m.globalPreservationPct += 3;
-        m.globalMasteryXpPct += 2;
-        m.farmingYieldBonusPct += 10;
-        if (ag && ag.level < 99) m.excludedSkillLevelingIds = new Set([AGILITY_SKILL_ID]);
-      },
-      rationale: "+3% global Doubling, +3% global Preservation, +2% Mastery XP, and +10% Farming crop yield.",
-      navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
-    });
+    out.push(
+      withRoute(
+        {
+          id: "agility-pillar-skilling",
+          name: "Agility Pillar of Skilling",
+          category: "Agility",
+          acquisitionHours: acqHours,
+          earlyPenaltyHours: Math.max(0.25, barHrs + gpHrs * 0.4),
+          scaleByRemainingFraction: true,
+          prepTargetSkillId: AGILITY_SKILL_ID,
+          prerequisites: [
+            ...(ag && ag.level < 99 ? [`Reach Agility 99 (~${formatHoursShort(agHrs)})`] : []),
+            ...(barHrs > 0.2 ? [`Supply ${formatCount(goldNeed)} Gold & ${formatCount(silverNeed)} Silver Bars`] : []),
+            ...(gpHrs > 0 ? [`Save 50M GP (~${formatHoursShort(gpHrs)})`] : ["Build Pillar of Skilling in Slot 10"]),
+          ],
+          applyModifiers: (m) => {
+            m.globalDoublingPct += 3;
+            m.globalPreservationPct += 3;
+            m.globalMasteryXpPct += 2;
+            m.farmingYieldBonusPct += 10;
+            if (ag && ag.level < 99) m.excludedSkillLevelingIds = new Set([AGILITY_SKILL_ID]);
+          },
+          rationale: "+3% global Doubling, +3% global Preservation, +2% Mastery XP, and +10% Farming crop yield.",
+          navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
+        },
+        {
+          setup: ["Pillar of Skilling"],
+          prerequisites: [
+            { kind: "level", skillId: AGILITY_SKILL_ID, level: 99 },
+            { kind: "gp", quantity: 50_000_000 },
+            { kind: "item", itemId: "melvorD:Gold_Bar", quantity: 5000, consume: true },
+            { kind: "item", itemId: "melvorD:Silver_Bar", quantity: 5000, consume: true },
+          ],
+          skillIds: undefined,
+          effects: [{ kind: "agilityPillar", pillarId: "melvorF:PillarofSkilling" }],
+        },
+      ),
+    );
   }
 
   if (!s.pets["melvorF:Otto"]?.unlocked) {
@@ -2015,7 +2310,8 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
     if (autoDiscoveredIds.has(slug)) continue;
     autoDiscoveredIds.add(slug);
 
-    out.push({
+    const shopRouteReqs = shopRouteRequirements(s, p);
+    const shopCandidate: UnlockCandidate = {
       id: `shop-${slug}`,
       name: p.name,
       category: isAutoEat ? "Combat Safety" : isShopPet ? "Township Shop Pet" : isSkillingGloves ? "Skilling Gloves" : "Shop Upgrade",
@@ -2030,7 +2326,20 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
         ? "Raises Auto-Eat threshold to unlock safer idle combat and higher-tier dungeon clears."
         : `Permanent Shop upgrade (${p.name}) auto-discovered from live Base Game shop modifiers.`,
       navTarget: { kind: "shop", label: "Go to Shop" },
-    });
+    };
+    out.push(
+      shopRouteReqs === null
+        ? shopCandidate
+        : withRoute(shopCandidate, {
+            setup: [p.name],
+            prerequisites: shopRouteReqs,
+            skillIds: effectedSkills(p.modifiers),
+            effects: [
+              { kind: "shopPurchase", purchaseId: p.id },
+              ...p.containsItemIds.map((itemId) => ({ kind: "ownedItem" as const, itemId })),
+            ],
+          }),
+    );
   }
 
   // Aorpheat's Signet Ring: +10% Global Item Doubling, -5% Combat Loot Doubling, and +100% GP from
@@ -2047,20 +2356,33 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
       m.combatGpGainPct += 100;
     };
     if (hasA && hasB) {
-      out.push({
-        id: "aorpheats-signet-ring",
-        name: "Combine Aorpheat's Signet Ring",
-        category: "Skilling Ring",
-        acquisitionHours: 0.02,
-        earlyPenaltyHours: 0,
-        scaleByRemainingFraction: false,
-        prerequisites: ["Click Signet Ring Half (a) + (b) in Bank to combine"],
-        applyModifiers: (m) => {
-          applyItemModifiersOrFallback(s, "melvorD:Aorpheats_Signet_Ring", m, applySignetFallback);
-        },
-        rationale: "Instant combine for +10% Global Item Doubling (-5% net Combat Loot Doubling) and +100% GP from Thieving, Agility, and Combat.",
-        navTarget: { kind: "skill", skillId: "melvorD:Crafting", label: "Go to Bank" },
-      });
+      out.push(
+        withRoute(
+          {
+            id: "aorpheats-signet-ring",
+            name: "Combine Aorpheat's Signet Ring",
+            category: "Skilling Ring",
+            acquisitionHours: 0.02,
+            earlyPenaltyHours: 0,
+            scaleByRemainingFraction: false,
+            prerequisites: ["Click Signet Ring Half (a) + (b) in Bank to combine"],
+            applyModifiers: (m) => {
+              applyItemModifiersOrFallback(s, "melvorD:Aorpheats_Signet_Ring", m, applySignetFallback);
+            },
+            rationale: "Instant combine for +10% Global Item Doubling (-5% net Combat Loot Doubling) and +100% GP from Thieving, Agility, and Combat.",
+            navTarget: { kind: "skill", skillId: "melvorD:Crafting", label: "Go to Bank" },
+          },
+          {
+            setup: ["Combine Aorpheat's Signet Ring"],
+            prerequisites: [
+              { kind: "item", itemId: "melvorD:Signet_Ring_Half_A", quantity: 1, consume: true },
+              { kind: "item", itemId: "melvorD:Signet_Ring_Half_B", quantity: 1, consume: true },
+            ],
+            skillIds: undefined,
+            effects: [{ kind: "ownedItem", itemId: "melvorD:Aorpheats_Signet_Ring" }],
+          },
+        ),
+      );
     } else if (!s.globalModifiers.allowSignetDrops && hasTopaz) {
       out.push({
         id: "aorpheats-signet-ring",
@@ -2160,7 +2482,7 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
   }
 
   // Locked GP Summoning Synergies (Leprechaun+Monkey, Leprechaun+Devil, Pig+Octopus) when GP farming is a real bottleneck.
-  if ((ctx.activeGpFarmHours ?? 0) > 2 && s.skills[SUMMONING_SKILL_ID]) {
+  if ((routeOnly || (ctx.activeGpFarmHours ?? 0) > 2) && s.skills[SUMMONING_SKILL_ID]) {
     const unlockedSyn = new Set(s.unlockedSummoningSynergies ?? []);
     const gpSynSpecs: ReadonlyArray<{
       id: string;
@@ -2212,24 +2534,37 @@ function buildStaticGearAndFeatureCandidates(ctx: UnlockPlannerContext): UnlockC
       const missingMarks = Math.max(0, 16 - mA) + Math.max(0, 16 - mB);
       const markHrs = missingMarks * 0.25;
       const acq = Math.max(0.5, lvlGap + markHrs);
-      out.push({
-        id: gpSyn.id,
-        name: gpSyn.name,
-        category: "GP Synergy",
-        acquisitionHours: acq,
-        earlyPenaltyHours: Math.max(0.25, markHrs * 0.4),
-        scaleByRemainingFraction: false,
-        prepTargetSkillId: gpSyn.targetSkillId,
-        prerequisites: [
-          ...(lvlGap > 0.1 ? [`Reach Summoning Lv ${gpSyn.lvlReq}`] : []),
-          ...(missingMarks > 0 ? [`Discover ~${missingMarks} more marks for ${shortId(gpSyn.famA)} & ${shortId(gpSyn.famB)}`] : []),
-        ],
-        applyModifiers: (m) => {
-          m.unlockedSynergyKeys = new Set([...(m.unlockedSynergyKeys ?? []), gpSyn.key]);
-        },
-        rationale: gpSyn.rationale,
-        navTarget: { kind: "skill", skillId: SUMMONING_SKILL_ID, label: "Go to Summoning" },
-      });
+      out.push(
+        withRoute(
+          {
+            id: gpSyn.id,
+            name: gpSyn.name,
+            category: "GP Synergy",
+            acquisitionHours: acq,
+            earlyPenaltyHours: Math.max(0.25, markHrs * 0.4),
+            scaleByRemainingFraction: false,
+            prepTargetSkillId: gpSyn.targetSkillId,
+            prerequisites: [
+              ...(lvlGap > 0.1 ? [`Reach Summoning Lv ${gpSyn.lvlReq}`] : []),
+              ...(missingMarks > 0 ? [`Discover ~${missingMarks} more marks for ${shortId(gpSyn.famA)} & ${shortId(gpSyn.famB)}`] : []),
+            ],
+            applyModifiers: (m) => {
+              m.unlockedSynergyKeys = new Set([...(m.unlockedSynergyKeys ?? []), gpSyn.key]);
+            },
+            rationale: gpSyn.rationale,
+            navTarget: { kind: "skill", skillId: SUMMONING_SKILL_ID, label: "Go to Summoning" },
+          },
+          {
+            setup: [gpSyn.name],
+            prerequisites: [
+              { kind: "level", skillId: SUMMONING_SKILL_ID, level: gpSyn.lvlReq },
+              { kind: "mark", familiarId: gpSyn.famA, count: 16 },
+              { kind: "mark", familiarId: gpSyn.famB, count: 16 },
+            ],
+            skillIds: [gpSyn.targetSkillId],
+          },
+        ),
+      );
     }
   }
 
@@ -2284,28 +2619,41 @@ function buildTownshipOutfitCandidates(ctx: UnlockPlannerContext): UnlockCandida
   }
 
   if (unlockedPieces.length > 0) {
-    const gpCost = unlockedPieces.reduce((sum, p) => sum + shopGpCost(ctx, p.itemId, 100_000), 0);
+    const gpCost = unlockedPieces.reduce((sum, p) => sum + shopGpCost(ctx.snapshot, p.itemId, 100_000), 0);
     const gpHrs = gpDeficitHours(ctx, gpCost);
     const skillsList = [...new Set(unlockedPieces.map((p) => p.skillName))];
-    out.push({
-      id: "township-outfits-unlocked",
-      name: `Buy Unlocked Skilling Outfits (${unlockedPieces.length} pcs)`,
-      category: "Township Outfits",
-      acquisitionHours: Math.max(0.02, gpHrs),
-      earlyPenaltyHours: gpHrs,
-      scaleByRemainingFraction: false,
-      prerequisites: [
-        `Already unlocked (${s.townshipTasksCompleted} Township tasks): ${skillsList.slice(0, 4).join(", ")}${skillsList.length > 4 ? ` +${skillsList.length - 4}` : ""}`,
-        `${formatCount(gpCost)} GP in Shop → Township`,
-      ],
-      applyModifiers: (m) => {
-        for (const p of unlockedPieces) {
-          addSkillRec(m.skillXpBonusPct, p.skillId, 2);
-        }
-      },
-      rationale: "+2% Skill XP per piece on remaining Lv < 99 skills for only 100k GP each in Shop.",
-      navTarget: { kind: "shop", label: "Go to Shop" },
-    });
+    out.push(
+      withRoute(
+        {
+          id: "township-outfits-unlocked",
+          name: `Buy Unlocked Skilling Outfits (${unlockedPieces.length} pcs)`,
+          category: "Township Outfits",
+          acquisitionHours: Math.max(0.02, gpHrs),
+          earlyPenaltyHours: gpHrs,
+          scaleByRemainingFraction: false,
+          prerequisites: [
+            `Already unlocked (${s.townshipTasksCompleted} Township tasks): ${skillsList.slice(0, 4).join(", ")}${skillsList.length > 4 ? ` +${skillsList.length - 4}` : ""}`,
+            `${formatCount(gpCost)} GP in Shop → Township`,
+          ],
+          applyModifiers: (m) => {
+            for (const p of unlockedPieces) {
+              addSkillRec(m.skillXpBonusPct, p.skillId, 2);
+            }
+          },
+          rationale: "+2% Skill XP per piece on remaining Lv < 99 skills for only 100k GP each in Shop.",
+          navTarget: { kind: "shop", label: "Go to Shop" },
+        },
+        {
+          setup: ["Township skilling outfits"],
+          prerequisites: gpCost > 0 ? [{ kind: "gp", quantity: gpCost }] : [],
+          skillIds: [...new Set(unlockedPieces.map((p) => p.skillId))],
+          effects: unlockedPieces.flatMap((p) => [
+            { kind: "shopPurchase" as const, purchaseId: shopPurchaseIdForItem(s, p.itemId) },
+            { kind: "ownedItem" as const, itemId: p.itemId },
+          ]),
+        },
+      ),
+    );
   }
 
   if (lockedPieces.length > 0) {
@@ -2325,7 +2673,7 @@ function buildTownshipOutfitCandidates(ctx: UnlockPlannerContext): UnlockCandida
         .sort((a, b) => a - b);
       taskHours = taskCosts.slice(0, missingTasks).reduce((sum, h) => sum + h, 0);
     }
-    const gpCost = lockedPieces.reduce((sum, p) => sum + shopGpCost(ctx, p.itemId, 100_000), 0);
+    const gpCost = lockedPieces.reduce((sum, p) => sum + shopGpCost(ctx.snapshot, p.itemId, 100_000), 0);
     const gpHrs = gpDeficitHours(ctx, gpCost);
     const acq = Math.max(0.25, taskHours + gpHrs);
     out.push({
@@ -2484,7 +2832,8 @@ const AGILITY_OBSTACLE_SPECS: Record<string, ObstacleSpec> = {
 
 function buildAgilityPresetCandidates(
   ctx: UnlockPlannerContext,
-  agilityTopK = 3
+  agilityTopK = 3,
+  routeOnly = false,
 ): UnlockCandidate[] {
   const ag = ctx.snapshot.skills[AGILITY_SKILL_ID];
   if (!ag || ((ctx.snapshot.agilityBuiltObstacleIds?.length ?? 0) === 0 && ag.level < 30)) {
@@ -2527,6 +2876,78 @@ function buildAgilityPresetCandidates(
         list.push(obs);
         byCat.set(obs.category, list);
       }
+    }
+
+    const routeRequirements = (
+      obs: typeof catalogObstacles[number],
+    ): RoutedUnlockRequirement[] => [
+      { kind: "level", skillId: AGILITY_SKILL_ID, level: obs.level },
+      ...(obs.skillReqs ?? []).map((req) => ({
+        kind: "level" as const,
+        skillId: req.skillId,
+        level: req.level,
+      })),
+      ...(obs.liveGpCost > 0 ? [{ kind: "gp" as const, quantity: obs.liveGpCost }] : []),
+      ...((obs.liveScCost ?? 0) > 0
+        ? [{ kind: "slayerCoins" as const, quantity: obs.liveScCost! }]
+        : []),
+      ...itemRequirements(obs.liveItemCosts),
+    ];
+
+    if (routeOnly) {
+      const routeOut: UnlockCandidate[] = [];
+      for (const obs of [...catalogObstacles].sort(
+        (a, b) => a.category - b.category || a.level - b.level || a.id.localeCompare(b.id),
+      )) {
+        const prev = builtByCat.get(obs.category);
+        if (prev && prev.id === obs.id) continue;
+        const deltaMods = emptySimModifiers();
+        let anyModeled = false;
+        if (prev && applyObsMods(prev, -1, deltaMods)) anyModeled = true;
+        if (applyObsMods(obs, 1, deltaMods)) anyModeled = true;
+        if (!anyModeled) continue;
+        const slug = obs.id
+          .replace(/^melvor[DF]:/, "")
+          .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "");
+        routeOut.push(
+          withRoute(
+            {
+              id: `agility-slot-${obs.category}-${slug}`,
+              name: `Agility Slot ${obs.category + 1}: ${obs.name}`,
+              category: "Agility Course",
+              acquisitionHours: 0,
+              earlyPenaltyHours: 0,
+              scaleByRemainingFraction: false,
+              prepTargetSkillId: AGILITY_SKILL_ID,
+              prerequisites: [`Swap in ${obs.name}`],
+              applyModifiers: (m) => {
+                if (prev) applyObsMods(prev, -1, m);
+                applyObsMods(obs, 1, m);
+              },
+              rationale: "Per-slot Agility obstacle swap using live obstacle modifiers and build costs.",
+              navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
+            },
+            {
+              setup: [`Agility Slot ${obs.category + 1}: ${obs.name}`],
+              prerequisites: routeRequirements(obs),
+              skillIds: effectedSkills(obs.modifiers),
+              effects: [
+                {
+                  kind: "agilityObstacle",
+                  obstacleId: obs.id,
+                  category: obs.category,
+                  ...(prev ? { replacesId: prev.id } : {}),
+                },
+              ],
+              conflictGroup: `agility-slot:${obs.category}`,
+            },
+          ),
+        );
+      }
+      return routeOut;
     }
 
     const winningSwaps: Array<{
@@ -2634,29 +3055,42 @@ function buildAgilityPresetCandidates(
     if (winningSwaps.length === 0) return [];
     const totalAcq = Math.max(0.05, winningSwaps.reduce((s, w) => s + w.acqHours, 0));
     return [
-      {
-        id: "agility-course-optimal",
-        name: "Optimize Agility Course",
-        category: "Agility Course",
-        acquisitionHours: totalAcq,
-        earlyPenaltyHours: totalAcq,
-        scaleByRemainingFraction: false,
-        prepTargetSkillId: AGILITY_SKILL_ID,
-        prerequisites: [
-          `Swap ${winningSwaps.length} obstacle(s): ${winningSwaps.map((w) => w.next.name).join(", ")}`,
-        ],
-        actionPlan: winningSwaps.map(
-          (w) => `Slot ${w.cat + 1}: ${w.prev ? w.prev.name : "Empty"} → ${w.next.name}`
-        ),
-        applyModifiers: (m) => {
-          for (const w of winningSwaps) {
-            if (w.prev) applyObsMods(w.prev, -1, m);
-            applyObsMods(w.next, 1, m);
-          }
+      withRoute(
+        {
+          id: "agility-course-optimal",
+          name: "Optimize Agility Course",
+          category: "Agility Course",
+          acquisitionHours: totalAcq,
+          earlyPenaltyHours: totalAcq,
+          scaleByRemainingFraction: false,
+          prepTargetSkillId: AGILITY_SKILL_ID,
+          prerequisites: [
+            `Swap ${winningSwaps.length} obstacle(s): ${winningSwaps.map((w) => w.next.name).join(", ")}`,
+          ],
+          actionPlan: winningSwaps.map(
+            (w) => `Slot ${w.cat + 1}: ${w.prev ? w.prev.name : "Empty"} → ${w.next.name}`
+          ),
+          applyModifiers: (m) => {
+            for (const w of winningSwaps) {
+              if (w.prev) applyObsMods(w.prev, -1, m);
+              applyObsMods(w.next, 1, m);
+            }
+          },
+          rationale: "Per-slot Agility course optimization using live obstacle modifiers and build costs.",
+          navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
         },
-        rationale: "Per-slot Agility course optimization using live obstacle modifiers and build costs.",
-        navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
-      },
+        {
+          setup: winningSwaps.map((w) => `Slot ${w.cat + 1}: ${w.next.name}`),
+          prerequisites: winningSwaps.flatMap((w) => routeRequirements(w.next)),
+          skillIds: effectedSkills(winningSwaps.flatMap((w) => w.next.modifiers)),
+          effects: winningSwaps.map((w) => ({
+            kind: "agilityObstacle" as const,
+            obstacleId: w.next.id,
+            category: w.cat,
+            ...(w.prev ? { replacesId: w.prev.id } : {}),
+          })),
+        },
+      ),
     ];
   }
   const builtSet = new Set(ctx.snapshot.agilityBuiltObstacleIds ?? []);
@@ -2720,27 +3154,46 @@ function buildAgilityPresetCandidates(
     const gpHrs = gpDeficitHours(ctx, gpNeed);
     const acq = Math.max(0.05, toSwap.length * 0.05 + itemCostHours + gpHrs);
     const shortNames = toSwap.map((o) => o.id.replace("melvorF:", ""));
-    out.push({
-      id: preset.id,
-      name: preset.name,
-      category: "Agility Course",
-      acquisitionHours: acq,
-      earlyPenaltyHours: acq,
-      scaleByRemainingFraction: false,
-      prepTargetSkillId: AGILITY_SKILL_ID,
-      prerequisites: [
-        `Swap ${toSwap.length} obstacle(s): ${shortNames.join(", ")}`,
-      ],
-      applyModifiers: (m) => {
-        for (const obs of toSwap) {
-          const prev = builtByCat.get(obs.cat);
-          if (prev) prev.apply(m, -1);
-          obs.apply(m, 1);
-        }
-      },
-      rationale: preset.rationale,
-      navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
-    });
+    out.push(
+      withRoute(
+        {
+          id: preset.id,
+          name: preset.name,
+          category: "Agility Course",
+          acquisitionHours: acq,
+          earlyPenaltyHours: acq,
+          scaleByRemainingFraction: false,
+          prepTargetSkillId: AGILITY_SKILL_ID,
+          prerequisites: [
+            `Swap ${toSwap.length} obstacle(s): ${shortNames.join(", ")}`,
+          ],
+          applyModifiers: (m) => {
+            for (const obs of toSwap) {
+              const prev = builtByCat.get(obs.cat);
+              if (prev) prev.apply(m, -1);
+              obs.apply(m, 1);
+            }
+          },
+          rationale: preset.rationale,
+          navTarget: { kind: "skill", skillId: AGILITY_SKILL_ID, label: "Go to Agility" },
+        },
+        {
+          setup: [preset.name],
+          prerequisites: toSwap.flatMap((obs) => [
+            { kind: "level" as const, skillId: AGILITY_SKILL_ID, level: obs.levelReq },
+            ...(obs.gpCost > 0 ? [{ kind: "gp" as const, quantity: obs.gpCost }] : []),
+            ...itemRequirements(obs.itemCosts),
+          ]),
+          skillIds: undefined,
+          effects: toSwap.map((obs) => ({
+            kind: "agilityObstacle" as const,
+            obstacleId: obs.id,
+            category: obs.cat,
+            ...(builtByCat.get(obs.cat) ? { replacesId: builtByCat.get(obs.cat)!.id } : {}),
+          })),
+        },
+      ),
+    );
   }
   return out;
 }
@@ -2833,13 +3286,186 @@ const POTION_PREP_SPECS: readonly PotionPrepSpec[] = [
   },
 ];
 
-function buildPotionPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] {
+function potionRouteMetadata(
+  targetSkillId: string | undefined,
+  actionId: string,
+  levelReq: number,
+  tierThreshold: number,
+  tierItemId: string,
+  effectiveChargesPerPotion: number,
+  tierName: string,
+): Omit<RoutedUnlockMeta, "conflictGroup"> {
+  return {
+    setup: [tierName],
+    prerequisites: [
+      { kind: "level", skillId: HERBLORE_SKILL_ID, level: levelReq },
+      ...(tierThreshold > 1
+        ? [{ kind: "mastery" as const, skillId: HERBLORE_SKILL_ID, actionId, level: tierThreshold }]
+        : []),
+    ],
+    skillIds: targetSkillId ? [targetSkillId] : undefined,
+    recurring: {
+      skillIds: targetSkillId ? [targetSkillId] : undefined,
+      items: [
+        {
+          itemId: tierItemId,
+          quantityPerAction: 1 / effectiveChargesPerPotion,
+          firstActionQuantity: 1,
+        },
+      ],
+    },
+  };
+}
+
+function buildPotionPrepCandidates(
+  ctx: UnlockPlannerContext,
+  routeOnly = false,
+): UnlockCandidate[] {
   const herb = ctx.snapshot.skills[HERBLORE_SKILL_ID];
   if (!herb) return [];
   const out: UnlockCandidate[] = [];
   const herbPres = effectivePreservationRatio(herb.preservationPct, herb.preservationCapPct - BASE_PRESERVATION_CAP_PCT, false);
 
   const catalogPotions = ctx.snapshot.potionCatalog ?? [];
+  if (routeOnly) {
+    const tierLevels = ctx.snapshot.skillCatalog?.herbloreTierMasteryLevels ?? [1, 20, 50, 90];
+    const flatExtraCharges = ctx.snapshot.globalModifiers.flatPotionCharges ?? 0;
+    const potPresFrac = Math.min(0.8, Math.max(0, (ctx.snapshot.globalModifiers.potionPreservationPct ?? 0) / 100));
+    if (catalogPotions.length > 0) {
+      for (const pot of catalogPotions) {
+        const act = herb.masteryActions.find((a) => a.id === pot.actionId);
+        if (!act) continue;
+        const targetSkillId = pot.targetSkillId;
+        const active = targetSkillId ? ctx.snapshot.activePotions?.[targetSkillId] : undefined;
+        let activeTierToSub: (typeof pot.tiers)[number] | undefined;
+        if (active) {
+          for (const otherPot of catalogPotions) {
+            const match = otherPot.tiers.find((t) => t.itemId === active.itemId);
+            if (match) {
+              activeTierToSub = match;
+              break;
+            }
+          }
+        }
+        const isDiamondLuck = pot.actionId.includes("Diamond_Luck");
+        const baseId = pot.actionId === "melvorF:Secret_Stardust_Potion"
+          ? "prep-potion-secret-stardust"
+          : `prep-potion-${pot.actionId.replace(/^melvor[DF]:/, "").toLowerCase().replace(/_potion$/, "").replace(/_/g, "-")}`;
+        for (let tierIdx = 0; tierIdx < pot.tiers.length; tierIdx += 1) {
+          const tier = pot.tiers[tierIdx]!;
+          if (active && active.itemId === tier.itemId) continue;
+          const testMods = emptySimModifiers();
+          let anyModeled = false;
+          if (isDiamondLuck) {
+            testMods.diamondLuckActive = true;
+            anyModeled = true;
+          }
+          for (const eff of tier.modifiers) {
+            if (applyModEffect(eff, 1, testMods)) anyModeled = true;
+          }
+          if (!anyModeled) continue;
+          if (activeTierToSub) {
+            for (const eff of activeTierToSub.modifiers) applyModEffect(eff, -1, testMods);
+          }
+          const chargesPerPotion = Math.max(1, tier.charges + flatExtraCharges);
+          const effectiveChargesPerPotion = chargesPerPotion / Math.max(0.2, 1 - potPresFrac);
+          const tierLabel = ["I", "II", "III", "IV"][tierIdx] ?? String(tierIdx + 1);
+          const tierThreshold = tierLevels[tierIdx] ?? 1;
+          const candidate = withRoute(
+            {
+              id: `${baseId}-tier-${tierIdx + 1}`,
+              name: `Pre-craft ${pot.name}s (Tier ${tierLabel})`,
+              category: "Consumable Prep",
+              acquisitionHours: 0,
+              earlyPenaltyHours: 0,
+              scaleByRemainingFraction: false,
+              prepTargetSkillId: targetSkillId,
+              prerequisites: [`Brew ${pot.name} (Tier ${tierLabel})`],
+              applyModifiers: (m) => {
+                if (isDiamondLuck) m.diamondLuckActive = true;
+                for (const eff of tier.modifiers) applyModEffect(eff, 1, m);
+                if (activeTierToSub) {
+                  for (const eff of activeTierToSub.modifiers) applyModEffect(eff, -1, m);
+                }
+              },
+              rationale: `Brew ${pot.name}s using live Herblore tier modifiers.`,
+              navTarget: { kind: "skill", skillId: HERBLORE_SKILL_ID, label: "Go to Herblore" },
+            },
+            potionRouteMetadata(
+              targetSkillId,
+              pot.actionId,
+              Math.max(pot.levelReq, act.levelReq),
+              tierThreshold,
+              tier.itemId,
+              effectiveChargesPerPotion,
+              `${pot.name} (Tier ${tierLabel})`,
+            ),
+          );
+          out.push(candidate);
+        }
+      }
+      return out;
+    }
+
+    for (const spec of POTION_PREP_SPECS) {
+      const act = herb.masteryActions.find((a) => a.id === spec.actionId);
+      if (!act || !act.potionIds || act.potionIds.length === 0) continue;
+      const active = ctx.snapshot.activePotions?.[spec.targetSkillId];
+      const activeTierIdx = active ? act.potionIds.indexOf(active.itemId) : -1;
+      const tierLevelsFallback = ctx.snapshot.skillCatalog?.herbloreTierMasteryLevels ?? [1, 20, 50, 90];
+      for (
+        let tierIdx = 0;
+        tierIdx < act.potionIds.length && tierIdx < spec.tierValues.length && tierIdx < spec.chargesByTier.length;
+        tierIdx += 1
+      ) {
+        const targetTierId = act.potionIds[tierIdx]!;
+        if (active && active.itemId === targetTierId) continue;
+        const activeVal = activeTierIdx >= 0 ? (spec.tierValues[activeTierIdx] ?? 0) : 0;
+        const netVal = spec.tierValues[tierIdx]! - activeVal;
+        if (Math.abs(netVal) < 1e-6) continue;
+        const chargesPerPotion = Math.max(
+          1,
+          spec.chargesByTier[tierIdx]! + (ctx.snapshot.globalModifiers.flatPotionCharges ?? 0),
+        );
+        const potPresFrac = Math.min(0.8, Math.max(0, (ctx.snapshot.globalModifiers.potionPreservationPct ?? 0) / 100));
+        const effectiveChargesPerPotion = chargesPerPotion / Math.max(0.2, 1 - potPresFrac);
+        const tierLabel = ["I", "II", "III", "IV"][tierIdx] ?? String(tierIdx + 1);
+        const tierThreshold = tierLevelsFallback[tierIdx] ?? 1;
+        out.push(
+          withRoute(
+            {
+              id: `${spec.id}-tier-${tierIdx + 1}`,
+              name: `${spec.name} (Tier ${tierLabel})`,
+              category: "Consumable Prep",
+              acquisitionHours: 0,
+              earlyPenaltyHours: 0,
+              scaleByRemainingFraction: false,
+              prepTargetSkillId: spec.targetSkillId,
+              prerequisites: [`Brew ${act.name} (Tier ${tierLabel})`],
+              applyModifiers: (m) => {
+                if (spec.kind === "intervalPct") addSkillRec(m.skillIntervalBonusPct, spec.targetSkillId, netVal);
+                else if (spec.kind === "doublingPct") addSkillRec(m.skillDoublingBonusPct, spec.targetSkillId, netVal);
+                else if (spec.kind === "stealth") m.thievingStealthBonus += netVal;
+              },
+              rationale: spec.rationale,
+              navTarget: { kind: "skill", skillId: HERBLORE_SKILL_ID, label: "Go to Herblore" },
+            },
+            potionRouteMetadata(
+              spec.targetSkillId,
+              spec.actionId,
+              act.levelReq,
+              tierThreshold,
+              targetTierId,
+              effectiveChargesPerPotion,
+              `${act.name} (Tier ${tierLabel})`,
+            ),
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
   if (catalogPotions.length > 0) {
     const tierLevels = ctx.snapshot.skillCatalog?.herbloreTierMasteryLevels ?? [1, 20, 50, 90];
     // Shared game-faithful formula inputs (rates.masteryFormulaCounts).
@@ -2969,34 +3595,48 @@ function buildPotionPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
         ? "prep-potion-secret-stardust"
         : `prep-potion-${pot.actionId.replace(/^melvor[DF]:/, "").toLowerCase().replace(/_potion$/, "").replace(/_/g, "-")}`;
 
-      out.push({
-        id: candId,
-        name: `Pre-craft ${pot.name}s (Tier ${["I", "II", "III", "IV"][tierIdx]})`,
-        category: "Consumable Prep",
-        acquisitionHours: acqHours,
-        earlyPenaltyHours: penaltyHours,
-        scaleByRemainingFraction: false,
-        rawSavingsScale: coverage,
-        rawSavingsAddonHours,
-        prepTargetSkillId: targetSkillId,
-        prerequisites: [
-          `Brew ~${formatCount(brewsRequired)}x ${act.name} (${chargesPerPotion} charges each)` +
-            (act.masteryLevel < 99 ? ` — also levels ${act.name} Mastery` : ""),
-        ],
-        actionPlan: [
-          `Brew ~${formatCount(brewsRequired)} ${act.name} (Tier ${["I", "II", "III", "IV"][tierIdx]} at Lv ${act.masteryLevel} Mastery)`,
-          `Equip potion in ${targetSkillId ? (ctx.snapshot.skills[targetSkillId]?.name ?? targetSkillId) : "Combat"} before grinding it`,
-        ],
-        applyModifiers: (m) => {
-          if (isDiamondLuck) m.diamondLuckActive = true;
-          for (const eff of tier.modifiers) applyModEffect(eff, 1, m);
-          if (activeTierToSub) {
-            for (const eff of activeTierToSub.modifiers) applyModEffect(eff, -1, m);
-          }
-        },
-        rationale: `Pre-craft ${pot.name}s using live Herblore tier modifiers and target action counts.`,
-        navTarget: { kind: "skill", skillId: HERBLORE_SKILL_ID, label: "Go to Herblore" },
-      });
+      const tierLabel = ["I", "II", "III", "IV"][tierIdx] ?? String(tierIdx + 1);
+      out.push(
+        withRoute(
+          {
+            id: candId,
+            name: `Pre-craft ${pot.name}s (Tier ${tierLabel})`,
+            category: "Consumable Prep",
+            acquisitionHours: acqHours,
+            earlyPenaltyHours: penaltyHours,
+            scaleByRemainingFraction: false,
+            rawSavingsScale: coverage,
+            rawSavingsAddonHours,
+            prepTargetSkillId: targetSkillId,
+            prerequisites: [
+              `Brew ~${formatCount(brewsRequired)}x ${act.name} (${chargesPerPotion} charges each)` +
+                (act.masteryLevel < 99 ? ` — also levels ${act.name} Mastery` : ""),
+            ],
+            actionPlan: [
+              `Brew ~${formatCount(brewsRequired)} ${act.name} (Tier ${tierLabel} at Lv ${act.masteryLevel} Mastery)`,
+              `Equip potion in ${targetSkillId ? (ctx.snapshot.skills[targetSkillId]?.name ?? targetSkillId) : "Combat"} before grinding it`,
+            ],
+            applyModifiers: (m) => {
+              if (isDiamondLuck) m.diamondLuckActive = true;
+              for (const eff of tier.modifiers) applyModEffect(eff, 1, m);
+              if (activeTierToSub) {
+                for (const eff of activeTierToSub.modifiers) applyModEffect(eff, -1, m);
+              }
+            },
+            rationale: `Pre-craft ${pot.name}s using live Herblore tier modifiers and target action counts.`,
+            navTarget: { kind: "skill", skillId: HERBLORE_SKILL_ID, label: "Go to Herblore" },
+          },
+          potionRouteMetadata(
+            targetSkillId,
+            pot.actionId,
+            Math.max(pot.levelReq, act.levelReq),
+            tierLevels[tierIdx] ?? 1,
+            tier.itemId,
+            effectiveChargesPerPotion,
+            `${pot.name} (Tier ${tierLabel})`,
+          ),
+        ),
+      );
     }
     return out;
   }
@@ -3097,9 +3737,10 @@ function buildPotionPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
       );
     }
 
-    out.push({
+    const tierLabel = ["I", "II", "III", "IV"][tierIdx] ?? String(tierIdx + 1);
+    const fallbackCandidate: UnlockCandidate = {
       id: spec.id,
-      name: `${spec.name} (Tier ${["I", "II", "III", "IV"][tierIdx]})`,
+      name: `${spec.name} (Tier ${tierLabel})`,
       category: "Consumable Prep",
       acquisitionHours: acqHours,
       earlyPenaltyHours: penaltyHours,
@@ -3114,7 +3755,7 @@ function buildPotionPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
           (act.masteryLevel < 99 ? ` — also levels ${act.name} Mastery` : ""),
       ],
       actionPlan: [
-        `Brew ~${formatCount(brewsRequired)} ${act.name} (Tier ${["I", "II", "III", "IV"][tierIdx]} at Lv ${act.masteryLevel} Mastery)`,
+        `Brew ~${formatCount(brewsRequired)} ${act.name} (Tier ${tierLabel} at Lv ${act.masteryLevel} Mastery)`,
         `Equip potion in ${ctx.snapshot.skills[spec.targetSkillId]?.name ?? spec.targetSkillId} before grinding it`,
       ],
       applyModifiers: (m) => {
@@ -3124,7 +3765,27 @@ function buildPotionPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[]
       },
       rationale: spec.rationale,
       navTarget: { kind: "skill", skillId: HERBLORE_SKILL_ID, label: "Go to Herblore" },
-    });
+    };
+    const fallbackTierThreshold = (ctx.snapshot.skillCatalog?.herbloreTierMasteryLevels ?? [1, 20, 50, 90])[tierIdx] ?? 1;
+    out.push(
+      targetTierId
+        ? withRoute(
+            fallbackCandidate,
+            potionRouteMetadata(
+              spec.targetSkillId,
+              spec.actionId,
+              act.levelReq,
+              fallbackTierThreshold,
+              targetTierId,
+              chargesPerPotion / Math.max(
+                0.2,
+                1 - Math.min(0.8, Math.max(0, (ctx.snapshot.globalModifiers.potionPreservationPct ?? 0) / 100)),
+              ),
+              `${act.name} (Tier ${tierLabel})`,
+            ),
+          )
+        : fallbackCandidate,
+    );
   }
   return out;
 }
@@ -3238,7 +3899,10 @@ export function markGapHoursFor(ctx: UnlockPlannerContext, famId: string, fromCo
   return srcRem > rawHrs ? rawHrs * 0.2 : rawHrs;
 }
 
-function buildSynergyPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[] {
+function buildSynergyPrepCandidates(
+  ctx: UnlockPlannerContext,
+  routeOnly = false,
+): UnlockCandidate[] {
   const sum = ctx.snapshot.skills[SUMMONING_SKILL_ID];
   if (!sum) return [];
   const out: UnlockCandidate[] = [];
@@ -3264,7 +3928,7 @@ function buildSynergyPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[
         syn.skillIds.length > 0
           ? syn.skillIds.reduce((s, id) => s + skillRemainingTotal(ctx, id), 0)
           : ctx.baselineCombatSkillHours + ctx.baselineMonstersHours;
-      if (remTarget < 8) continue;
+      if (!routeOnly && remTarget < 8) continue;
 
       const reqSummoningLevel = Math.max(syn.levelA, syn.levelB);
       const lvlGap = sum.level < reqSummoningLevel ? ctx.estimateSkillHours(SUMMONING_SKILL_ID, reqSummoningLevel) : 0;
@@ -3340,32 +4004,60 @@ function buildSynergyPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[
         activeSynObj &&
         activeSynObj.skillIds.some((sid) => syn.skillIds.includes(sid));
 
-      out.push({
-        id: knownId,
-        name: `Craft & Equip ${n1} + ${n2} Synergy`,
-        category: "Summoning Synergy",
-        acquisitionHours: acqHours,
-        earlyPenaltyHours: markGap + craftPenaltyHours,
-        scaleByRemainingFraction: lvlGap + markGap > 2,
-        prepTargetSkillId: syn.skillIds[0],
-        prerequisites: [
-          ...(lvlGap > 0.2 ? [`Reach Summoning Lv ${reqSummoningLevel}`] : []),
-          ...(markGap > 0
-            ? [
-                `Discover ${reqM1} ${shortId(syn.familiarAId)} + ${reqM2} ${shortId(syn.familiarBId)} Marks for the synergy`,
-              ]
-            : []),
-          `Craft ~${formatCount(missingT1 + missingT2)} tablets (2+1 charges, ~${formatHoursShort(rawCraftHrs)} Summoning + shards)`,
-        ],
-        applyModifiers: (m) => {
-          for (const eff of syn.modifiers) applyModEffect(eff, 1, m);
-          if (replacesActiveSameSkill && activeSynObj) {
-            for (const eff of activeSynObj.modifiers) applyModEffect(eff, -1, m);
-          }
-        },
-        rationale: `Auto-discovered ${n1} + ${n2} Summoning synergy from live game data.`,
-        navTarget: { kind: "skill", skillId: SUMMONING_SKILL_ID, label: "Go to Summoning" },
-      });
+      out.push(
+        withRoute(
+          {
+            id: knownId,
+            name: `Craft & Equip ${n1} + ${n2} Synergy`,
+            category: "Summoning Synergy",
+            acquisitionHours: acqHours,
+            earlyPenaltyHours: markGap + craftPenaltyHours,
+            scaleByRemainingFraction: lvlGap + markGap > 2,
+            prepTargetSkillId: syn.skillIds[0],
+            prerequisites: [
+              ...(lvlGap > 0.2 ? [`Reach Summoning Lv ${reqSummoningLevel}`] : []),
+              ...(markGap > 0
+                ? [
+                    `Discover ${reqM1} ${shortId(syn.familiarAId)} + ${reqM2} ${shortId(syn.familiarBId)} Marks for the synergy`,
+                  ]
+                : []),
+              `Craft ~${formatCount(missingT1 + missingT2)} tablets (2+1 charges, ~${formatHoursShort(rawCraftHrs)} Summoning + shards)`,
+            ],
+            applyModifiers: (m) => {
+              for (const eff of syn.modifiers) applyModEffect(eff, 1, m);
+              if (replacesActiveSameSkill && activeSynObj) {
+                for (const eff of activeSynObj.modifiers) applyModEffect(eff, -1, m);
+              }
+            },
+            rationale: `Auto-discovered ${n1} + ${n2} Summoning synergy from live game data.`,
+            navTarget: { kind: "skill", skillId: SUMMONING_SKILL_ID, label: "Go to Summoning" },
+          },
+          {
+            setup: [`Craft & Equip ${n1} + ${n2} Synergy`],
+            prerequisites: [
+              { kind: "level", skillId: SUMMONING_SKILL_ID, level: reqSummoningLevel },
+              { kind: "mark", familiarId: syn.familiarAId, count: reqM1 },
+              { kind: "mark", familiarId: syn.familiarBId, count: reqM2 },
+            ],
+            skillIds: syn.skillIds.length > 0 ? syn.skillIds : undefined,
+            recurring: {
+              skillIds: syn.skillIds.length > 0 ? syn.skillIds : undefined,
+              items: [
+                {
+                  itemId: a1?.productId ?? syn.familiarAId,
+                  quantityPerAction: 2 * (1 - summChargePres),
+                  firstActionQuantity: 2,
+                },
+                {
+                  itemId: a2?.productId ?? syn.familiarBId,
+                  quantityPerAction: 1 * (1 - summChargePres),
+                  firstActionQuantity: 1,
+                },
+              ],
+            },
+          },
+        ),
+      );
     }
     return out;
   }
@@ -3374,7 +4066,7 @@ function buildSynergyPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[
     const key = [spec.f1, spec.f2].sort().join("|");
     if (ctx.snapshot.activeSummoningSynergyKey === key) continue;
     const remTarget = spec.targetSkillIds.reduce((s, id) => s + skillRemainingTotal(ctx, id), 0);
-    if (remTarget < 8) continue;
+    if (!routeOnly && remTarget < 8) continue;
 
     const lvlGap = sum.level < spec.reqSummoningLevel ? ctx.estimateSkillHours(SUMMONING_SKILL_ID, spec.reqSummoningLevel) : 0;
     const isSynUnlocked = unlockedSet.has(key);
@@ -3424,26 +4116,58 @@ function buildSynergyPrepCandidates(ctx: UnlockPlannerContext): UnlockCandidate[
     const overlapFrac = summMasteryRemHrs > 1 ? 0.2 : 0.85;
     const craftPenaltyHours = rawCraftHrs * overlapFrac + shardOrInputHours;
     const acqHours = Math.max(0.25, lvlGap + markGap + rawCraftHrs + shardOrInputHours);
+    const summChargePres = Math.min(
+      0.8,
+      Math.max(0, (ctx.snapshot.globalModifiers.summoningChargePreservationPct ?? 0) / 100),
+    );
 
-    out.push({
-      id: spec.id,
-      name: spec.name,
-      category: "Summoning Synergy",
-      acquisitionHours: acqHours,
-      earlyPenaltyHours: markGap + craftPenaltyHours,
-      scaleByRemainingFraction: lvlGap + markGap > 2,
-      prepTargetSkillId: spec.targetSkillIds[0],
-      prerequisites: [
-        ...(lvlGap > 0.2 ? [`Reach Summoning Lv ${spec.reqSummoningLevel}`] : []),
-        ...(markGap > 0
-          ? [`Discover ${reqM1} ${shortId(spec.f1)} + ${reqM2} ${shortId(spec.f2)} Marks for the synergy`]
-          : []),
-        `Craft ~${formatCount(missingT1 + missingT2)} tablet pairs (~${formatHoursShort(rawCraftHrs)} Summoning + shards)`,
-      ],
-      applyModifiers: spec.apply,
-      rationale: spec.rationale,
-      navTarget: { kind: "skill", skillId: SUMMONING_SKILL_ID, label: "Go to Summoning" },
-    });
+    out.push(
+      withRoute(
+        {
+          id: spec.id,
+          name: spec.name,
+          category: "Summoning Synergy",
+          acquisitionHours: acqHours,
+          earlyPenaltyHours: markGap + craftPenaltyHours,
+          scaleByRemainingFraction: lvlGap + markGap > 2,
+          prepTargetSkillId: spec.targetSkillIds[0],
+          prerequisites: [
+            ...(lvlGap > 0.2 ? [`Reach Summoning Lv ${spec.reqSummoningLevel}`] : []),
+            ...(markGap > 0
+              ? [`Discover ${reqM1} ${shortId(spec.f1)} + ${reqM2} ${shortId(spec.f2)} Marks for the synergy`]
+              : []),
+            `Craft ~${formatCount(missingT1 + missingT2)} tablet pairs (~${formatHoursShort(rawCraftHrs)} Summoning + shards)`,
+          ],
+          applyModifiers: spec.apply,
+          rationale: spec.rationale,
+          navTarget: { kind: "skill", skillId: SUMMONING_SKILL_ID, label: "Go to Summoning" },
+        },
+        {
+          setup: [spec.name],
+          prerequisites: [
+            { kind: "level", skillId: SUMMONING_SKILL_ID, level: spec.reqSummoningLevel },
+            { kind: "mark", familiarId: spec.f1, count: reqM1 },
+            { kind: "mark", familiarId: spec.f2, count: reqM2 },
+          ],
+          skillIds: spec.targetSkillIds,
+          recurring: {
+            skillIds: spec.targetSkillIds,
+            items: [
+              {
+                itemId: a1?.productId ?? spec.f1,
+                quantityPerAction: 2 * (1 - summChargePres),
+                firstActionQuantity: 2,
+              },
+              {
+                itemId: a2?.productId ?? spec.f2,
+                quantityPerAction: 1 * (1 - summChargePres),
+                firstActionQuantity: 1,
+              },
+            ],
+          },
+        },
+      ),
+    );
   }
   return out;
 }
@@ -3813,6 +4537,137 @@ function finalizeUnlockRecommendations(
   return { bestLongTerm, bestRoi, runnersUp, unlockRoadmap, fidelityTier };
 }
 
+interface UnlockAssemblyOptions {
+  routeOnly?: boolean;
+  maxConsumables?: number;
+  agilityTopK?: number;
+}
+
+/**
+ * Shared definition assembly for completion ranking and routed detours. Completion supplies
+ * measured baselines and the active fidelity tier; routing supplies a neutral context and only
+ * consumes the structured `routed` payload, never `acquisitionHours` or recommendation scores.
+ */
+function assembleUnlockCandidates(
+  ctx: UnlockPlannerContext,
+  options: UnlockAssemblyOptions = {},
+): UnlockCandidate[] {
+  const routeOnly = options.routeOnly === true;
+  const bankedAst = routeOnly ? null : buildAstrologyBankedCandidate(ctx);
+  const fullAst = routeOnly ? null : buildAstrologyRemainingCandidate(ctx);
+  const potions = buildPotionPrepCandidates(ctx, routeOnly).sort((a, b) => {
+    const remA = a.prepTargetSkillId ? skillRemainingTotal(ctx, a.prepTargetSkillId) : ctx.baselineCombatSkillHours;
+    const remB = b.prepTargetSkillId ? skillRemainingTotal(ctx, b.prepTargetSkillId) : ctx.baselineCombatSkillHours;
+    return remB - remA;
+  });
+  const synergies = buildSynergyPrepCandidates(ctx, routeOnly).sort((a, b) => {
+    const remA = a.prepTargetSkillId ? skillRemainingTotal(ctx, a.prepTargetSkillId) : ctx.baselineCombatSkillHours;
+    const remB = b.prepTargetSkillId ? skillRemainingTotal(ctx, b.prepTargetSkillId) : ctx.baselineCombatSkillHours;
+    return remB - remA;
+  });
+  const maxConsumables = routeOnly
+    ? Number.POSITIVE_INFINITY
+    : options.maxConsumables ?? 24;
+  return [
+    ...(bankedAst ? [bankedAst] : []),
+    ...(fullAst ? [fullAst] : []),
+    ...(routeOnly ? buildAstrologyRouteCandidates(ctx) : []),
+    ...buildFiremakingCandidates(ctx, routeOnly),
+    ...buildStaticGearAndFeatureCandidates(ctx, routeOnly),
+    ...buildSkillcapeCandidates(ctx, routeOnly),
+    ...buildGodDungeonCandidates(ctx, routeOnly),
+    ...buildTownshipOutfitCandidates(ctx),
+    ...buildAgilityPresetCandidates(ctx, options.agilityTopK ?? 3, routeOnly),
+    ...potions.slice(0, maxConsumables),
+    ...synergies.slice(0, maxConsumables),
+  ];
+}
+
+function createRouteBuildContext(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig,
+): UnlockPlannerContext {
+  return {
+    snapshot,
+    config,
+    baselineTotalExpectedHours: 0,
+    baselineSkillActiveTotalHours: 0,
+    baselineSkillHoursBySkill: {},
+    baselineCombatSkillHours: 0,
+    baselineMonstersHours: 0,
+    baselineMasteryPlans: new Map(),
+    baselineMasteryResidualBySkill: {},
+    unitHours: new Map(),
+    longAlloc: { mode: "longTerm", bank: new Map(), reserved: new Map(), surplus: new Map() },
+    gpPerHour: 1,
+    slayerCoinsPerHour: 0,
+    activeGpFarmHours: 0,
+    // Route assembly must never touch completion evaluation or baseline hours.
+    evaluatePatched: () => {
+      throw new Error("Route unlock context must not run completion evaluation");
+    },
+    estimateSkillHours: () => 0,
+    estimateDungeonHours: () => 0,
+    estimateMonsterSeconds: () => ({ seconds: 0, isGatekeeperBlocked: false }),
+  };
+}
+
+export interface RoutedUnlockJob {
+  stepBatch(budgetMs?: number): boolean;
+  finalize(): RoutedUnlock[];
+}
+
+export function createRoutedUnlockJob(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig,
+): RoutedUnlockJob {
+  const ctx = createRouteBuildContext(snapshot, config);
+  let routed: RoutedUnlock[] | null = null;
+  let index = 0;
+
+  const ensureRouted = (): RoutedUnlock[] => {
+    if (routed) return routed;
+    const candidates = assembleUnlockCandidates(ctx, { routeOnly: true });
+    routed = [];
+    for (const candidate of candidates) {
+      if (!candidate.routed) continue;
+      const { conflictGroup: group, ...meta } = candidate.routed;
+      routed.push({
+        id: candidate.id,
+        name: candidate.name,
+        applyModifiers: candidate.applyModifiers,
+        ...meta,
+        conflictGroup: group,
+      });
+    }
+    return routed;
+  };
+
+  return {
+    stepBatch(budgetMs = 12): boolean {
+      const list = ensureRouted();
+      if (index >= list.length) return true;
+      const start = performance.now();
+      do {
+        index += 1;
+      } while (index < list.length && performance.now() - start < budgetMs);
+      return index >= list.length;
+    },
+    finalize(): RoutedUnlock[] {
+      const list = ensureRouted();
+      index = list.length;
+      return list;
+    },
+  };
+}
+
+export function buildRoutedUnlocks(
+  snapshot: CompletionSnapshot,
+  config: EstimatorConfig,
+): RoutedUnlock[] {
+  return createRoutedUnlockJob(snapshot, config).finalize();
+}
+
 /**
  * Creates a chunkable unlock evaluator so callers can spread Astrology slot marginals and
  * unlock-candidate simulations across frame-friendly async slices.
@@ -3918,31 +4773,11 @@ export function createUnlockRecommendationEvaluator(
       ASTROLOGY_SLOT_MARGINAL_CACHE.set(ctx, astrologyMap);
     }
     // Order unlock families by expected impact so any anytime cutoff preserves highest-value unlocks.
-    const bankedAst = buildAstrologyBankedCandidate(ctx);
-    const fullAst = buildAstrologyRemainingCandidate(ctx);
-    const potions = buildPotionPrepCandidates(ctx).sort((a, b) => {
-      const remA = a.prepTargetSkillId ? skillRemainingTotal(ctx, a.prepTargetSkillId) : ctx.baselineCombatSkillHours;
-      const remB = b.prepTargetSkillId ? skillRemainingTotal(ctx, b.prepTargetSkillId) : ctx.baselineCombatSkillHours;
-      return remB - remA;
-    });
-    const synergies = buildSynergyPrepCandidates(ctx).sort((a, b) => {
-      const remA = a.prepTargetSkillId ? skillRemainingTotal(ctx, a.prepTargetSkillId) : ctx.baselineCombatSkillHours;
-      const remB = b.prepTargetSkillId ? skillRemainingTotal(ctx, b.prepTargetSkillId) : ctx.baselineCombatSkillHours;
-      return remB - remA;
-    });
     const maxConsumables = activeTier === "full" ? 24 : activeTier === "balanced" ? 12 : 6;
-    defs = [
-      ...(bankedAst ? [bankedAst] : []),
-      ...(fullAst ? [fullAst] : []),
-      ...buildFiremakingCandidates(ctx),
-      ...buildStaticGearAndFeatureCandidates(ctx),
-      ...buildSkillcapeCandidates(ctx),
-      ...buildGodDungeonCandidates(ctx),
-      ...buildTownshipOutfitCandidates(ctx),
-      ...buildAgilityPresetCandidates(ctx, currentAgilityTopK()),
-      ...potions.slice(0, maxConsumables),
-      ...synergies.slice(0, maxConsumables),
-    ];
+    defs = assembleUnlockCandidates(ctx, {
+      maxConsumables,
+      agilityTopK: currentAgilityTopK(),
+    });
     defsBuilt = true;
   };
 

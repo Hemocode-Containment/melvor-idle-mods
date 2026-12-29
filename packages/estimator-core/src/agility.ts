@@ -2,6 +2,18 @@ import { rawActionIntervalMs, type SimModifiers } from "./mastery-sim.ts";
 import { modifyInterval, modifyXp } from "./rates.ts";
 import type { CompletionSnapshot } from "./types.ts";
 
+/** GP per obstacle after the game's percentage rounding and flat reward. */
+export function agilityObstacleGp(
+  snapshot: CompletionSnapshot,
+  obstacle: NonNullable<CompletionSnapshot["agilityCatalog"]>["obstacles"][number],
+  mods: SimModifiers,
+): number {
+  const action = snapshot.skills["melvorD:Agility"]?.masteryActions.find((a) => a.id === obstacle.id);
+  const gpPct = snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.agilityGpGainPct;
+  return Math.max(0, Math.floor(obstacle.gpReward * (1 + (gpPct + (action?.agilityGpGainPct ?? 0)) / 100))
+    + (action?.agilityFlatGp ?? 0));
+}
+
 type CourseGoal =
   | { kind: "built" }
   | { kind: "gp"; level: number }
@@ -16,8 +28,7 @@ export function agilityCourseRate(snapshot: CompletionSnapshot, mods: SimModifie
   if (goal.kind === "built" && !built?.length) return 0;
 
   const best = goal.kind === "built" ? undefined : new Map<number, { reward: number; ms: number }>();
-  const { halveSkillInterval, halveSkillXp, currencyGainPct } = snapshot.globalModifiers;
-  const gpPct = currencyGainPct + mods.currencyGainPct + mods.agilityGpGainPct;
+  const { halveSkillInterval, halveSkillXp } = snapshot.globalModifiers;
   let lapReward = 0;
   let lapMs = 0;
   for (const obstacle of obstacles) {
@@ -36,8 +47,7 @@ export function agilityCourseRate(snapshot: CompletionSnapshot, mods: SimModifie
     // Skill.modifyCurrencyReward rounds the percentage-adjusted GP down before adding flat GP.
     const reward = goal.kind === "xp"
       ? Math.max(1, modifyXp(obstacle.baseXp, goal.xpPct, halveSkillXp))
-      : Math.max(0, Math.floor(obstacle.gpReward * (1 + (gpPct + (action?.agilityGpGainPct ?? 0)) / 100))
-          + (action?.agilityFlatGp ?? 0));
+      : agilityObstacleGp(snapshot, obstacle, mods);
     if (best) {
       const prev = best.get(obstacle.category);
       if (!prev || reward / ms > prev.reward / prev.ms) best.set(obstacle.category, { reward, ms });

@@ -28,6 +28,52 @@ export const SUMMONING_MARK_LEVELS = [1, 6, 16, 31, 46, 61] as const;
  */
 export const FALLBACK_COOKING_SUCCESS_PCT = 70;
 
+/** Chance a Cooking attempt produces either food outcome. Captured chance includes live bonuses. */
+export function cookingSuccessRatio(capturedPct: number | undefined, extraPct = 0): number {
+  return Math.min(1, Math.max(0, ((capturedPct ?? FALLBACK_COOKING_SUCCESS_PCT) + extraPct) / 100));
+}
+
+/** The three mutually exclusive outcomes of an area roll, after reassigning junk and shifting specials. */
+export function fishingCatchChances(
+  area: { fishChance: number; junkChance: number; specialChance: number },
+  cannotFishJunk: boolean,
+  specialShiftPct = 0
+): { fish: number; junk: number; special: number } {
+  const startingFish = area.fishChance + (cannotFishJunk ? area.junkChance : 0);
+  const shift = Math.max(-area.specialChance, Math.min(startingFish, specialShiftPct));
+  const total = Math.max(1, area.fishChance + area.junkChance + area.specialChance);
+  return {
+    fish: (startingFish - shift) / total,
+    junk: (cannotFishJunk ? 0 : area.junkChance) / total,
+    special: (area.specialChance + shift) / total,
+  };
+}
+
+/**
+ * Selects the fastest simultaneously cut trees. Each possible slowest interval anchors a cycle;
+ * its remaining slots go to the highest-XP trees whose intervals fit that cycle.
+ */
+export function bestMultiTreeSelection<T extends { intervalSec: number; xpPerAct: number }>(
+  trees: readonly T[],
+  treeLimit: number
+): { trees: T[]; xpPerHour: number } {
+  let best = { trees: [] as T[], xpPerHour: 0 };
+  for (const anchor of trees) {
+    const eligible = trees
+      .filter((t) => t.intervalSec <= anchor.intervalSec)
+      .sort((a, b) => b.xpPerAct - a.xpPerAct)
+      .slice(0, treeLimit);
+    const xpPerHour = (eligible.reduce((s, t) => s + t.xpPerAct, 0) * 3600) / anchor.intervalSec;
+    if (xpPerHour > best.xpPerHour) best = { trees: eligible, xpPerHour };
+  }
+  return best;
+}
+
+/** Expected Summoning XP from one used tablet, at the action's raw interval and familiar's required level. */
+export function summoningTabletUseXp(level: number, intervalMs: number): number {
+  return (intervalMs / 1000) * level * 10 / (level + 10);
+}
+
 /**
  * Fallback average GP per pickpocket when an action exposes neither `maxCurrencyGp` nor
  * `expectedLootGp` (mock snapshots): a flat 220 GP plus 26 GP per level requirement.

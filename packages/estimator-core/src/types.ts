@@ -10,6 +10,16 @@ export interface EstimatorConfig {
   defaultHintMetric: HintMetric;
   roadmapOrder?: HintMetric;
   simulationFidelity?: SimulationFidelity;
+  /**
+   * Working-time limit in ms for each advice phase and each press of a skill's deep search;
+   * omitted or non-finite means no limit.
+   */
+  searchBudgetMs?: number;
+  /**
+   * Provisional effort switch: false loads no unlock detours (Max Skillcape included).
+   * Remove it with its checkbox once the timing report measures detours under one minute.
+   */
+  routeDetours?: boolean;
 }
 
 export const DEFAULT_ESTIMATOR_CONFIG: EstimatorConfig = {
@@ -69,6 +79,12 @@ export interface SpecialAttackSpec {
   }>;
 }
 
+/** One selectable recipe cost/yield pair, e.g. Fletching Arrow Shaft log choices. */
+export interface MasteryActionAlternativeCost {
+  itemCosts: Array<{ itemId: string; quantity: number }>;
+  quantityMultiplier: number;
+}
+
 export interface MasteryActionSnapshot {
   id: string;
   name: string;
@@ -80,6 +96,20 @@ export interface MasteryActionSnapshot {
   productId?: string;
   productQty: number;
   inputs: Array<{ itemId: string; quantity: number }>;
+  /** Base Summoning ingredients: choose one per batch. Empty means no item alternative; absent means unknown. */
+  nonShardOptions?: Array<{ itemId: string; quantity: number }>;
+  /** Selectable recipe input/yield alternatives for actions such as Fletching. */
+  alternativeCosts?: MasteryActionAlternativeCost[];
+  /** Fixed, undiscounted Summoning currency costs, separate from shards and alternatives. */
+  currencyCosts?: Array<{ currencyId: string; quantity: number }>;
+  /** Current Summoning reductions before caps, including applicable mastery levels and pool bonuses. */
+  summoningCostModifiers?: {
+    shardCostReductionPct: number;
+    nonShardCostReductionPct: number;
+    /** Signed change to the rounded shard cost: negative values reduce it. */
+    flatShardCost: number;
+    disableNonShardItemReduction?: boolean;
+  };
   category?: string;
   /** Thieving NPC perception & GP. */
   perception?: number;
@@ -931,6 +961,38 @@ export interface TownHallAdvice {
   earningHours: number; // estimatedActiveRunHours * 0.55
 }
 
+export interface GpPick {
+  name: string;
+  gpPerHour: number;
+  setup: string[];
+  leadSkillIds: string[];
+  skillIds: string[];
+}
+
+export interface GpComparisonRow {
+  skillId: string;
+  skillName: string;
+  lane: "active" | "passive";
+  best?: GpPick;
+  direct?: GpPick;
+  manual?: GpPick;
+  reason?: string;
+}
+
+export interface GpComparison {
+  active?: GpPick;
+  passive?: GpPick;
+  manual?: GpPick;
+  rows: GpComparisonRow[];
+  /** Set when the GP comparison's search budget ended before every method was evaluated. */
+  searchStopped?: { evaluatedMethods: number; totalMethods: number };
+}
+
+/** Working time charged to a search phase and whether its budget ended it early. */
+export interface PhaseTiming { ms: number; stopped: boolean }
+
+export interface SearchTimings { gp: PhaseTiming; pets: PhaseTiming; routes: PhaseTiming; max: PhaseTiming }
+
 export interface EconomyEstimateSummary {
   currentGpMethod?: { name: string; gpPerHour: number; setup: string[] };
   townHallAdvice?: TownHallAdvice;
@@ -949,6 +1011,83 @@ export interface EconomyEstimateSummary {
   townHallBreakEvenHours?: number;
 }
 
+export interface CapeStep {
+  action: string;
+  skillId?: string;
+  fromLevel?: number;
+  toLevel?: number;
+  xpPerHour?: number;
+  hours: number;
+  startsAtHour: number;
+  kind: "train" | "supply" | "unlock" | "passive" | "purchase";
+  supplies: string[];
+  reason: string;
+  manual?: boolean;
+}
+
+export interface CapeRoute {
+  steps: CapeStep[];
+  trainingHours: number;
+  prepHours: number;
+  elapsedHours: number;
+  blockedBy?: string;
+}
+
+export interface CapeTarget {
+  level: 99 | 120;
+  reached: boolean;
+  currentStock?: CapeRoute;
+  fastest?: CapeRoute;
+  highestXp?: CapeRoute;
+  manual?: CapeRoute;
+}
+
+export interface SkillcapeSkillAdvice {
+  skillId: string;
+  skillName: string;
+  targets: CapeTarget[];
+  /** Undefined: deep routes not requested. "paused": slice spent, same search resumable. "complete": every deep route concluded. */
+  deepSearch?: "paused" | "complete";
+  /** The current-supplies phase's budget ended before this skill was searched. */
+  summaryStopped?: true;
+  /** Every configured target level is already reached; set on `summaryStopped` rows. */
+  reached?: true;
+  locked?: true;
+}
+
+export interface SkillcapeAdvice {
+  skills: SkillcapeSkillAdvice[];
+  /** Working time of the current-supplies and Max Skillcape phases. */
+  timings?: { routes: PhaseTiming; max: PhaseTiming };
+  max: {
+    owned: boolean;
+    purchaseGp: number;
+    route: CapeRoute;
+    manual?: CapeRoute;
+    /**
+     * `"safe"`: route is only the committed prefix and makes no finish claim.
+     * `"manual"`: the safe route is complete; optional manual comparison stopped.
+     */
+    searchStopped?: "safe" | "manual";
+  };
+}
+
+export interface PetFarmPick {
+  petId: string;
+  petName: string;
+  method: string;
+  expectedHours: number;
+  setup: string[];
+}
+
+export interface PetFarmAdvice {
+  active?: PetFarmPick;
+  passive?: PetFarmPick;
+  manual?: PetFarmPick;
+  /** Set when the pet farm scan's search budget ended before it finished. */
+  searchStopped?: true;
+}
+
 export interface CompletionEstimatePlan {
   computedAt: number;
   gamemodeName: string;
@@ -957,6 +1096,7 @@ export interface CompletionEstimatePlan {
   progressPercent: number;
   isComplete: boolean;
   unlocksPending?: boolean;
+  advicePending?: boolean;
   totalExpectedHours: number;
   totalActiveHours: number;
   totalConcurrentWallHours: number;
@@ -969,6 +1109,11 @@ export interface CompletionEstimatePlan {
   roadmapOrder?: HintMetric;
   combatSummary?: CombatEstimateSummary;
   economySummary?: EconomyEstimateSummary;
+  gpComparison?: GpComparison;
+  skillcapes?: SkillcapeAdvice;
+  petFarms?: PetFarmAdvice;
+  /** Working time and budget outcome of each advice phase. */
+  searchTimings?: SearchTimings;
   skillMasteryPlans: SkillMasteryPlan[];
   assumptionsNote: string;
   fidelityTier?: "full" | "balanced" | "fast";

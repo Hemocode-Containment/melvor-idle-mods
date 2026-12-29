@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { evaluateBestMonsterFight } from "./combat-sim.ts";
+import { indexCurrentMethods } from "./current-methods.ts";
+import type { CurrentMethod } from "./current-method-model.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import type { BaseItemSnapshot, CompletionSnapshot, SkillSnapshot } from "./types.ts";
@@ -525,7 +527,7 @@ describe("items-sim", () => {
       const snapshot = course(1);
       const mods = emptySimModifiers();
       const owned = estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "owned" });
-      expect(owned.bestMethodName).toBe("Agility Course");
+      expect(owned.bestMethodName).toBe("Agility: Built obstacle course");
       // 9250 GP per 1450 + 400 ms; the live skill modifiers are already included.
       expect(owned.activeGpPerHour).toBeCloseTo(18_000_000);
 
@@ -813,7 +815,7 @@ describe("items-sim", () => {
       mods: emptySimModifiers(),
       progressionMode: "milestone",
     });
-    expect(owned.bestMethodName).toBe("Thieving (Near)");
+    expect(owned.bestMethodName).toBe("Thieving: Near");
     expect(milestone.bestMethodName).toBe("Thieving (Far)");
   });
 
@@ -823,6 +825,7 @@ describe("items-sim", () => {
       id: `melvorF:${name}`,
       productId: `melvorF:${name}`,
       productQty: 25,
+      nonShardOptions: [],
     });
     const snap = makeSnapshot({});
     snap.skills = {
@@ -837,13 +840,14 @@ describe("items-sim", () => {
     };
     snap.unlockedSummoningSynergies = ["melvorF:Leprechaun|melvorF:Monkey"];
     const met = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
-    expect(met.bestMethodName).toBe("Thieving (Knight, Leprechaun+Monkey)");
-    expect(met.bestMethodSetup).toEqual(["Craft and equip Leprechaun and Monkey tablets"]);
+    expect(met.bestMethodName).toBe("Thieving: Knight (Leprechaun+Monkey)");
+    expect(met.bestMethodSetup).toContain("Craft and equip Leprechaun and Monkey tablets");
+    expect(met.bestMethodSetup.some((step) => step.startsWith("Resupply: Summoning:"))).toBe(true);
 
     snap.skills["melvorD:Summoning"]!.level = 79;
     const short = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
-    expect(short.bestMethodName).toBe("Thieving (Knight)");
-    expect(short.bestMethodSetup).toEqual([]);
+    expect(short.bestMethodName).toBe("Thieving: Knight");
+    expect(short.bestMethodSetup).toEqual(["Knight"]);
   });
 
   it("keeps global GP and doubling off the Leprechaun+Monkey auto-sale", () => {
@@ -938,6 +942,37 @@ describe("items-sim", () => {
     const eco = estimateDynamicGpEconomy({ snapshot: makeSnapshot({}), mods: emptySimModifiers() });
     expect(eco.activeGpPerHour).toBe(0);
     expect(eco.bestMethodName).toBe("");
+  });
+
+  it("Step 2 reports owned GP metadata from supplied current methods without selling bank stock", () => {
+    const snap = makeSnapshot({
+      "melvorD:Controlled_Fish": { ...makeItem("melvorD:Controlled_Fish"), bankQty: 100, sellsForGp: 1000 },
+    });
+    const method: CurrentMethod = {
+      id: "controlled:fishing-sale",
+      name: "Controlled Fishing Sale",
+      setup: ["Catch and sell one fish"],
+      leadSkillIds: ["melvorD:Fishing"],
+      hours: 1,
+      lane: "active",
+      xp: { "melvorD:Fishing": 10 },
+      outputs: { "melvorD:Controlled_Fish": 1 },
+      inputs: {},
+      gp: 0,
+      gpCost: 0,
+      idleSafe: true,
+    };
+    const methods = indexCurrentMethods(snap, [method]);
+    const eco = estimateDynamicGpEconomy({
+      snapshot: snap,
+      mods: emptySimModifiers(),
+      methods,
+    });
+    expect(eco.bestMethodName).toBe("Controlled Fishing Sale");
+    expect(eco.bestMethodSetup).toEqual(["Catch and sell one fish"]);
+    expect(eco.activeGpPerHour).toBeCloseTo(1000, 9);
+    expect(eco.townshipPassiveGpPerHour).toBe(0);
+    expect(eco.townHallAdvice).toBeUndefined();
   });
 
   it("classifies Town Hall advice with the Cape projection's payback test", () => {

@@ -56,6 +56,7 @@ export function createCard(label: string, value: string, subtext?: string): HTML
 
 export interface TableOptions {
   numericCols?: readonly number[];
+  sort?: { column?: number; descending: boolean; select: (column: number) => void };
 }
 
 const scrollCueDisposers = new WeakMap<HTMLElement, () => void>();
@@ -122,17 +123,32 @@ export function createTable(
     return el("p", { className: "muted" }, emptyMessage);
   }
   const numericSet = new Set(options?.numericCols ?? []);
-  const thead = el(
-    "thead",
-    undefined,
-    el(
-      "tr",
-      undefined,
-      ...headers.map((h, i) =>
-        el("th", { scope: "col", className: numericSet.has(i) ? "num" : undefined }, h)
-      )
-    )
-  );
+  const sort = options?.sort;
+  const headRow = el("tr");
+  headers.forEach((name, column) => {
+    const direction =
+      sort?.column === column ? (sort.descending ? "descending" : "ascending") : undefined;
+    const th = el("th", {
+      scope: "col",
+      className: numericSet.has(column) ? "num" : undefined,
+      "aria-sort": direction,
+    });
+    if (sort) {
+      const button = el(
+        "button",
+        { type: "button", className: "btn-link" },
+        name,
+        direction &&
+          el("span", { "aria-hidden": "true" }, direction === "ascending" ? " ↑" : " ↓")
+      );
+      button.addEventListener("click", () => sort.select(column));
+      th.append(button);
+    } else {
+      th.textContent = name;
+    }
+    headRow.append(th);
+  });
+  const thead = el("thead", undefined, headRow);
   const tbody = el("tbody");
   for (const row of rows) {
     const tr = document.createElement("tr");
@@ -150,12 +166,44 @@ export function createTable(
   return frame;
 }
 
+export interface FilterableTableState {
+  filter: string;
+  column?: number;
+  descending: boolean;
+}
+
 export interface FilterableTableOptions {
   headers: readonly string[];
-  rows: ReadonlyArray<{ cells: readonly string[]; searchText?: string }>;
+  rows: ReadonlyArray<{
+    cells: readonly string[];
+    searchText?: string;
+    sortValues?: readonly (string | number | undefined)[];
+  }>;
   placeholder: string;
   emptyMessage?: string;
   numericCols?: readonly number[];
+  sortable?: boolean;
+  state?: FilterableTableState;
+}
+
+/** Compares raw sort keys without reversing the placement of missing values. */
+function compareSortValues(
+  first: string | number | undefined,
+  second: string | number | undefined,
+  descending: boolean
+): number {
+  if (first === undefined || Number.isNaN(first)) {
+    return second === undefined || Number.isNaN(second) ? 0 : 1;
+  }
+  if (second === undefined || Number.isNaN(second)) return -1;
+
+  let comparison: number;
+  if (typeof first === "number") {
+    comparison = typeof second === "number" ? Number(first > second) - Number(first < second) : -1;
+  } else {
+    comparison = typeof second === "string" ? first.localeCompare(second) : 1;
+  }
+  return descending ? -comparison : comparison;
 }
 
 export function createFilterableTable(options: FilterableTableOptions): HTMLElement {
@@ -163,6 +211,7 @@ export function createFilterableTable(options: FilterableTableOptions): HTMLElem
     return el("p", { className: "muted" }, options.emptyMessage ?? "None.");
   }
 
+  const state = options.state ?? { filter: "", descending: false };
   const container = el("div", { className: "filterable-table" });
   const input = el("input", {
     type: "search",
@@ -170,21 +219,37 @@ export function createFilterableTable(options: FilterableTableOptions): HTMLElem
     placeholder: options.placeholder,
     "aria-label": options.placeholder,
   });
+  input.value = state.filter;
   const countLabel = el("span", { className: "muted filter-count" });
   const bar = el("div", { className: "filter-bar" }, input, countLabel);
   const tableHost = el("div");
   container.append(bar, tableHost);
 
   const indexed = options.rows.map((row) => ({
-    cells: row.cells,
+    row,
     haystack: (row.searchText ?? row.cells.join(" ")).toLowerCase(),
   }));
 
-  const renderFiltered = (query: string) => {
-    const needle = query.trim().toLowerCase();
+  /** Updates the selection, then focuses the newly rendered copy of the clicked header. */
+  const selectColumn = (column: number) => {
+    state.descending = state.column === column && !state.descending;
+    state.column = column;
+    renderFiltered();
+    tableHost.querySelector<HTMLButtonElement>("th[aria-sort] button")?.focus();
+  };
+
+  /** Replaces the table with the currently filtered and optionally sorted rows. */
+  const renderFiltered = () => {
+    const needle = state.filter.trim().toLowerCase();
+    const column = options.sortable ? state.column : undefined;
     const matched = needle
       ? indexed.filter((entry) => entry.haystack.includes(needle))
-      : indexed;
+      : column === undefined ? indexed : indexed.slice();
+    if (column !== undefined) {
+      matched.sort((a, b) =>
+        compareSortValues(a.row.sortValues?.[column], b.row.sortValues?.[column], state.descending)
+      );
+    }
     countLabel.textContent =
       needle.length > 0
         ? `Showing ${matched.length.toLocaleString()} of ${indexed.length.toLocaleString()} rows`
@@ -193,17 +258,23 @@ export function createFilterableTable(options: FilterableTableOptions): HTMLElem
     tableHost.replaceChildren(
       createTable(
         options.headers,
-        matched.map((m) => m.cells),
+        matched.map(({ row }) => row.cells),
         needle ? "No matching rows." : (options.emptyMessage ?? "None."),
-        options.numericCols ? { numericCols: options.numericCols } : undefined
+        {
+          numericCols: options.numericCols,
+          sort: options.sortable
+            ? { column, descending: state.descending, select: selectColumn }
+            : undefined,
+        }
       )
     );
   };
 
   input.addEventListener("input", () => {
-    renderFiltered(input.value);
+    state.filter = input.value;
+    renderFiltered();
   });
 
-  renderFiltered("");
+  renderFiltered();
   return container;
 }

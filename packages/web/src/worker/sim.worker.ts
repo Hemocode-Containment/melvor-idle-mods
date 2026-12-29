@@ -1,6 +1,8 @@
 import {
   createCompletionPlanJob,
+  type CompletionPlanJob,
   type CompletionSnapshot,
+  type SkillcapeDeepSearchJob,
 } from "@melvor-idle-mods/estimator-core";
 import { computeBankSlotAdvice } from "../advice/bank-slot.ts";
 import type { CapeCatalogV2 } from "../save/catalog-capture.ts";
@@ -10,10 +12,12 @@ import type {
   DisplayNameMaps,
   RunEstimateRequest,
   SnapshotSummary,
+  WorkerRequest,
   WorkerResponse,
 } from "./protocol.ts";
 
 const EXPECTED_CATALOG_FORMAT = "cape-catalog-v2";
+const SLICE_MS = 12;
 const catalogCache = new Map<string, Promise<CapeCatalogV2>>();
 
 export function validateCatalog(raw: unknown): CapeCatalogV2 {
@@ -118,18 +122,54 @@ function toSnapshotSummary(
   };
 }
 
-export async function runEstimatePipeline(
-  req: RunEstimateRequest,
-  emit: (msg: WorkerResponse) => void,
-  fetchImpl: typeof fetch = fetch
-): Promise<void> {
-  const { id, rawSave, config, catalogUrl } = req;
-  try {
+/** Yields briefly so posted messages flush before the next synchronous batch of work. */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
+export interface EstimateWorker {
+  /** Handles one request; stages, results and errors all leave through `emit`. */
+  handle(req: WorkerRequest, emit: (msg: WorkerResponse) => void): Promise<void>;
+}
+
+interface CompletedRun {
+  id: number;
+  job: CompletionPlanJob;
+  snapshot: CompletionSnapshot;
+}
+
+interface SkillSearch {
+  skillId: string;
+  skillName: string;
+  slice: number;
+  job: SkillcapeDeepSearchJob;
+  paused: boolean;
+  pauseRequested: boolean;
+}
+
+/**
+ * One worker instance. The last completed estimate stays available for on-demand
+ * deep searches; at most one search is running or paused.
+ */
+export function createEstimateWorker(fetchImpl: typeof fetch = fetch): EstimateWorker {
+  let runGeneration = 0;
+  let completed: CompletedRun | undefined;
+  let search: SkillSearch | undefined;
+
+  async function runEstimate(
+    req: RunEstimateRequest,
+    generation: number,
+    emit: (msg: WorkerResponse) => void
+  ): Promise<void> {
+    const { id, rawSave, config, catalogUrl } = req;
     emit({ type: "stage", id, message: "Decoding save…" });
     const parsed = decodeSave(rawSave);
 
     emit({ type: "stage", id, message: "Loading static v1.3.1 catalog…" });
     const catalog = await loadCatalogWithRetry(catalogUrl, fetchImpl);
+    if (generation !== runGeneration) return;
 
     emit({ type: "stage", id, message: "Reconstructing completion snapshot…" });
     const snapshot = buildSnapshotFromSave(parsed, catalog);
@@ -165,14 +205,12 @@ export async function runEstimatePipeline(
       emit({
         type: "stage",
         id,
-        message: `Evaluating unlock roadmap (batch ${batch})…`,
+        message: `Evaluating unlock roadmap and current-save advice (batch ${batch})…`,
         batch,
       });
-      // Yield briefly inside the worker so messages flush promptly to the main thread.
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 0);
-      });
-      done = job.stepBatch(12);
+      await yieldToEventLoop();
+      if (generation !== runGeneration) return;
+      done = job.stepBatch(SLICE_MS);
     }
 
     const finalPlan = job.finalize();
@@ -184,6 +222,7 @@ export async function runEstimatePipeline(
       cartographyPois: catalog.cartographyPois,
     });
 
+    completed = { id, job, snapshot };
     emit({
       type: "complete",
       id,
@@ -192,22 +231,109 @@ export async function runEstimatePipeline(
       bankAdvice: finalBankAdvice,
       names,
     });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    emit({ type: "error", id, message });
   }
+
+  /** Runs one press of a deep search in batches until it concludes or pauses. */
+  async function runSlice(
+    state: SkillSearch,
+    id: number,
+    emit: (msg: WorkerResponse) => void
+  ): Promise<void> {
+    try {
+      if (state.paused) {
+        state.job.resume();
+        state.paused = false;
+      }
+      state.slice += 1;
+      emit({
+        type: "stage",
+        id,
+        message: `Searching routes for ${state.skillName} (slice ${state.slice})…`,
+      });
+      for (;;) {
+        await yieldToEventLoop();
+        if (search !== state) return;
+        const status = state.pauseRequested ? "running" : state.job.stepBatch(SLICE_MS);
+        if (status === "running" && !state.pauseRequested) continue;
+        const canceled = status === "running";
+        if (canceled) state.job.pause();
+        const skill = state.job.finalize();
+        state.paused = status !== "done";
+        state.pauseRequested = false;
+        if (!state.paused) search = undefined;
+        emit({
+          type: "skillRoutes",
+          id,
+          skill,
+          status: state.paused ? "paused" : "complete",
+          ...(canceled ? { pausedBy: "cancel" as const } : {}),
+          slice: state.slice,
+        });
+        return;
+      }
+    } catch (err) {
+      if (search === state) search = undefined;
+      throw err;
+    }
+  }
+
+  return {
+    async handle(req, emit) {
+      const generation = req.type === "run" ? ++runGeneration : runGeneration;
+      try {
+        switch (req.type) {
+          case "run":
+            completed = undefined;
+            search = undefined;
+            await runEstimate(req, generation, emit);
+            return;
+          case "pauseSkillRoutes":
+            if (completed?.id === req.id && search && !search.paused) search.pauseRequested = true;
+            return;
+          case "resumeSkillRoutes":
+            if (completed?.id === req.id && search?.paused) await runSlice(search, req.id, emit);
+            return;
+          case "skillRoutes": {
+            if (!completed || completed.id !== req.id) {
+              emit({ type: "error", id: req.id, message: "Load a save before searching routes." });
+              return;
+            }
+            const skill = completed.snapshot.skills[req.skillId];
+            if (!skill) {
+              emit({ type: "error", id: req.id, message: "That skill is not in this save." });
+              return;
+            }
+            if (search && !search.paused) return;
+            if (search?.skillId !== req.skillId) {
+              search = {
+                skillId: req.skillId,
+                skillName: skill.name,
+                slice: 0,
+                job: completed.job.deepSearch(req.skillId),
+                paused: false,
+                pauseRequested: false,
+              };
+            }
+            await runSlice(search, req.id, emit);
+            return;
+          }
+        }
+      } catch (err) {
+        if (generation !== runGeneration) return;
+        emit({ type: "error", id: req.id, message: err instanceof Error ? err.message : String(err) });
+      }
+    },
+  };
 }
 
 // Worker global bootstrap (no-op when imported directly in Vitest).
 const workerGlobal = globalThis as unknown as {
-  onmessage?: ((ev: MessageEvent<RunEstimateRequest>) => void) | null;
+  onmessage?: ((ev: MessageEvent<WorkerRequest>) => void) | null;
   postMessage?: (msg: WorkerResponse) => void;
-  Window?: unknown;
 };
 if (typeof workerGlobal.postMessage === "function" && typeof document === "undefined") {
-  workerGlobal.onmessage = (ev: MessageEvent<RunEstimateRequest>) => {
-    const req = ev.data;
-    if (!req || req.type !== "run") return;
-    void runEstimatePipeline(req, (msg) => workerGlobal.postMessage!(msg));
+  const worker = createEstimateWorker();
+  workerGlobal.onmessage = (ev: MessageEvent<WorkerRequest>) => {
+    void worker.handle(ev.data, (msg) => workerGlobal.postMessage!(msg));
   };
 }
