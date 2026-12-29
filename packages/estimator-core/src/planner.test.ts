@@ -589,6 +589,15 @@ describe("bounded overview", () => {
   const config = { ...DEFAULT_ESTIMATOR_CONFIG, simulationFidelity: "full" as const };
   const goal = { kind: "skill", skillId: "melvorD:Firemaking" } as const;
 
+  /** Woodcutting's sellable output is unrelated to the Firemaking stock previews. */
+  function monitorLogPricing(snapshot: CompletionSnapshot): () => number {
+    const logs = snapshot.items["melvorD:Normal_Logs"]!;
+    const price = logs.sellsForGp;
+    let reads = 0;
+    Object.defineProperty(logs, "sellsForGp", { get: () => { reads++; return price; } });
+    return () => reads;
+  }
+
   function finishSkillAnalysis(work: Generator<AnalysisResult | undefined, AnalysisResult>) {
     for (let i = 0; i < 1_000; i++) {
       const step = work.next();
@@ -732,7 +741,9 @@ describe("bounded overview", () => {
 
   it("can analyze an unexamined skill after a pet cutoff without starting routes", () => {
     let clock = 0;
-    const job = createOverviewJob(makeAdviceSnapshot(), config, 100, () => clock);
+    const snapshot = makeAdviceSnapshot();
+    const job = createOverviewJob(snapshot, config, 100, () => clock);
+    const logPriceReads = monitorLogPricing(snapshot);
     clock = 10;
     job.stepBatch(1);
     job.stepBatch(0.000001);
@@ -757,16 +768,24 @@ describe("bounded overview", () => {
       prepHours: 0,
       steps: [expect.objectContaining({ kind: "train" })],
     });
+    expect(logPriceReads()).toBe(0);
+    expect(job.snapshot().plan.gpComparison).toBeUndefined();
   });
 
   it("freezes started GP once and retains it across pets and complete routes", () => {
     let clock = 0;
-    const job = createOverviewJob(makeAdviceSnapshot(true), config, 100, () => clock);
+    const snapshot = makeAdviceSnapshot(true);
+    const job = createOverviewJob(snapshot, config, 100, () => clock);
+    const logPriceReads = monitorLogPricing(snapshot);
     for (let i = 0; job.snapshot().phases.methods !== "complete"; i++) {
       expect(i).toBeLessThan(1_000);
       job.stepBatch(0.000001);
     }
-    job.stepBatch(0.000001);
+    expect(logPriceReads()).toBe(0);
+    for (let i = 0; logPriceReads() === 0; i++) {
+      expect(i).toBeLessThan(1_000);
+      job.stepBatch(0.000001);
+    }
     expect(job.snapshot().phases.gp).toBe("running");
     clock = 45;
     job.stepBatch(1);
@@ -790,11 +809,32 @@ describe("bounded overview", () => {
     expect(result.plan.searchTimings?.max).toBeUndefined();
   });
 
+  it("publishes the actual ranking when the GP phase completes", () => {
+    let clock = 0;
+    const snapshot = makeAdviceSnapshot(true);
+    const job = createOverviewJob(snapshot, config, 100, () => clock);
+    const logPriceReads = monitorLogPricing(snapshot);
+    for (let i = 0; job.snapshot().phases.gp !== "complete"; i++) {
+      expect(i).toBeLessThan(1_000);
+      job.stepBatch(0.000001);
+    }
+    const ranked = job.snapshot().plan.gpComparison;
+    expect(logPriceReads()).toBeGreaterThan(0);
+    expect(ranked?.active?.name).toContain("Normal Tree");
+    expect(ranked?.active?.gpPerHour).toBeGreaterThan(0);
+    expect(ranked?.searchStopped).toBeUndefined();
+    clock = 100;
+    expect(job.stepBatch(0)).toBe(true);
+    expect(job.snapshot().plan.gpComparison).toEqual(ranked);
+  });
+
   it("keeps a finished 99 when the 120 preview is cut off, without publishing skipped GP", () => {
     const deadline = 10_000;
     let clock = 0;
     let tick = 0;
-    const job = createOverviewJob(makeAdviceSnapshot(), { ...config, routeDetours: true }, deadline, () => (clock += tick));
+    const snapshot = makeAdviceSnapshot();
+    const job = createOverviewJob(snapshot, { ...config, routeDetours: true }, deadline, () => (clock += tick));
+    const logPriceReads = monitorLogPricing(snapshot);
     clock = 1_000;
     expect(job.stepBatch(1)).toBe(false);
     expect(job.activePhase).toBe("methods");
@@ -834,6 +874,7 @@ describe("bounded overview", () => {
     expect(targets.map((target) => target.level)).toEqual([99, 120]);
     expect(targets[0]?.stock).toEqual(partial.targets[0]);
     expect(targets[1]?.stock.currentStock?.steps[0]?.kind).toBe("train");
+    expect(logPriceReads()).toBe(0);
   });
 });
 
@@ -2859,6 +2900,62 @@ describe("planner", () => {
       .toBeLessThan(base.combatSim.killsByMonster["melvorD:Training"]!);
     expect(xpResult.reuseContext.finalGpEconomy.netGpToFarm).toBeGreaterThan(base.finalGpEconomy.netGpToFarm);
     expect(xpResult.reuseContext.finalGpEconomy.activeGpFarmHours).toBeGreaterThan(base.finalGpEconomy.activeGpFarmHours);
+  });
+
+  it("projects slower Fishing XP and more mastery credit when specials displace fish", () => {
+    const fishingId = "melvorD:Fishing";
+    const fishId = "melvorD:Raw_Shrimp";
+    const remainingXp = 80_000;
+    const action = makeAdviceAction(fishId, "Shrimp", {
+      baseXp: 100,
+      baseIntervalMs: 3600,
+      masteryLevel: 50,
+      masteryXp: xpForLevel(50),
+      productId: fishId,
+    });
+    const snapshot = makeAdviceSnapshot(true);
+    snapshot.skills = {
+      [fishingId]: makeAdviceSkill(fishingId, "Fishing", {
+        level: 98,
+        virtualLevel: 98,
+        xp: xpForLevel(99) - remainingXp,
+        masteryPoolXp: 0,
+        masteryActions: [action],
+        realmTotalMasteryActions: 1,
+        realmUnlockedMasteryActions: 1,
+        realmCurrentMasteryLevels: 50,
+      }),
+    };
+    snapshot.globalModifiers.fishingSpecialShiftPct = 10;
+    snapshot.skillCatalog = {
+      fishingAreas: [{
+        id: "melvorD:ShallowShores",
+        name: "Shallow Shores",
+        isSecret: false,
+        fishChance: 90,
+        junkChance: 10,
+        specialChance: 0,
+        fishIds: [fishId],
+      }],
+      fishingSpecialWeights: [],
+      miningGemWeights: [],
+      herbloreTierMasteryLevels: [],
+      summoningMarkLevels: [],
+    };
+    const config = { ...DEFAULT_ESTIMATOR_CONFIG, dailyUptimeHours: 24 };
+    const mods = { ...emptySimModifiers(), fishingSpecialBonusPct: 10 };
+    const baseline = evaluateRemainingCompletion(snapshot, config, emptySimModifiers());
+    const fresh = evaluateRemainingCompletion(snapshot, config, mods);
+    const reused = evaluateRemainingCompletion(snapshot, config, mods, baseline.reuseContext);
+    const hours = (result: typeof fresh, key: "skills" | "mastery") =>
+      result.categories.find((category) => category.key === key)!.remainingActiveHours;
+
+    // One thousand attempts per hour; the two 10-point shifts reduce 90% fish to 80%, then 70%.
+    expect(hours(baseline, "skills")).toBeCloseTo(remainingXp / 80_000);
+    expect(hours(fresh, "skills")).toBeCloseTo(remainingXp / 70_000);
+    expect(hours(reused, "skills")).toBeCloseTo(hours(fresh, "skills"));
+    expect(hours(fresh, "mastery")).toBeLessThan(hours(baseline, "mastery"));
+    expect(hours(reused, "mastery")).toBeCloseTo(hours(fresh, "mastery"));
   });
 
   it("reprices fewer passive pickpockets on the fast reuse path", () => {

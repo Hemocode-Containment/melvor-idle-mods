@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { currentSkillMethods } from "./current-skill-methods.ts";
+import { emptySimModifiers } from "./mastery-sim.ts";
 import { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
 import type {
   CompletionSnapshot,
@@ -714,5 +715,49 @@ describe("currentSkillMethods", () => {
     const fishing = methods.find((method) => method.id === "skill:melvorD:Fishing:melvorD:Raw_Shrimp")!;
     expect(fishing.outputs["melvorD:Raw_Shrimp"]).toBeCloseTo(0.753, 9);
     expect(fishing.xp["melvorD:Fishing"]).toBeCloseTo(3.75, 9);
+  });
+
+  it("shifts raw fish and both Barbarian Fishing XP rates using live and simulated special chance", () => {
+    const snapshot = makeSnapshot(
+      {
+        "melvorD:Fishing": makeSkill("melvorD:Fishing", "Fishing", {
+          masteryActions: [
+            makeAction("melvorD:Leaping_Trout", "Leaping Trout", {
+              baseXp: 20,
+              productId: "melvorD:Leaping_Trout",
+            }),
+          ],
+        }),
+        "melvorD:Strength": makeSkill("melvorD:Strength", "Strength", { isCombat: true }),
+      },
+      {
+        skillCatalog: {
+          fishingAreas: [
+            {
+              id: "melvorD:BarbarianFishing",
+              name: "Barbarian Fishing",
+              isSecret: false,
+              fishChance: 75,
+              junkChance: 15,
+              specialChance: 10,
+              fishIds: ["melvorD:Leaping_Trout"],
+            },
+          ],
+          fishingSpecialWeights: [],
+          miningGemWeights: [],
+          herbloreTierMasteryLevels: [1, 20, 50, 90],
+          summoningMarkLevels: [1, 6, 16, 31, 46, 61],
+        },
+      }
+    );
+    snapshot.globalModifiers.fishingSpecialShiftPct = 5;
+    const mods = emptySimModifiers();
+    mods.fishingSpecialBonusPct = 10;
+
+    const [method] = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, undefined, mods)];
+    // Both shifts come out of the 75% raw catch chance; level 1 mastery adds 0.4% doubling on a catch.
+    expect(method?.outputs["melvorD:Leaping_Trout"]).toBeCloseTo(0.6024, 9);
+    expect(method?.xp["melvorD:Fishing"]).toBeCloseTo(12, 9);
+    expect(method?.xp["melvorD:Strength"]).toBeCloseTo(6, 9);
   });
 });

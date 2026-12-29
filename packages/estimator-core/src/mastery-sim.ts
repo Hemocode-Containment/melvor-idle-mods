@@ -1703,6 +1703,10 @@ export function affectedMasterySkills(mods: SimModifiers, snapshot?: CompletionS
       out.add(id);
     }
   }
+  // Special catches displace fish and change Fishing's pre-99 leveling credit.
+  if (mods.fishingSpecialBonusPct !== 0 && (!snapshot || (snapshot.skills[FISHING_ID]?.level ?? 99) < 99)) {
+    out.add(FISHING_ID);
+  }
   if (
     (mods.miningNodeRespawnIntervalPct ?? 0) !== 0 ||
     (mods.flatMiningNodeHp ?? 0) !== 0

@@ -320,7 +320,7 @@ export function fishingActionBatch(
     fishChance = fishingCatchChances(
       area,
       snapshot.globalModifiers.cannotFishJunk,
-      snapshot.globalModifiers.fishingSpecialShiftPct
+      snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct
     ).fish;
   }
   if (!(fishChance > 0)) return undefined;

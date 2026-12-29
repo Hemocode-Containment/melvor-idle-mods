@@ -218,7 +218,12 @@ function estimateSingleNonCombatSkillHours(
       } else if (skill.id === "melvorD:Fishing") {
         const area = snapshot.skillCatalog?.fishingAreas.find((a) => a.fishIds.includes(act.id));
         if (area && area.fishChance > 0) {
-          successFactor = Math.max(0.5, Math.min(1, fishingCatchChances(area, snapshot.globalModifiers.cannotFishJunk).fish));
+          const chances = fishingCatchChances(
+            area,
+            snapshot.globalModifiers.cannotFishJunk,
+            snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct
+          );
+          successFactor = Math.max(0.5, Math.min(1, chances.fish));
         }
       }
       const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor;
@@ -707,6 +712,7 @@ export function evaluateRemainingCompletion(
         diff.globalDoublingPct !== 0 ||
         (diff.skillDoublingBonusPct[skillId] ?? 0) !== 0)) ||
     (skillId === "melvorD:Cooking" && (diff.successfulCookChancePct ?? 0) !== 0) ||
+    (skillId === "melvorD:Fishing" && diff.fishingSpecialBonusPct !== 0) ||
     (skillId === "melvorD:Mining" &&
       ((diff.miningNodeRespawnIntervalPct ?? 0) !== 0 ||
         (diff.flatMiningNodeHp ?? 0) !== 0 ||
@@ -1678,6 +1684,8 @@ export function createOverviewJob(
       snapshot,
       methods,
       { ...config, routeDetours: false },
+      // Only stepBatch scans GP candidates. Finalizing an untouched job gives the session
+      // an empty ranking without publishing a GP comparison for the skipped phase.
       gpResult ?? createGpComparisonJob(snapshot, methods, config).finalize(),
       { now },
     );
