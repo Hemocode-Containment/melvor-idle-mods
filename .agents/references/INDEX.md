@@ -31,6 +31,12 @@ Use this index to locate static Melvor Idle v1.3.1 game mechanics and data befor
 | Base Game Astrology constellations, Stardust slots, modifier scopes | [astrology-constellations.md](./astrology-constellations.md) | All 11 constellations and 66 slots (modifier IDs, scopes, unlock Mastery levels, rank counts), plus `currencyGain` / Mining / hidden-level modeling notes |
 | Potion consumption / `consumesOn` rules for skilling upkeep | [potion-consumption.md](./potion-consumption.md) | Pinned v1.3.1 `PotionItem.consumesOn` per skilling potion family, charge preservation/flat charges, conditional BonfireLit event |
 
+## Player Strategies (Separate from Mechanics)
+
+| Lookup | File | Covers |
+| --- | --- | --- |
+| Player guides across game modes and expansions | [Strategy snapshot](./strategies/INDEX.md) | Fixed wiki guide revisions; routes, gear choices, and assumptions to check, not v1.3.1 mechanics evidence |
+
 ## Granularity & Normalization Rules
 
 - Keep each reference file focused on a single mechanic, skill, or data domain so it stays small and cheap to read.
