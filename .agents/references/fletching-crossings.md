@@ -1,0 +1,23 @@
+# Fletching costs and crossing actions (v1.3.1)
+
+[Arrow Shafts, Creation](https://wiki.melvoridle.com/index.php?title=Arrow_Shafts&oldid=58163#Creation) lists alternative logs. [Fletching, Mechanics and Mastery Unlocks](https://wiki.melvoridle.com/w/Fletching#Mastery_Unlocks) gives the two-second base interval, +0.2 percentage points of preservation per level, a further five at 99, and four pool effects. [Mastery XP and pool](./skill-and-mastery-formulas.md) gives the 1,300 ms award interval and quarter/half pool shares. The wiki does not settle whether the first level provides a preservation point fraction or which rates apply to an action that crosses a boundary.
+
+## Controlled starts
+
+Official web game, Standard, all expansions, no mods, isolated local slot 8 with cloud writes blocked. Elder Crown, Sunset Rapier, Bone pet, no potion, synergy, cape, token claims or pool spending. Idle, 180 purchased bank spaces. Bank six times the ingredient list of each of the 57 Base Game recipes, including all nine Base Game shaft choices. All 55 starting ingredient stacks, skill XP, mastery levels and XP, pool and recipe count matched the strict web reconstruction (exact end, no warnings) and the byte-for-byte reimported saves. Recompute total current mastery, unlocked actions, provided stats and combat stats.
+
+Unless specified, skill 99 (13,034,432 XP), pool 1.5 XP of 49,500,000. All actions start half an XP below the stated mastery threshold:
+
+- [Mastery 2](../../fixtures/saves/fletching-mastery-2.txt), [50](../../fixtures/saves/fletching-mastery-50.txt), [99](../../fixtures/saves/fletching-mastery-99.txt). Two mixed starts assign consecutive thresholds [2 to 58](../../fixtures/saves/fletching-range-2.txt) and [43 to 99](../../fixtures/saves/fletching-range-43.txt) in registry order.
+- Mastery 50 with pool half an XP below [10%](../../fixtures/saves/fletching-pool-10.txt), [25%](../../fixtures/saves/fletching-pool-25.txt), [50%](../../fixtures/saves/fletching-pool-50.txt) or [95%](../../fixtures/saves/fletching-pool-95.txt).
+- Mastery 2 with [skill 1](../../fixtures/saves/fletching-level-1.txt) or [skill 98 about to reach 99](../../fixtures/saves/fletching-skill-99.txt). For the latter restore 13,034,430.5 skill XP and refresh unlocks before each recipe.
+
+In registry order, for each recipe eligible at the start restore only the starting pool and recompute modifiers, retain prior mastery gains, select the recipe (Normal Logs for shafts), start, execute two `action()` completions and stop. Record unmodified getter returns for preservation, doubling and mastery XP during the action and compare to starting values and bank differences. Fix `Math.random` at 0.999999 to exercise the normal non-preserved, undoubled branch and restore afterwards. This tests ordering, not natural odds. Reimport separately for each of the nine shaft log options in all uniform starts, select the log index and repeat the pair.
+
+## Observations and deductions
+
+Across 575 recipe pairs, including every mastery threshold 2–99, preservation, doubling and mastery XP used starting rates. Each completion consumed its priced inputs. The first pair used 0 then 0.2% preservation at mastery 1 then 2. At 49 → 50 it was 9.6 then 9.8%; at 98 → 99, 19.4 then 24.6%. The mixed controls agree with `0.2 × (level − 1) + (level === 99 ? 5 : 0)`. Each action credited the starting pool share. At skill 98 → 99 the first shafts earned 6.901161616161617 mastery XP and 1.725290404040404 pool XP (one quarter); the next earned 13.340870319355167 and 6.670435159677584 (one half).
+
+Each shaft action consumed **one** log, never zero. Normal, Oak, Willow, Teak, Maple, Mahogany, Yew, Magic and Redwood gave 15, 30, 45, 60, 75, 90, 105, 120 and 135 shafts respectively. All gave 5 skill XP per action; the multiplier changes quantity, not XP. This held for all 81 separately imported pairs. For example, at mastery 1, skill 99, the first Normal and Redwood actions each awarded 6.901161616161617 mastery XP. Headless Arrows consumed 15 shafts and 15 feathers and gave 15 arrows and 15 skill XP. A skill source with no default ingredient list is not evidence of free shafts.
+
+At 10%, shafts awarded 328.664173553719 mastery XP then 351.85907636975816 (new level, realm total and +5% mastery XP). At 25%, Bronze Javelin gave 5 then 6; at 50%, Topaz Bolts gave 3 then 4. Across all 57 recipes, exactly the Javelins category gained one base unit at 25%, and exactly the Bolts category at 50%; neither affected arrows. At 95% the crossing interval was 2,000 ms and the next 1,800 ms. Apply each new bonus only after the crossing action. These controls do not verify combinations with external bonuses, other modes or expansion recipes.
