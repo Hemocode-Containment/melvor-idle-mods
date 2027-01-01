@@ -53,6 +53,7 @@ Use this index to locate static Melvor Idle v1.3.1 game mechanics and data befor
 | --- | --- | --- |
 | Player guides across game modes and expansions | [Strategy snapshot](./strategies/INDEX.md) | Fixed wiki guide revisions; routes, gear choices, and assumptions to check, not v1.3.1 mechanics evidence |
 | Strategy comparisons | [Simulation audit](./strategy-audit.md) | Timed web results, separate component comparisons, and unresolved decisions. Not mechanics evidence. |
+| Web performance, worker pool, and Wasm ceiling | [Web performance benchmark](./web-performance-benchmark.md) | Production bundle sizes, Chromium trace, `profile:advice` breakdown, 1–4 worker scaling, and Wasm feasibility decision (not mechanics evidence) |
 
 ## Granularity & Normalization Rules
 
