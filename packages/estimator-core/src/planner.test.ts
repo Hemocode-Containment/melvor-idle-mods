@@ -1130,6 +1130,27 @@ describe("current-save supplies", () => {
     }
   });
 
+  it("finishes deep residual demand after a joint supply consumes a filled ingredient", () => {
+    // Only one batch fits initially, so the first conversion must use the ore
+    // breakpoint. Each conversion/recovery pair then gains just one log and one ore.
+    const size = 1536;
+    const convert = activity("convert", { inputs: { [coal]: size }, outputs: { [logs]: size, [ore]: 2 } });
+    const recover = activity("recover", { inputs: { [logs]: size - 1, [ore]: 1 }, outputs: { [coal]: size } });
+    const consumer = activity("consumer", { inputs: { [coal]: size, [logs]: 2 * size + 1, [ore]: 3 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [convert, recover]);
+    const stock = { [logs]: size, [coal]: size, [ore]: 1 };
+    const plans = finishSupplySearch(methods.solve(consumer, { stock, discrete: true }));
+    expect(plans).toHaveLength(1);
+    const plan = plans[0]!;
+    const pairs = size + 1;
+    expect(plan.batchHours).toBe(2 * pairs + 1);
+    expect(plan.stock).toEqual({ [ore]: pairs - 2 });
+    expect(plan.steps).toHaveLength(2 * pairs + 1);
+    expect(plan.steps.every(({ method, batches }, index) =>
+      batches === 1 && method === (index === 2 * pairs ? consumer : index % 2 === 0 ? convert : recover),
+    )).toBe(true);
+  });
+
   it("keeps ordered plans on the economy frontier and preserves distinct stock and XP benefits", () => {
     const woodcutting = "melvorD:Woodcutting";
     const outputs = { [logs]: 1 };

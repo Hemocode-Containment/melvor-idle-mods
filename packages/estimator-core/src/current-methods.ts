@@ -706,7 +706,7 @@ function createIndex(snapshot: CompletionSnapshot): {
         if (options.discrete) for (const id in target.firstBatchInputs) {
           if (!(id in demand)) demand[id] = target.firstBatchInputs![id]!;
         }
-        states = yield* prepare(demand, from, keep, new Map(), new Map(), anchoredProduct);
+        states = yield* prepare(demand, from, keep, anchoredProduct);
       }
       for (let i = 0; i < states.length; i++) {
         const state = states[i]!;
@@ -735,14 +735,47 @@ function createIndex(snapshot: CompletionSnapshot): {
       return states;
     }
 
+    // A supplier can consume a previously filled ingredient thousands of times.
+    // Keep the suspended sibling loops here rather than in a chain of yield* calls.
+    type ResidualSearch = Generator<void | CurrentSupplyPlan, CurrentSupplyPlan[], CurrentSupplyPlan[]>;
+
     function* prepare(
       demand: Quantities,
       from: CurrentSupplyPlan,
       keep: ReadonlySet<string>,
-      seen: Map<string, CurrentSupplyPlan[]>,
-      onPath: Map<string, readonly CurrentSupplyPlan[]>,
       anchoredProduct?: string,
     ): Generator<void, CurrentSupplyPlan[]> {
+      const seen = new Map<string, CurrentSupplyPlan[]>();
+      const onPath = new Map<string, CurrentSupplyPlan[]>();
+      const parents: ResidualSearch[] = [];
+      let frame = prepareResidual(demand, from, keep, seen, onPath, anchoredProduct);
+      let step = frame.next();
+      for (;;) {
+        if (step.done) {
+          const parent = parents.pop();
+          if (!parent) return step.value;
+          frame = parent;
+          step = frame.next(step.value);
+        } else if (step.value) {
+          parents.push(frame);
+          frame = prepareResidual(demand, step.value, keep, seen, onPath, anchoredProduct);
+          step = frame.next();
+        } else {
+          // Only run's cooperative work signals escape the residual traversal.
+          yield;
+          step = frame.next();
+        }
+      }
+    }
+
+    function* prepareResidual(
+      demand: Quantities,
+      from: CurrentSupplyPlan,
+      keep: ReadonlySet<string>,
+      seen: Map<string, CurrentSupplyPlan[]>,
+      onPath: Map<string, CurrentSupplyPlan[]>,
+      anchoredProduct?: string,
+    ): ResidualSearch {
       const missing = Object.keys(demand).filter((id) => demand[id]! > (from.stock[id] ?? 0) + SUPPLY_EPSILON);
       const first = missing[0];
       if (!first) return [from];
@@ -774,7 +807,8 @@ function createIndex(snapshot: CompletionSnapshot): {
       if (frontier) {
         if (!keepPlan(frontier, from, useful, options)) return [];
       } else seen.set(progress, [from]);
-      onPath.set(progress, [...old, from]);
+      if (!old.length) onPath.set(progress, old);
+      old.push(from);
 
       const solutions: CurrentSupplyPlan[] = [];
       const firstItem = new Set([first]);
@@ -807,18 +841,16 @@ function createIndex(snapshot: CompletionSnapshot): {
         }
         const paths = yield* acquire(id, demand[id]!, from, preserve);
         for (const path of paths) {
-          for (const full of yield* prepare(demand, path, keep, seen, onPath, anchoredProduct)) {
-            keepPlan(solutions, full, keep, options);
-          }
+          const prepared = yield path;
+          for (const full of prepared) keepPlan(solutions, full, keep, options);
         }
         if (missing.length > 1) for (const path of yield* jointSupplies(id, demand, missing, from, preserve)) {
-          for (const full of yield* prepare(demand, path, keep, seen, onPath, anchoredProduct)) {
-            keepPlan(solutions, full, keep, options);
-          }
+          const prepared = yield path;
+          for (const full of prepared) keepPlan(solutions, full, keep, options);
         }
       }
-      if (old.length) onPath.set(progress, old);
-      else onPath.delete(progress);
+      old.pop();
+      if (!old.length) onPath.delete(progress);
       return solutions;
     }
 
