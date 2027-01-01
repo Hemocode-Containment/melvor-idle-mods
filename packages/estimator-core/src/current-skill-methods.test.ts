@@ -326,6 +326,63 @@ describe("currentSkillMethods", () => {
     expect(methods.some((method) => method.id === "skill:melvorD:Fishing:melvorD:Raw_Magic_Fish")).toBe(true);
   });
 
+  it("accounts for Pig+Mole on active Cooking failures and consumes tablets", () => {
+    const key = "melvorF:Mole|melvorF:Pig";
+    const snapshot = makeSnapshot({
+      "melvorD:Cooking": makeSkill("melvorD:Cooking", "Cooking", {
+        doublingPct: 100,
+        masteryActions: [
+          makeAction("melvorD:Salmon", "Salmon", {
+            baseXp: 40, productId: "melvorD:Salmon", successChancePct: 70.6,
+            inputs: [{ itemId: "melvorD:Raw_Salmon", quantity: 1 }],
+          }),
+          makeAction("melvorD:Bread", "Bread", {
+            baseXp: 13, productId: "melvorD:Bread", successChancePct: 75,
+            productQty: 3, perfectProductId: "melvorD:Bread_Perfect", perfectChancePct: 20,
+          }),
+        ],
+      }),
+      "melvorD:Summoning": summoningSkill([
+        summoningAction("melvorF:Pig", { levelReq: 25, productId: "melvorF:Summoning_Familiar_Pig" }),
+        summoningAction("melvorF:Mole", { levelReq: 5, productId: "melvorF:Summoning_Familiar_Mole" }),
+      ]),
+    }, { activeSummoningSynergyKey: key, unlockedSummoningSynergies: [key] });
+
+    const extra = emptySimModifiers();
+    extra.successfulCookChancePct = 10;
+    const methods = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, new Set(["melvorD:Cooking"]), extra)];
+    const salmon = methods.find((method) => method.id.endsWith(":Salmon"))!;
+    expect(salmon.outputs["melvorD:Salmon"]).toBeCloseTo(1.5);
+    expect(salmon.outputs["melvorD:Coal_Ore"]).toBeCloseTo(25);
+    expect(salmon.xp["melvorD:Cooking"]).toBeCloseTo(30.25);
+    expect(salmon.inputs["melvorF:Summoning_Familiar_Pig"]).toBe(2);
+    expect(salmon.inputs["melvorF:Summoning_Familiar_Mole"]).toBe(1);
+    expect(salmon.firstBatchInputs?.["melvorF:Summoning_Familiar_Pig"]).toBe(2);
+    expect(salmon.firstBatchInputs?.["melvorF:Summoning_Familiar_Mole"]).toBe(1);
+    expect(salmon.xp["melvorD:Summoning"]).toBeCloseTo(3 * (2 * 250 / 35 + 50 / 15));
+    const bread = methods.find((method) => method.id.endsWith(":Bread"))!;
+    expect(bread.outputs["melvorD:Coal_Ore"]).toBeCloseTo(25);
+    expect(bread.outputs["melvorD:Bread"]).toBeCloseTo(3.6);
+    expect(bread.outputs["melvorD:Bread_Perfect"]).toBeCloseTo(0.9);
+
+    const belowCap = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, new Set(["melvorD:Cooking"]))]
+      .find((method) => method.id.endsWith(":Salmon"))!;
+    expect(belowCap.outputs["melvorD:Coal_Ore"]).toBeCloseTo(29.4);
+    expect(belowCap.xp["melvorD:Cooking"]).toBeCloseTo(28.534);
+    snapshot.globalModifiers.summoningChargePreservationPct = 25;
+    const preserved = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, new Set(["melvorD:Cooking"]))]
+      .find((method) => method.id.endsWith(":Salmon"))!;
+    expect(preserved.inputs["melvorF:Summoning_Familiar_Pig"]).toBe(1.5);
+    expect(preserved.inputs["melvorF:Summoning_Familiar_Mole"]).toBe(0.75);
+    expect(preserved.outputs["melvorD:Coal_Ore"]).toBeCloseTo(29.4);
+    snapshot.activeSummoningSynergyKey = undefined;
+    const inactive = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, new Set(["melvorD:Cooking"]), extra)]
+      .find((method) => method.id.endsWith(":Salmon"))!;
+    expect(inactive.outputs["melvorD:Coal_Ore"]).toBeUndefined();
+    expect(inactive.inputs["melvorF:Summoning_Familiar_Pig"]).toBeUndefined();
+    expect(inactive.outputs["melvorD:Salmon"]).toBeCloseTo(1.612);
+  });
+
   it("supports Cooking success/perfect outputs and Barbarian Fishing Strength XP", () => {
     const snapshot = makeSnapshot(
       {
@@ -392,8 +449,8 @@ describe("currentSkillMethods", () => {
     const cooking = methods.find((method) => method.id === "skill:melvorD:Cooking:melvorD:Shrimp")!;
     expect(cooking.outputs["melvorD:Shrimp"]).toBeCloseTo(0.4, 9);
     expect(cooking.outputs["melvorD:Shrimp_Perfect"]).toBeCloseTo(0.1, 9);
-    expect(cooking.outputs["melvorD:Burnt_Shrimp"]).toBeCloseTo(0.5, 9);
-    expect(cooking.xp["melvorD:Cooking"]).toBeCloseTo(2.5, 9);
+    expect(cooking.outputs["melvorD:Burnt_Shrimp"]).toBeUndefined();
+    expect(cooking.xp["melvorD:Cooking"]).toBeCloseTo(3, 9);
 
     const fishing = methods.find(
       (method) => method.id === "skill:melvorD:Fishing:melvorD:Leaping_Trout"

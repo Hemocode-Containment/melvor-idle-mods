@@ -45,7 +45,7 @@ Read this file when planning Summoning tablet crafting, shard budgeting, mark un
   - `Ent + Bear` (Woodcutting + Bird Nest Potion): `+1` minimum Bird Nest per action.
   - `Crow + Bear` (Runecrafting + Elemental Potion): chance for random Combination Runes.
   - `Pig + Octopus` (Fishing): `+75%` chance for 1 cooked fish.
-  - `Pig + Mole` (Cooking): `75%` cooking success cap; burnt fish grant `100` Coal Ore.
+  - `Pig + Mole` (active Cooking): success is capped at `75%`. Each failed attempt grants `100` Coal Ore, including failures on non-fish recipes.
   - `Pig + Devil` (Firemaking / Cooking): Mastery XP boost.
   - `Mole + Crow` (Mining): `2x` Rune Essence.
   - `Mole + Devil` (Firemaking): `+10%` chance for a Diamond per action.
@@ -53,3 +53,10 @@ Read this file when planning Summoning tablet crafting, shard budgeting, mark un
   - `Leprechaun + Devil` (Thieving): `50%` for `+100% GP`, `35%` for `4x` items, `15%` for no items or GP. No Stealth bonus.
   - `Crow + Devil` (Runecrafting): `+10` Fire Runes per elemental craft.
   - `Centaur + Cyclops` (Ranged Slayer): `+10%` of Ranged Max Hit added to Min Hit.
+
+## Pig + Mole: Active Cooking
+
+- [Pig, Synergies](https://wiki.melvoridle.com/w/Pig#Synergies) requires Summoning 25, Mole Mark Level 3, and Pig Mark Level 2. Both familiars must be equipped. The [v1.3.1 synergy data](https://wiki.melvoridle.com/index.php?title=Module:GameData/data&oldid=86471) for `melvorF:Mole` and `melvorF:Pig` sets `cookingSuccessCap: -25`, `flatCoalGainedOnCookingFailure: 100`, and `consumesOn: CookingAction` without a success or recipe filter.
+- [Cooking, Success & Failure](https://wiki.melvoridle.com/w/Cooking#Success_&_Failure) gives `70%` base success and `+0.6` percentage points per recipe Mastery level. With this pair active, take the lower of the modified chance and `100% - 25% = 75%`. For example, Mastery 1 gives `70.6%`, not `75%`. [Passive Cooking](https://wiki.melvoridle.com/w/Cooking#Passive_Cooking) always succeeds, even with this pair.
+- For success probability `p`, successful attempts yield food. A failure gives `1` Cooking XP and no burnt item ([Unlisted Items, Cooking](https://wiki.melvoridle.com/w/Unlisted_Items#Cooking)). Expected base Cooking XP per attempt is `p × recipe XP + (1 − p) × 1`, before [skill XP modifiers](./skill-and-mastery-formulas.md#skill-xp-formula-skillprototypemodifyxp). Ingredients are lost unless preserved. With the pair active, expected Coal Ore per attempt is `100 × (1 − p)`, independent of food quantity, doubling, and perfect cooks. Without the pair, the failure grants no Coal Ore.
+- [Summoning, Using Familiars](https://wiki.melvoridle.com/w/Summoning#Using_Familiars) and [Synergy](https://wiki.melvoridle.com/w/Synergy) specify one charge for the associated skill and one extra charge from each familiar on a matching action. Each active attempt therefore uses `2` Pig and `1` Mole before Summoning charge preservation, even on success. Both use the same action time in the usage XP formula above. Pig's `+10%` Cooking resource preservation applies to ingredients, not tablets.

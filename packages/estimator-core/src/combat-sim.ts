@@ -3,7 +3,7 @@ import { bleedTick, blockedTurns, dotStarts, dotTick, expectedDotTicks, ignoresC
 import {
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
-  FALLBACK_COOKING_SUCCESS_PCT,
+  cookingSuccessRatio,
   MIN_ACTION_INTERVAL_MS,
   NORMAL_RESISTANCE_CAP_PCT,
   NUMBER_MULTIPLIER,
@@ -4105,9 +4105,10 @@ export function simulateCombatCompletion(params: {
             : Math.max(0.25, (fAct.baseIntervalMs * Math.max(0.25, 1 + (fish.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100)) / 1000);
         rawFishSec = (fSec * rawInp.quantity * (1 - cookPres)) / Math.max(1, (fAct.productQty || 1) * fishDbl);
       }
-      const successFrac = Math.max(
-        0.5,
-        Math.min(1, ((act.successChancePct ?? FALLBACK_COOKING_SUCCESS_PCT) + (mods.successfulCookChancePct ?? 0)) / 100)
+      const successFrac = cookingSuccessRatio(
+        act.successChancePct,
+        mods.successfulCookChancePct ?? 0,
+        snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig"
       );
       const perfFrac = Math.max(0, Math.min(1, ((act.perfectChancePct ?? 0) + (mods.perfectCookChancePct ?? 0)) / 100));
       const effHeal = act.healsFor * numberMultiplier * (1 + 0.1 * perfFrac);

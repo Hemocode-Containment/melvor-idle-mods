@@ -25,6 +25,7 @@ import {
   modifyXp,
 } from "./rates.ts";
 import { activeBuiltCourseIds, agilityObstacleGp } from "./agility.ts";
+import { resolveSummoningSynergy, summoningSynergyUse } from "./current-summoning-synergy.ts";
 import { isBaseId, type CurrentMethod, type Quantities } from "./current-method-model.ts";
 import type { CompletionSnapshot, EstimatorConfig, MasteryActionSnapshot, SkillSnapshot } from "./types.ts";
 
@@ -416,25 +417,37 @@ function cookingActionBatch(
   const intervalMs = actionIntervalMs(snapshot, skill, act, mods);
   const rawInputs = rawActionInputs(skill, act, mods);
   const preservation = preservationRatio(skill, mods, 0);
-  const inputs = preservedInputs(rawInputs, preservation);
-  const success = cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct ?? 0);
+  const inputs: Record<string, number> = { ...preservedInputs(rawInputs, preservation) };
+  const firstBatchInputs: Record<string, number> = { ...rawInputs };
+  const pigMole = snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig";
+  const success = cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct ?? 0, pigMole);
   const perfectPct = Math.max(0, Math.min(100, (act.perfectChancePct ?? 0) + (mods.perfectCookChancePct ?? 0)));
   const perfect = perfectPct / 100;
   const outputQty = actionOutputQuantity(skill, act, mods);
   const outputs: Record<string, number> = {};
   addQuantity(outputs, act.productId, outputQty * success * (1 - perfect));
   if (act.perfectProductId) addQuantity(outputs, act.perfectProductId, outputQty * success * perfect);
-  const burntId = `melvorD:Burnt_${act.productId.replace(/^.*:/, "")}`;
-  if (snapshot.items[burntId]) {
-    addQuantity(outputs, burntId, Math.max(1, act.productQty) * (1 - success));
+  if (pigMole) addQuantity(outputs, "melvorD:Coal_Ore", 100 * (1 - success));
+  const xp: Record<string, number> = {
+    [skill.id]: actionXp(snapshot, skill, act, mods, 0, success) +
+      modifyXp(1, skillXpPct(skill, mods), snapshot.globalModifiers.halveSkillXp) * (1 - success),
+  };
+  if (pigMole) {
+    const synergy = resolveSummoningSynergy(snapshot, "melvorF:Mole|melvorF:Pig", "melvorF:Pig", "melvorF:Mole", mods);
+    if (!synergy) return undefined;
+    const use = summoningSynergyUse(snapshot, synergy, intervalMs, 2, 1, mods);
+    for (const id in use.inputs) addQuantity(inputs, id, use.inputs[id]!);
+    addQuantity(firstBatchInputs, synergy.primary.productId, 2);
+    addQuantity(firstBatchInputs, synergy.secondary.productId, 1);
+    addQuantity(xp, SUMMONING_ID, use.xp);
   }
   return {
     intervalMs,
     hours: intervalMs / 3_600_000,
-    xp: { [skill.id]: actionXp(snapshot, skill, act, mods, 0, success) },
+    xp,
     outputs,
     inputs,
-    ...(Object.keys(rawInputs).length > 0 ? { firstBatchInputs: rawInputs } : {}),
+    ...(Object.keys(firstBatchInputs).length > 0 ? { firstBatchInputs } : {}),
     gp: 0,
     gpCost: 0,
   };

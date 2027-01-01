@@ -227,7 +227,7 @@ function estimateSingleNonCombatSkillHours(
       }
       let successFactor = 1;
       if (skill.id === "melvorD:Cooking") {
-        successFactor = Math.max(0.5, cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct));
+        successFactor = cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct, snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig");
       } else if (skill.id === "melvorD:Fishing") {
         const area = fishingAreaForAction(snapshot, act);
         const chances = area && fishingActionChances(snapshot, skill, act, area,

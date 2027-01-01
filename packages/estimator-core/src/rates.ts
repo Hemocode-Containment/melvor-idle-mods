@@ -28,9 +28,9 @@ export const SUMMONING_MARK_LEVELS = [1, 6, 16, 31, 46, 61] as const;
  */
 export const FALLBACK_COOKING_SUCCESS_PCT = 70;
 
-/** Chance a Cooking attempt produces either food outcome. Captured chance includes live bonuses. */
-export function cookingSuccessRatio(capturedPct: number | undefined, extraPct = 0): number {
-  return Math.min(1, Math.max(0, ((capturedPct ?? FALLBACK_COOKING_SUCCESS_PCT) + extraPct) / 100));
+/** Chance an active Cooking attempt succeeds. Captured chance includes live bonuses and cap. */
+export function cookingSuccessRatio(capturedPct: number | undefined, extraPct = 0, pigMole = false): number {
+  return Math.min(pigMole ? 0.75 : 1, Math.max(0, ((capturedPct ?? FALLBACK_COOKING_SUCCESS_PCT) + extraPct) / 100));
 }
 
 type FishingArea = NonNullable<CompletionSnapshot["skillCatalog"]>["fishingAreas"][number];
