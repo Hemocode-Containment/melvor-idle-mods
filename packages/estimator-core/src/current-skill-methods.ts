@@ -26,6 +26,7 @@ import {
 } from "./rates.ts";
 import { activeBuiltCourseIds, agilityObstacleGp } from "./agility.ts";
 import { resolveSummoningSynergy, summoningSynergyUse } from "./current-summoning-synergy.ts";
+import { dragonhideInputQuantity, isDragonhideCraft, PIG_MONKEY_SYNERGY } from "./dragonhide-cost.ts";
 import { isBaseId, type CurrentMethod, type Quantities } from "./current-method-model.ts";
 import type { CompletionSnapshot, EstimatorConfig, MasteryActionSnapshot, SkillSnapshot } from "./types.ts";
 
@@ -113,18 +114,18 @@ function actionMasteryPreservationDelta(skillId: string, masteryLevel: number): 
 }
 
 /** Raw item costs for one action before preservation and after skill-specific quantity scaling. */
-function rawActionInputs(skill: SkillSnapshot, act: MasteryActionSnapshot, mods: SimModifiers): Quantities {
+function rawActionInputs(skill: SkillSnapshot, act: MasteryActionSnapshot, mods: SimModifiers, pigMonkey = false): Quantities {
   const raw: Record<string, number> = {};
   const coalScale = skill.id === SMITHING_ID ? Math.max(0, 1 + mods.smithingCoalCostPct / 100) : 1;
   for (const input of act.inputs) {
     const quantity = input.itemId === "melvorD:Coal_Ore" ? input.quantity * coalScale : input.quantity;
-    addQuantity(raw, input.itemId, quantity);
+    addQuantity(raw, input.itemId, dragonhideInputQuantity(pigMonkey, skill.id, act, input.itemId, quantity));
   }
   return raw;
 }
 
 /** Applies preservation once to recurring expected input consumption. */
-function preservedInputs(raw: Quantities, preservation: number): Quantities {
+function preservedInputs(raw: Quantities, preservation: number): Record<string, number> {
   const result: Record<string, number> = {};
   for (const id in raw) addQuantity(result, id, raw[id]! * (1 - preservation));
   return result;
@@ -362,7 +363,10 @@ function ordinaryActionBatch(
   factor = 1
 ): SkillingActionBatch {
   const intervalMs = actionIntervalMs(snapshot, skill, act, mods);
-  const rawInputs = rawActionInputs(skill, act, mods);
+  const synergy = skill.id === CRAFTING_ID && isDragonhideCraft(act) && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY
+    ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", mods)
+    : undefined;
+  const rawInputs = rawActionInputs(skill, act, mods, !!synergy);
   const preservation = preservationRatio(
     skill,
     mods,
@@ -371,10 +375,16 @@ function ordinaryActionBatch(
   const inputs = preservedInputs(rawInputs, preservation);
   const outputs: Record<string, number> = {};
   if (productId) addQuantity(outputs, productId, actionOutputQuantity(skill, act, mods) * factor);
+  const xp: Record<string, number> = { [skill.id]: actionXp(snapshot, skill, act, mods, 0, factor) };
+  if (synergy) {
+    const use = summoningSynergyUse(snapshot, synergy, intervalMs, 2, 1, mods);
+    for (const id in use.inputs) addQuantity(inputs, id, use.inputs[id]!);
+    addQuantity(xp, SUMMONING_ID, use.xp);
+  }
   return {
     intervalMs,
     hours: intervalMs / 3_600_000,
-    xp: { [skill.id]: actionXp(snapshot, skill, act, mods, 0, factor) },
+    xp,
     outputs,
     inputs,
     ...(Object.keys(rawInputs).length > 0 ? { firstBatchInputs: rawInputs } : {}),

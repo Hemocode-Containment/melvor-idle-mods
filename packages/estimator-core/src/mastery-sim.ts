@@ -1,5 +1,6 @@
 import { simulateFarmingMastery } from "./farming-township-sim.ts";
 import { resolveSummoningSynergy, summoningSynergyUse } from "./current-summoning-synergy.ts";
+import { dragonhideInputQuantity, isDragonhideCraft, PIG_MONKEY_SYNERGY } from "./dragonhide-cost.ts";
 import {
   BASE_GAME_MASTERY_CAP,
   BASE_GAME_SKILL_CAP,
@@ -525,9 +526,17 @@ export function computeItemUnitHours(
         const intervalH = actIntMs / 3_600_000;
         let inputsH = 0;
         const coalScale = skill.id === SMITHING_ID ? Math.max(0, 1 + mods.smithingCoalCostPct / 100) : 1;
+        const pigMonkey = skill.id === "melvorD:Crafting" && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY && isDragonhideCraft(act)
+          ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", mods)
+          : undefined;
         for (const inp of act.inputs) {
-          const qty = inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * coalScale : inp.quantity;
+          const base = inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * coalScale : inp.quantity;
+          const qty = dragonhideInputQuantity(!!pigMonkey, skill.id, act, inp.itemId, base);
           inputsH += (map.get(inp.itemId) ?? DEFAULT_UNIT_HOURS) * qty * (1 - pres);
+        }
+        if (pigMonkey) {
+          const use = summoningSynergyUse(snapshot, pigMonkey, actIntMs, 2, 1, mods);
+          for (const id in use.inputs) inputsH += (map.get(id) ?? DEFAULT_UNIT_HOURS) * use.inputs[id]!;
         }
         const addProd = sumRecord(mods.skillAdditionalProductPct, skill.id) / 100;
         const flatBase = sumRecord(mods.skillFlatBasePrimaryQty, skill.id);
@@ -591,8 +600,17 @@ export function buildBankAllocations(
     const src = item.sources.find((s) => s.kind === "skill" && s.inputs && s.inputs.length > 0);
     if (!src?.inputs) continue;
     const crafts = Math.min(25, 1 / Math.max(0.04, src.probability));
+    const action = src.sourceId === "melvorD:Crafting"
+      ? snapshot.skills[src.sourceId]?.masteryActions.find((candidate) => candidate.productId === item.id)
+      : undefined;
+    const pigMonkey = action && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY
+      ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", _mods)
+      : undefined;
     for (const inp of src.inputs) {
-      demand.set(inp.itemId, (demand.get(inp.itemId) ?? 0) + inp.quantity * crafts);
+      const quantity = action
+        ? dragonhideInputQuantity(!!pigMonkey, src.sourceId, action, inp.itemId, inp.quantity)
+        : inp.quantity;
+      demand.set(inp.itemId, (demand.get(inp.itemId) ?? 0) + quantity * crafts);
     }
   }
   const reserved = new Map<string, number>();
@@ -904,8 +922,12 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
         skill.id === SUMMONING_ID
           ? Math.min(5, Math.floor(s.level / 20) + (s.level >= 10 ? 1 : 0)) - Math.min(0, mods.flatSummoningShardCost ?? 0)
           : 0;
+      const pigMonkey = skill.id === "melvorD:Crafting" && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY && isDragonhideCraft(s.act)
+        ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", mods)
+        : undefined;
       const units = s.act.inputs.map((inp) => {
         let qty = inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * smithCoalScale : inp.quantity;
+        qty = dragonhideInputQuantity(!!pigMonkey, skill.id, s.act, inp.itemId, qty);
         if (summShardDisc > 0 && inp.itemId.includes("Summoning_Shard")) {
           qty = Math.max(1, qty - summShardDisc);
         }
@@ -914,6 +936,10 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
           units: qty * (1 - presForAct),
         };
       });
+      if (pigMonkey) {
+        const use = summoningSynergyUse(snapshot, pigMonkey, 1000, 2, 1, mods);
+        for (const id in use.inputs) units.push({ itemId: id, units: use.inputs[id]! });
+      }
       if (skill.id === COOKING_ID && snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig") {
         const synergy = resolveSummoningSynergy(snapshot, "melvorF:Mole|melvorF:Pig", "melvorF:Pig", "melvorF:Mole", mods);
         if (synergy) {

@@ -135,6 +135,56 @@ function summoningAction(
 }
 
 describe("currentSkillMethods", () => {
+  it("applies the equipped Pig and Monkey synergy to dragonhide costs and usage only", () => {
+    const body = makeAction("melvorF:Red_Dhide_Body", "Red Body", {
+      category: "melvorF:Dragonhide",
+      productId: "melvorD:Red_Dhide_Body",
+      inputs: [{ itemId: "melvorD:Red_Dragonhide", quantity: 3 }],
+    });
+    const vambraces = makeAction("melvorF:Red_Dhide_Vambraces", "Red Vambraces", {
+      category: "melvorF:Dragonhide",
+      inputs: [{ itemId: "melvorD:Red_Dragonhide", quantity: 1 }],
+    });
+    const jewellery = makeAction("melvorF:Gold_Ring", "Gold Ring", {
+      category: "melvorF:Jewellery",
+      inputs: [{ itemId: "melvorD:Gold_Bar", quantity: 1 }],
+    });
+    const crafting = makeSkill("melvorD:Crafting", "Crafting", {
+      preservationPct: 20,
+      masteryActions: [body, vambraces, jewellery],
+    });
+    const summoning = summoningSkill([
+      summoningAction("melvorF:Monkey", { levelReq: 55, productId: "melvorF:Summoning_Familiar_Monkey" }),
+      summoningAction("melvorF:Pig", { levelReq: 25, productId: "melvorF:Summoning_Familiar_Pig" }),
+    ]);
+    const key = "melvorF:Monkey|melvorF:Pig";
+    const snapshot = makeSnapshot(
+      { [crafting.id]: crafting, [summoning.id]: summoning },
+      { activeSummoningSynergyKey: key, unlockedSummoningSynergies: [key] }
+    );
+    snapshot.globalModifiers.summoningChargePreservationPct = 25;
+    const get = (id: string) => [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((method) => method.id === `skill:melvorD:Crafting:${id}`)!;
+    const active = get(body.id);
+    expect(active.firstBatchInputs).toEqual({ "melvorD:Red_Dragonhide": 2 });
+    expect(active.inputs["melvorD:Red_Dragonhide"]).toBeCloseTo(2 * (1 - 0.202));
+    expect(active.inputs["melvorF:Summoning_Familiar_Monkey"]).toBe(1.5);
+    expect(active.inputs["melvorF:Summoning_Familiar_Pig"]).toBe(0.75);
+    expect(active.xp["melvorD:Summoning"]).toBeGreaterThan(0);
+    expect(body.inputs[0]!.quantity).toBe(3);
+    expect(get(vambraces.id).firstBatchInputs).toEqual({ "melvorD:Red_Dragonhide": 1 });
+    expect(get(jewellery.id).firstBatchInputs).toEqual({ "melvorD:Gold_Bar": 1 });
+    expect(get(jewellery.id).inputs["melvorF:Summoning_Familiar_Pig"]).toBeUndefined();
+
+    snapshot.activeSummoningSynergyKey = undefined;
+    expect(get(body.id).firstBatchInputs).toEqual({ "melvorD:Red_Dragonhide": 3 });
+    expect(get(body.id).inputs["melvorF:Summoning_Familiar_Pig"]).toBeUndefined();
+
+    snapshot.activeSummoningSynergyKey = key;
+    snapshot.unlockedSummoningSynergies = [];
+    expect(get(body.id).firstBatchInputs).toEqual({ "melvorD:Red_Dragonhide": 3 });
+  });
+
   it("emits exclusive Summoning tablet alternatives and applies live discounts once", () => {
     const snapshot = makeSnapshot(
       {

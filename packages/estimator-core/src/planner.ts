@@ -13,6 +13,8 @@ import { agilityCourseRate } from "./agility.ts";
 import { createGpComparisonJob } from "./current-gp-comparison.ts";
 import type { CurrentGpComparisonJob, CurrentGpResult } from "./current-gp-comparison.ts";
 import { createCurrentMethodsJob } from "./current-methods.ts";
+import { dragonhideInputQuantity, PIG_MONKEY_SYNERGY } from "./dragonhide-cost.ts";
+import { resolveSummoningSynergy } from "./current-summoning-synergy.ts";
 import type { CurrentMethodsJob } from "./current-methods.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
@@ -496,6 +498,8 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     string,
     { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }
   >();
+  const pigMonkey = snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY &&
+    !!resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", emptySimModifiers());
   for (const skill of Object.values(snapshot.skills)) {
     if (!skill.hasMastery || skill.id === "melvorD:Farming") continue;
     for (const act of skill.masteryActions) {
@@ -503,7 +507,9 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
       const productSellGp = snapshot.items[act.productId]?.sellsForGp ?? 0;
       if (productSellGp <= 0) continue;
       const inputsSellGp = act.inputs.reduce(
-        (s, inp) => s + inp.quantity * (snapshot.items[inp.itemId]?.sellsForGp ?? 0),
+        (s, inp) => s + dragonhideInputQuantity(
+          pigMonkey, skill.id, act, inp.itemId, inp.quantity
+        ) * (snapshot.items[inp.itemId]?.sellsForGp ?? 0),
         0
       );
       surplusActionMeta.set(act.id, {

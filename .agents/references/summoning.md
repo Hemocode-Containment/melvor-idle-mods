@@ -45,6 +45,7 @@ Read this file when planning Summoning tablet crafting, shard budgeting, mark un
   - `Ent + Bear` (Woodcutting + Bird Nest Potion): `+1` minimum Bird Nest per action.
   - `Crow + Bear` (Runecrafting + Elemental Potion): chance for random Combination Runes.
   - `Pig + Octopus` (Fishing): `+75%` chance for 1 cooked fish.
+  - `Pig + Monkey` (Crafting): costs one fewer Dragonhide, minimum one. The unlocked, equipped synergy consumes one charge from each familiar in addition to the usual Crafting familiar charge. Sources: [Monkey synergies](https://wiki.melvoridle.com/w/Monkey#Synergies), [Synergy](https://wiki.melvoridle.com/w/Synergy).
   - `Pig + Mole` (active Cooking): success is capped at `75%`. Each failed attempt grants `100` Coal Ore, including failures on non-fish recipes.
   - `Pig + Devil` (Firemaking / Cooking): Mastery XP boost.
   - `Mole + Crow` (Mining): `2x` Rune Essence.
