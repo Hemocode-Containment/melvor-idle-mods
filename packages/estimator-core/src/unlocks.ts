@@ -13,6 +13,7 @@ import {
   xpRemaining,
 } from "./rates.ts";
 import { evaluateDetailedDungeonClear } from "./combat-sim.ts";
+import { isAgilityObstaclePenalty } from "./agility.ts";
 import { computeDepletionPenaltyHours, emptySimModifiers, simulateSkillMastery } from "./mastery-sim.ts";
 import type { BankAllocation, SimModifiers } from "./mastery-sim.ts";
 import type {
@@ -2853,10 +2854,7 @@ function buildAgilityPresetCandidates(
       let any = false;
       for (const eff of obs.modifiers) {
         // At Obstacle Mastery 99, Melvor halves negative Agility obstacle modifiers.
-        const isNegative =
-          eff.modifierId === "melvorD:skillInterval" || eff.modifierId === "melvorD:flatSkillInterval" || eff.modifierId === "melvorD:attackInterval" || eff.modifierId === "melvorD:flatAttackInterval" || eff.modifierId === "melvorD:thievingStunInterval"
-            ? eff.value > 0
-            : eff.value < 0;
+        const isNegative = isAgilityObstaclePenalty(eff.modifierId, eff.value) === true;
         const scale = sign * (m99 && isNegative ? 0.5 : 1);
         if (applyModEffect(eff, scale, target)) any = true;
       }
@@ -2964,10 +2962,7 @@ function buildAgilityPresetCandidates(
       const m99 = (obsMasteryById.get(obs.id) ?? 0) >= 99;
       let score = 0;
       for (const eff of obs.modifiers) {
-        const isNeg =
-          eff.modifierId === "melvorD:skillInterval" || eff.modifierId === "melvorD:flatSkillInterval" || eff.modifierId === "melvorD:attackInterval" || eff.modifierId === "melvorD:flatAttackInterval" || eff.modifierId === "melvorD:thievingStunInterval"
-            ? eff.value > 0
-            : eff.value < 0;
+        const isNeg = isAgilityObstaclePenalty(eff.modifierId, eff.value) === true;
         const v = eff.value * (m99 && isNeg ? 0.5 : 1);
         const skRem = eff.skillId ? skillRemainingTotal(ctx, eff.skillId) : 0;
         switch (eff.modifierId) {

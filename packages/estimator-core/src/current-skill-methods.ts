@@ -22,7 +22,7 @@ import {
   masteryXpPerAction,
   modifyXp,
 } from "./rates.ts";
-import { agilityObstacleGp } from "./agility.ts";
+import { activeBuiltCourseIds, agilityObstacleGp } from "./agility.ts";
 import { isBaseId, type CurrentMethod, type Quantities } from "./current-method-model.ts";
 import type { CompletionSnapshot, EstimatorConfig, MasteryActionSnapshot, SkillSnapshot } from "./types.ts";
 
@@ -580,7 +580,7 @@ function* agilityMethods(
   skill: SkillSnapshot,
   mods: SimModifiers
 ): Generator<CurrentMethod> {
-  const built = new Set(snapshot.agilityBuiltObstacleIds ?? []);
+  const built = activeBuiltCourseIds(snapshot);
   const obstacles = (snapshot.agilityCatalog?.obstacles ?? []).filter((obstacle) => built.has(obstacle.id));
   if (obstacles.length === 0) return;
   let totalMs = 0;

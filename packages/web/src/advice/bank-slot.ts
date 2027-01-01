@@ -1,4 +1,6 @@
 import {
+  activeAgilityObstacleIds,
+  agilityPillarRequiredSlots,
   estimateBankCapacity,
   xpToLevel,
   type BankCapacityEstimate,
@@ -353,7 +355,7 @@ type AgilitySkillEntry = {
   xp?: number;
   abyssalXp?: number;
   skillSpecific?: {
-    courses?: Record<string, { builtPillars?: Record<string, string> }>;
+    courses?: Record<string, { builtObstacles?: Record<string, string>; builtPillars?: Record<string, string> }>;
   };
 };
 type AstrologySkillEntry = {
@@ -481,6 +483,13 @@ function readBuiltPillars(parsed: ParsedMelvorSave): Set<string> {
   return built;
 }
 
+function pillarHasCompleteCourse(parsed: ParsedMelvorSave, realm: string, pillarId: string): boolean {
+  const entry = parsed.skills?.["melvorD:Agility"] as AgilitySkillEntry | undefined;
+  const required = agilityPillarRequiredSlots(pillarId);
+  return required !== undefined
+    && activeAgilityObstacleIds(entry?.skillSpecific?.courses?.[realm]?.builtObstacles).length >= required;
+}
+
 function readCompletedTownshipTasks(parsed: ParsedMelvorSave): Set<string> {
   const entry = parsed.skills?.["melvorD:Township"] as TownshipSkillEntry | undefined;
   return new Set(asStringArray(entry?.skillSpecific?.tasksCompleted));
@@ -602,9 +611,10 @@ function evaluateAllSources(
   const agilityLevel = xpToLevel(agilitySkill?.xp ?? 0, 120);
   if (hasFull) {
     const built = builtPillars.has("melvorF:PillarofGenerosity");
+    const courseReady = pillarHasCompleteCourse(parsed, "melvorD:Melvor", "melvorF:PillarofGenerosity");
     const goldBars = bankQty.get("melvorD:Gold_Bar") ?? 0;
     const silverBars = bankQty.get("melvorD:Silver_Bar") ?? 0;
-    const ready = !built && agilityLevel >= 99 && currentGp >= 50_000_000 && goldBars >= 5_000 && silverBars >= 5_000;
+    const ready = !built && courseReady && agilityLevel >= 99 && currentGp >= 50_000_000 && goldBars >= 5_000 && silverBars >= 5_000;
     const levelGapHours = Math.max(0, 99 - agilityLevel) * 1.2;
     const gpGapHours =
       currentGp >= 50_000_000
@@ -623,19 +633,21 @@ function evaluateAllSources(
         claimed: built,
         claimableNow: ready,
         progressLabel: built
-          ? "Active in Agility course"
+          ? courseReady ? "Active in Agility course" : "Built, inactive until the first 10 obstacle slots are filled"
           : `Lv ${agilityLevel}/99 Agility · ${formatCompact(currentGp)}/50M GP · ${formatCompact(goldBars)}/5k Gold · ${formatCompact(silverBars)}/5k Silver`,
-        note: "Requires replacing your current Melvor Agility pillar if another is built.",
+        note: "Requires the first 10 obstacle slots filled and replacing your current Melvor Agility pillar if another is built. Estimates exclude missing course construction.",
         hoursEstimate: built || ready ? 0 : levelGapHours + gpGapHours + barGapHours,
       })
     );
   }
   if (hasTotH) {
     const built = builtPillars.has("melvorTotH:ElitePillarOfEndowment");
+    const courseReady = pillarHasCompleteCourse(parsed, "melvorD:Melvor", "melvorTotH:ElitePillarOfEndowment");
     const carrionLogs = bankQty.get("melvorTotH:Carrion_Logs") ?? 0;
     const diviniteBars = bankQty.get("melvorTotH:Divinite_Bar") ?? 0;
     const ready =
       !built &&
+      courseReady &&
       agilityLevel >= 120 &&
       currentGp >= 250_000_000 &&
       carrionLogs >= 10_000 &&
@@ -658,17 +670,19 @@ function evaluateAllSources(
         claimed: built,
         claimableNow: ready,
         progressLabel: built
-          ? "Active in Agility course"
+          ? courseReady ? "Active in Agility course" : "Built, inactive until all 15 obstacle slots are filled"
           : `Lv ${agilityLevel}/120 Agility · ${formatCompact(currentGp)}/250M GP · ${formatCompact(carrionLogs)}/10k Carrion Logs · ${formatCompact(diviniteBars)}/10k Divinite Bars`,
+        note: "Requires all 15 obstacle slots filled. Estimates exclude missing course construction.",
         hoursEstimate: built || ready ? 0 : levelGapHours + gpGapHours + matGapHours,
       })
     );
   }
   if (hasItA) {
     const built = builtPillars.has("melvorItA:SlothObelisk");
+    const courseReady = pillarHasCompleteCourse(parsed, "melvorItA:Abyssal", "melvorItA:SlothObelisk");
     const voidiaLogs = bankQty.get("melvorItA:Voidia_Logs") ?? 0;
     const netheriteBars = bankQty.get("melvorItA:Netherite_Bar") ?? 0;
-    const ready = !built && currentAp >= 250_000_000 && voidiaLogs >= 30_000 && netheriteBars >= 30_000;
+    const ready = !built && courseReady && currentAp >= 250_000_000 && voidiaLogs >= 30_000 && netheriteBars >= 30_000;
     const apGapHours = Math.max(0, 250_000_000 - currentAp) / ABYSSAL_AP_PER_HOUR_FALLBACK;
     const matGapHours =
       (Math.max(0, 30_000 - voidiaLogs) + Math.max(0, 30_000 - netheriteBars)) / 1_500;
@@ -681,8 +695,9 @@ function evaluateAllSources(
         claimed: built,
         claimableNow: ready,
         progressLabel: built
-          ? "Active in Abyssal Agility course"
+          ? courseReady ? "Active in Abyssal Agility course" : "Built, inactive until all 12 obstacle slots are filled"
           : `${formatCompact(currentAp)}/250M AP · ${formatCompact(voidiaLogs)}/30k Voidia Logs · ${formatCompact(netheriteBars)}/30k Netherite Bars`,
+        note: "Requires all 12 Abyssal obstacle slots filled. Estimates exclude missing course construction.",
         hoursEstimate: built || ready ? 0 : Math.max(40, apGapHours + matGapHours),
       })
     );
@@ -903,14 +918,16 @@ export function computeBankSlotAdvice(
     });
 
   const completedSources = all.filter((source) => source.claimed);
-  const best = available[0];
+  // Course construction time is not modeled; do not rank its incomplete estimate.
+  const best = available.find((source) => source.kind !== "agilityPillar"
+    || pillarHasCompleteCourse(parsed, source.id.startsWith("melvorItA:") ? "melvorItA:Abyssal" : "melvorD:Melvor", source.id));
 
   let recommended: BankSlotRecommendation["recommended"];
   if (!best) {
     recommended = {
       id: "none",
-      label: "No remaining bank-slot sources detected",
-      reason: "All tracked bank-slot sources for active namespaces are already claimed or capped.",
+      label: "No comparable bank-slot sources detected",
+      reason: "Tracked sources are claimed, capped, or require Agility course construction whose time is not modeled.",
       slotsGranted: 0,
     };
   } else {

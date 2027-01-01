@@ -2,6 +2,40 @@ import { rawActionIntervalMs, type SimModifiers } from "./mastery-sim.ts";
 import { modifyInterval, modifyXp } from "./rates.ts";
 import type { CompletionSnapshot } from "./types.ts";
 
+// Polarity of the captured Melvor obstacle effects; positive costs and intervals
+// are harmful, while negative values for the remaining effects are harmful.
+// https://wiki.melvoridle.com/w/Agility#Melvor_Obstacles
+const BENEFICIAL_WHEN_POSITIVE: Record<string, boolean> = Object.fromEntries([
+  "accuracyRating", "additionalPrimaryProductChance", "ammoPreservationChance",
+  "attackRolls", "autoEatEfficiency", "autoEatThreshold", "basePrimaryProductQuantity",
+  "combatLootDoublingChance", "currencyGain", "currencyGainFromCombat",
+  "damageDealtToAllMonsters", "damageDealtToBosses", "damageDealtToMonstersInArea",
+  "damageDealtToSlayerTasks", "evasion", "flatBasePrimaryProductQuantity",
+  "flatMaxHitpoints", "flatMiningNodeHP", "flatResistance", "flatSlayerAreaEffectNegation",
+  "foodHealingValue", "globalItemDoublingChance", "magicAccuracyRating", "magicMaxHit",
+  "masteryXP", "meleeAccuracyRating", "meleeEvasion", "meleeMaxHit",
+  "minHitBasedOnMaxHit", "noMiningNodeDamageChance", "potionChargePreservationChance",
+  "prayerPointPreservationChance", "qualitySuperiorGemChance", "randomProductChance",
+  "rangedAccuracyRating", "rangedMaxHit", "runePreservationChance", "skillItemDoublingChance",
+  "skillPreservationChance", "skillXP", "slayerTaskLength", "successfulCookChance",
+  "summoningChargePreservationChance", "thievingStealth",
+].map((id) => [id, true]));
+const HARMFUL_WHEN_POSITIVE: Record<string, boolean> = Object.fromEntries([
+  "agilityObstacleCost", "cartographySurveyInterval", "flatAttackInterval",
+  "flatMonsterRespawnInterval", "flatPrayerPointCost", "flatSkillInterval",
+  "mapRefinementCost", "skillInterval", "thievingStunInterval",
+].map((id) => [id, true]));
+
+/** Undefined means the captured obstacle effect's polarity is not established. */
+export function isAgilityObstaclePenalty(modifierId: string, value: number): boolean | undefined {
+  const [namespace, id] = modifierId.split(":");
+  if (namespace === "melvorAoD" && id === "mapChargePreservationChance") return value < 0;
+  if (namespace !== "melvorD" || !id) return undefined;
+  if (BENEFICIAL_WHEN_POSITIVE[id]) return value < 0;
+  if (HARMFUL_WHEN_POSITIVE[id]) return value > 0;
+  return undefined;
+}
+
 /** GP per obstacle after the game's percentage rounding and flat reward. */
 export function agilityObstacleGp(
   snapshot: CompletionSnapshot,
@@ -14,6 +48,18 @@ export function agilityObstacleGp(
     + (action?.agilityFlatGp ?? 0));
 }
 
+/** Built ownership is retained in the snapshot; only the contiguous prefix runs. */
+export function activeBuiltCourseIds(snapshot: CompletionSnapshot): Set<string> {
+  const categories = new Map(
+    (snapshot.agilityCatalog?.obstacles ?? [])
+      .filter((obstacle) => snapshot.agilityBuiltObstacleIds.includes(obstacle.id))
+      .map((obstacle) => [obstacle.category, obstacle.id])
+  );
+  const active = new Set<string>();
+  while (categories.has(active.size)) active.add(categories.get(active.size)!);
+  return active;
+}
+
 type CourseGoal =
   | { kind: "built" }
   | { kind: "gp"; level: number }
@@ -24,15 +70,15 @@ export function agilityCourseRate(snapshot: CompletionSnapshot, mods: SimModifie
   const skill = snapshot.skills["melvorD:Agility"];
   const obstacles = snapshot.agilityCatalog?.obstacles;
   if (!skill || !obstacles?.length) return 0;
-  const built = snapshot.agilityBuiltObstacleIds;
-  if (goal.kind === "built" && !built?.length) return 0;
+  const built = activeBuiltCourseIds(snapshot);
+  if (goal.kind === "built" && !built.size) return 0;
 
   const best = goal.kind === "built" ? undefined : new Map<number, { reward: number; ms: number }>();
   const { halveSkillInterval, halveSkillXp } = snapshot.globalModifiers;
   let lapReward = 0;
   let lapMs = 0;
   for (const obstacle of obstacles) {
-    if (goal.kind === "built" ? !built.includes(obstacle.id) : obstacle.level > goal.level) continue;
+    if (goal.kind === "built" ? !built.has(obstacle.id) : obstacle.level > goal.level) continue;
     const action = skill.masteryActions.find((a) => a.id === obstacle.id);
     // A captured interval already includes the live skill and obstacle bonuses. Only the
     // catalog-only fallback needs to reconstruct the interval from skill-wide modifiers.

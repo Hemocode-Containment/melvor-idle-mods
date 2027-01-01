@@ -1,5 +1,6 @@
 import {
   captureCompletionSnapshot,
+  isAgilityObstaclePenalty,
   modifyInterval,
   xpForLevel,
   xpToLevel,
@@ -183,27 +184,6 @@ function buildVirtualAction(template: SkillActionStaticTemplate, realm: { id: st
   };
 }
 
-// Polarity of modifiers in the base obstacle catalog, from v1.3.1 melvorDemo definitions.
-// Other modifiers require their own game-provided polarity; their numeric sign is not sufficient.
-const obstacleModifierInverted: Record<string, boolean> = Object.fromEntries([
-  "ammoPreservationChance", "autoEatEfficiency", "basePrimaryProductQuantity",
-  "combatLootDoublingChance", "currencyGain", "damageDealtToAllMonsters",
-  "damageDealtToMonstersInArea", "damageDealtToSlayerTasks", "flatBasePrimaryProductQuantity",
-  "flatMaxHitpoints", "flatMiningNodeHP", "flatResistance", "flatSlayerAreaEffectNegation",
-  "foodHealingValue", "globalItemDoublingChance", "magicAccuracyRating", "magicMaxHit",
-  "masteryXP", "meleeAccuracyRating", "meleeEvasion", "meleeMaxHit",
-  "noMiningNodeDamageChance", "prayerPointPreservationChance", "rangedAccuracyRating",
-  "rangedMaxHit", "runePreservationChance", "skillItemDoublingChance",
-  "skillPreservationChance", "skillXP", "slayerTaskLength", "successfulCookChance",
-  "summoningChargePreservationChance", "thievingStealth",
-].map((id) => [`melvorD:${id}`, false]));
-Object.assign(obstacleModifierInverted, {
-  "melvorD:skillInterval": true,
-  "melvorD:flatSkillInterval": true,
-  "melvorD:flatMonsterRespawnInterval": true,
-  "melvorD:flatPrayerPointCost": true,
-});
-
 function buildVirtualSkills(
   parsed: ParsedSaveFile,
   catalog: CapeCatalogV2,
@@ -324,10 +304,8 @@ function buildVirtualSkills(
         if (!traps) return gain;
         const effects = catalog.allAgilityObstacleModifiers?.[obstacle.id]
           ?? catalog.data.agilityObstacles.find((o) => o.base.id === obstacle.id)?.base.modifiers;
-        return effects?.some((effect) => {
-          const inverted = obstacleModifierInverted[effect.modifierId];
-          return inverted !== undefined && inverted !== (effect.value < 0);
-        }) ? gain + traps : gain;
+        return effects?.some((effect) => isAgilityObstaclePenalty(effect.modifierId, effect.value) === true)
+          ? gain + traps : gain;
       };
     }
     const ctor = function SkillCtor(): void {};

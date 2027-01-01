@@ -14,6 +14,7 @@ export {
   type CompletionPlanJob,
   type OverviewJob,
 } from "./planner.ts";
+export { isAgilityObstaclePenalty } from "./agility.ts";
 export type { SkillcapeDeepSearchJob } from "./skillcape-routes.ts";
 export { navigateToUnlockTarget } from "./navigate.ts";
 export { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";

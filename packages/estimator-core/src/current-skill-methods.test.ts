@@ -463,7 +463,7 @@ describe("currentSkillMethods", () => {
             {
               id: "melvorF:CargoNet",
               name: "Cargo Net",
-              category: 1,
+              category: 0,
               level: 1,
               baseIntervalMs: 4000,
               baseXp: 8,
@@ -475,7 +475,7 @@ describe("currentSkillMethods", () => {
             {
               id: "melvorF:RopeSwing",
               name: "Rope Swing",
-              category: 2,
+              category: 1,
               level: 1,
               baseIntervalMs: 6000,
               baseXp: 12,
@@ -508,6 +508,13 @@ describe("currentSkillMethods", () => {
     const boosted = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
       .find((method) => method.id === "skill:melvorD:Agility:built-course")!;
     expect(boosted.gp).toBe(15); // floor(4 * 1.3) + 3 + floor(6 * 1.2)
+
+    // A later built obstacle stays owned but is not run past an empty slot.
+    snapshot.agilityCatalog!.obstacles[1]!.category = 2;
+    const gap = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((method) => method.id === "skill:melvorD:Agility:built-course")!;
+    expect(gap.skillPetRolls).toHaveLength(1);
+    expect(gap.xp["melvorD:Agility"]).toBe(8);
   });
 
   it("keeps Farming plots concurrent with passive attention and yields an hourly Township tick", () => {

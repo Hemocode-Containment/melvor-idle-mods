@@ -49,6 +49,21 @@ export function masteryXpToLevel(xp: number): number {
   return xpToLevel(xp, 99);
 }
 
+/** Obstacle slots before the first empty slot are active. */
+export function activeAgilityObstacleIds(built: Record<string, string> | undefined): string[] {
+  const ids: string[] = [];
+  while (built?.[String(ids.length)]) ids.push(built[String(ids.length)]!);
+  return ids;
+}
+
+/** Number of earlier obstacle slots required for a known passive pillar. */
+export function agilityPillarRequiredSlots(id: string): number | undefined {
+  if (id.startsWith("melvorF:Pillarof")) return 10;
+  if (id.startsWith("melvorTotH:ElitePillarOf")) return 15;
+  if (["melvorItA:WrathObelisk", "melvorItA:GreedObelisk", "melvorItA:SlothObelisk"].includes(id)) return 12;
+  return undefined;
+}
+
 const PILLAR_BANK_SPACE: Readonly<Record<string, number>> = {
   "melvorF:PillarofGenerosity": 10,
   "melvorTotH:ElitePillarOfEndowment": 50,
@@ -60,12 +75,14 @@ function computeActiveModifierBankSlots(parsed: ParsedMelvorSave): number {
 
   // Built Agility pillars across all realms (Melvor + Abyssal).
   const agilitySpecific = parsed.skills?.["melvorD:Agility"]?.skillSpecific as
-    | { courses?: Record<string, { builtPillars?: Record<string, string> }> }
+    | { courses?: Record<string, { builtObstacles?: Record<string, string>; builtPillars?: Record<string, string> }> }
     | undefined;
   const countedPillars = new Set<string>();
   for (const course of Object.values(agilitySpecific?.courses ?? {})) {
     for (const pillarId of Object.values(course?.builtPillars ?? {})) {
       if (countedPillars.has(pillarId)) continue;
+      const required = agilityPillarRequiredSlots(pillarId);
+      if (required === undefined || activeAgilityObstacleIds(course.builtObstacles).length < required) continue;
       const value = PILLAR_BANK_SPACE[pillarId];
       if (value) {
         bonus += value;

@@ -146,7 +146,10 @@ describe("computeBankSlotAdvice", () => {
       skills: {
         "melvorD:Agility": {
           xp: 14_000_000, // Lv 99+
-          skillSpecific: { courses: { "melvorD:Melvor": { builtPillars: {} } } },
+          skillSpecific: { courses: { "melvorD:Melvor": {
+            builtObstacles: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [i, `obstacle-${i}`])),
+            builtPillars: {},
+          } } },
         },
         "melvorD:Astrology": {
           xp: 45_000_000, // Lv 110+
@@ -185,6 +188,24 @@ describe("computeBankSlotAdvice", () => {
     expect(carto100?.claimableNow).toBe(true);
     expect(abyssalShop?.claimableNow).toBe(true);
     expect(advice.nextAbyssalShopSlot?.available).toBe(true);
+  });
+
+  it("does not credit a built pillar through an empty obstacle slot", () => {
+    const obstacles = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [i, `obstacle-${i}`]));
+    const capture = (gap: boolean) => {
+      const builtObstacles = { ...obstacles };
+      if (gap) delete builtObstacles[4];
+      return computeBankSlotAdvice(createSyntheticParsedSave({ skills: {
+        "melvorD:Agility": { skillSpecific: { courses: { "melvorD:Melvor": {
+          builtObstacles, builtPillars: { 0: "melvorF:PillarofGenerosity" },
+        } } } },
+      } }));
+    };
+    const intact = capture(false);
+    const gap = capture(true);
+    expect(intact.current.modifierBankSlots - gap.current.modifierBankSlots).toBe(10);
+    expect(gap.completedSources.find((source) => source.id === "melvorF:PillarofGenerosity")?.progressLabel)
+      .toContain("inactive");
   });
 
   it("accounts for surveyed-but-undiscovered Cartography POIs without marking them claimableNow", () => {

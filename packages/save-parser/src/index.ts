@@ -20,6 +20,8 @@ export {
   type TimerState,
 } from "./binary-reader.ts";
 export {
+  activeAgilityObstacleIds,
+  agilityPillarRequiredSlots,
   estimateBankCapacity,
   masteryXpToLevel,
   xpToLevel,
