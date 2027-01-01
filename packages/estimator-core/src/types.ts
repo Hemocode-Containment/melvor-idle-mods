@@ -1,3 +1,4 @@
+import type { CaveFishDiscovery } from "./cave-fish-discovery.ts";
 import type { CombatXpSegment } from "./combat-sim.ts";
 
 export type HintMetric = "netTimeSaved" | "roi";
@@ -38,10 +39,8 @@ export interface NavTarget {
   label: string;
 }
 
-export interface RngRangeHours {
+export interface ExpectedHours {
   expectedHours: number;
-  p50Hours: number;
-  p90Hours: number;
 }
 
 export interface ModEffectSpec {
@@ -96,12 +95,26 @@ export interface MasteryActionSnapshot {
   productId?: string;
   productQty: number;
   inputs: Array<{ itemId: string; quantity: number }>;
+  /** Original modifiers stay anchored to these values when projected mastery or pool XP changes. */
+  capturedMasteryLevel?: number;
+  capturedPoolPct?: number;
   /** Base Summoning ingredients: choose one per batch. Empty means no item alternative; absent means unknown. */
   nonShardOptions?: Array<{ itemId: string; quantity: number }>;
   /** Selectable recipe input/yield alternatives for actions such as Fletching. */
   alternativeCosts?: MasteryActionAlternativeCost[];
   /** Fixed, undiscounted Summoning currency costs, separate from shards and alternatives. */
   currencyCosts?: Array<{ currencyId: string; quantity: number }>;
+  /** Active changes to this Smithing recipe. Unverified costs are not usable. */
+  smithingModifiers?: {
+    /** The captured inputs already include the verified equipped cape discount. */
+    pricedCape?: boolean;
+    coalCostPct: number;
+    flatCoalCost: number;
+    removeCoalCosts: boolean;
+    skillCostReductionPct: number;
+    itemCostModified: boolean;
+    additionalProductChancePct: number;
+  };
   /** Current Summoning reductions before caps, including applicable mastery levels and pool bonuses. */
   summoningCostModifiers?: {
     shardCostReductionPct: number;
@@ -117,8 +130,10 @@ export interface MasteryActionSnapshot {
   respawnMs?: number;
   /** Farming growth duration in ms. */
   growthMs?: number;
-  /** Live modified interval (ms) at the action's current mastery level, when the skill exposes `modifyInterval`. */
+  /** Live modified interval (ms) at the action's current mastery level. */
   currentIntervalMs?: number;
+  /** Unmodified Fishing timer bounds and the action-scoped modifiers before rounding. */
+  fishingInterval?: { minMs: number; maxMs: number; modifierPct: number; flatMs: number };
   /** Herblore potion tier item ids (I..IV). */
   potionIds?: string[];
   /** Live Thieving max currency GP & expected loot GP per pickpocket. */
@@ -147,7 +162,10 @@ export interface MasteryActionSnapshot {
   tier?: number;
   /** Firemaking bonfire XP bonus (%). */
   bonfireXpBonusPct?: number;
-  /** Cooking recipe live success chance (%) and mastery flag. */
+  /** Uncapped active Cooking success before the recipe's own mastery contribution. */
+  cookingBaseSuccessPct?: number;
+  perfectCookingEnabled?: boolean;
+  /** Cooking recipe live success chance (%) after the cap. */
   successChancePct?: number;
   hasMastery?: boolean;
 }
@@ -175,11 +193,16 @@ export interface SkillSnapshot {
   doublingPct: number;
   flatPrimaryQty: number;
   primaryQtyPct: number;
+  /** Captured Fishing primary-catch effects, distinct from random item doubling. */
+  fishingDoubleItems?: boolean;
+  fishingAdditionalPrimaryPct?: number;
   petLocationChancePct: number;
   /** Realm-wide mastery counts used by the game's mastery XP formula (include loaded expansion actions). */
   realmTotalMasteryActions: number;
   realmUnlockedMasteryActions: number;
   realmCurrentMasteryLevels: number;
+  /** One skill-level requirement per mastery action in the active realm, when the full set is known. */
+  realmMasteryUnlockLevels?: readonly number[];
   /** Chance (%) per action of rolling a Mastery Token. */
   masteryTokenChancePct: number;
   /**
@@ -593,6 +616,10 @@ export interface PlayerCombatSnapshot {
   baseMaxHitpoints?: number;
   autoEatThresholdPct: number;
   autoEatEfficiencyPct: number;
+  /** Effective Auto Eat heal-to target as a percentage of maximum HP. */
+  autoEatHPLimitPct?: number;
+  /** Equipped food stacks in slot order (excludes empty slots and zero counts). */
+  equippedFood?: Array<{ itemId: string; quantity: number }>;
   /** The live Auto Eat values include Wasteful Ring when equipped on the active set. */
   activeWastefulRing?: boolean;
   damageReductionPct: number;
@@ -656,6 +683,46 @@ export interface CompletionSnapshot {
   isSupportedMode: boolean;
   unsupportedReason?: string;
   hasExpansionsActive: boolean;
+  /** Bank locks prevent opening saved containers. */
+  lockedItemIds?: string[];
+  /** Permanent free slots at import, after reserving room to return worn gear. */
+  bankFreeSlotsLowerBound?: number;
+  /** Expansion state is separate from Base Game completion and optional for older snapshots. */
+  expansion?: {
+    entitledNamespaces: string[];
+    acquiredItemIds: string[];
+    activeEquipmentIds: string[];
+    /** Selected expansion cape, whose replacement must not be treated as free. */
+    activeCapeItemId?: string;
+    discoveredPoiIds: string[];
+    activePoiIds: string[];
+    awardedMapBonusIds: string[];
+    /** Active effects whose finite depletion cannot yet be projected. */
+    unavailableActiveEffects: string[];
+    /** Equipped expansion consumables modeled by event triggers rather than free permanent bonuses. */
+    trackedConsumables?: Array<{
+      itemId: string;
+      consumesOn: string[];
+      modifiers: ModEffectSpec[];
+      preservationPct: number;
+      runtimeVerified: false;
+    }>;
+    /** Missing mechanics needed to price the baseline, not merely an optional detour. */
+    unavailableBaselineEvidence: string[];
+    unavailableDetours: string[];
+    ownedAlternatives?: Array<{ id: string; name: string; snapshot: CompletionSnapshot; setup: string[] }>;
+    /** Current, fully funded purchases. Each snapshot has already paid upfrontGp. */
+    paidAlternatives?: Array<{
+      id: string;
+      name: string;
+      snapshot: CompletionSnapshot;
+      setup: string[];
+      eligibility: "purchase-now";
+      upfrontGp: number;
+    }>;
+    /** Fishing cape comparisons use reconstructed equipment instead of routed modifiers. */
+    reconstructFishingCape?: boolean;
+  };
   gp: number;
   slayerCoins: number;
   combat: PlayerCombatSnapshot;
@@ -683,6 +750,8 @@ export interface CompletionSnapshot {
       id: string;
       name: string;
       category: number;
+      /** Saved running slot, only when different from the normal construction category. */
+      builtSlot?: number;
       level: number;
       baseIntervalMs: number;
       baseXp: number;
@@ -796,17 +865,44 @@ export interface CompletionSnapshot {
   fishingSecretAreaUnlocked?: boolean;
   townshipTasksCompleted: number;
   townshipBuildingCount: number;
+  /** Exact count for the Township shop pet gates, not the total number of buildings. */
+  townshipMalcsCats?: number;
   townshipPopulation?: number;
   townshipGpPerHour?: number;
+  /** Import-time clock and conditions; this is not advanced by simulated work. */
+  townshipSavedClock?: {
+    ticksLeft: number; maxTicks: number; active: boolean;
+    created?: boolean; season?: string; seasonTicksRemaining?: number; worship?: string;
+    populationKnown?: boolean;
+  };
   townHallCount?: number;
   /** Live Township `chanceForPet` per 3,600 s passive tick (1 / 120 in v1.3.1: one in five days). */
   townshipPetChancePerTick?: number;
+  /** No active seed, compost, consumable or yield effects outside the plain Potato controls. */
+  standardPlantingCost?: boolean;
+  /** Potato growth time is unaffected by active interval modifiers. */
+  standardPotatoGrowth?: boolean;
   farmingPlotCount: number;
   farmingPlotsByCategory?: {
     allotment: number;
     herb: number;
     tree: number;
   };
+  /** Empty, unlocked plots; occupied plots cannot start another crop. */
+  farmingEmptyPlotsByCategory?: { allotment: number; herb: number; tree: number };
+  /** Occupied plots and the supported first planting site; timers are captured at import. */
+  farmingSavedPlots?: Array<{
+    id: string; state: number; plantedId?: string; compostId?: string; compostLevel?: number;
+    growthSeconds?: number; timer?: { ticksLeft: number; maxTicks: number };
+  }>;
+  /** Owned Gem Gloves charges, including equipped or banked charges. */
+  gemGloveCharges?: number;
+  /** Owned Mining Gloves charges, including equipped or banked charges. */
+  miningGloveCharges?: number;
+  /** Charges supplying the +10 points already included in the active Cooking recipe chances. */
+  activeCookingGloveCharges?: number;
+  /** Equipped Pig + Mole stacks are not part of the bank. */
+  activeCookingTablets?: Record<string, number>;
   globalModifiers: {
     halveSkillInterval: boolean;
     halveSkillXp: boolean;
@@ -825,6 +921,7 @@ export interface CompletionSnapshot {
     thievingStunAvoidancePct?: number;
     thievingAreaUniquePct: number;
     flatMiningNodeHp: number;
+    miningGemChanceBonusPct?: number;
     noMiningNodeDamagePct: number;
     noMiningNodeDamageOrePct?: number;
     noMiningNodeDamageEssencePct?: number;
@@ -859,8 +956,9 @@ export interface CategoryEstimate {
   label: string;
   current: number;
   maximum: number;
-  remainingActiveHours: number;
-  remainingWallHours: number;
+  /** Absent when the category is still being priced or cannot be verified. */
+  remainingActiveHours?: number;
+  remainingWallHours?: number;
   notes?: string;
 }
 
@@ -912,7 +1010,8 @@ export interface UnlockRecommendation {
   earlyPenaltyHours: number;
   grossTimeSavedHours: number;
   netTimeSavedHours: number;
-  roiHoursPerHour: number;
+  /** Undefined for a funded action requiring no acquisition time. */
+  roiHoursPerHour?: number;
   prerequisites: string[];
   rationale: string;
   navTarget: NavTarget;
@@ -947,26 +1046,23 @@ export interface CombatLoadoutSummaryEntry {
   maxHit: number;
   accuracyRating: number;
   damageReductionPct: number;
-  upkeepHours: number;
+  upkeepHours?: number;
 }
 
 export interface CombatEstimateSummary {
   ownedLoadouts: CombatLoadoutSummaryEntry[];
   milestoneLoadouts: CombatLoadoutSummaryEntry[];
-  combatSkillsHours: number;
+  combatSkillsHours?: number;
   slayerCoinsPerHour: number;
-  upkeepHours: number;
+  upkeepHours?: number;
 }
 
-export interface TownHallAdvice {
-  status: "build" | "save" | "covered" | "locked" | "complete" | "unknown";
-  builtHalls: number;
-  maxHalls: number;
-  hallCostGp: number;
-  gpPerHourPerHall?: number;
-  paybackHours?: number; // hallCostGp / gpPerHourPerHall
-  earningHours: number; // estimatedActiveRunHours * 0.55
-}
+/** Current construction status only. A tax rate is not evidence of future earnings. */
+export type TownHallAdvice = { maxHalls: number } & (
+  | { status: "complete"; builtHalls: number }
+  | { status: "locked"; builtHalls?: number; reason: string }
+  | { status: "unknown"; builtHalls?: number; reason: string }
+);
 
 export interface GpPick {
   name: string;
@@ -1008,14 +1104,14 @@ export interface EconomyEstimateSummary {
   gpDeficit: number;
   bestGpMethodName: string;
   activeGpPerHour: number;
-  passiveGpPerHour: number;
+  /** Current Township reading, not projected income; absent if unavailable. */
+  passiveGpPerHour?: number;
   gpGrindHours: number;
   currentSlayerCoins: number;
   slayerCoinsNeeded: number;
   slayerCoinsDeficit: number;
   slayerCoinsPerHour: number;
   scGrindHours: number;
-  townHallBreakEvenHours?: number;
 }
 
 export interface CapeStep {
@@ -1127,6 +1223,16 @@ export interface PetFarmAdvice {
   searchStopped?: true;
 }
 
+/** One funded action, not a sequence of hypothetical future unlocks. */
+export interface CapeStretch {
+  action: string;
+  quantity: number;
+  setup: string[];
+  inputs: string[];
+  stop: string;
+  upfrontGp: number;
+}
+
 export interface CompletionEstimatePlan {
   computedAt: number;
   gamemodeName: string;
@@ -1136,10 +1242,13 @@ export interface CompletionEstimatePlan {
   isComplete: boolean;
   unlocksPending?: boolean;
   advicePending?: boolean;
-  totalExpectedHours: number;
-  totalActiveHours: number;
-  totalConcurrentWallHours: number;
-  rngRange: RngRangeHours;
+  /** Published together, only for a fully priced route. Zero is a real result. */
+  totalExpectedHours?: number;
+  totalActiveHours?: number;
+  totalConcurrentWallHours?: number;
+  blockers?: string[];
+  capePending?: boolean;
+  nextStretch?: CapeStretch;
   categories: CategoryEstimate[];
   bestLongTermUnlock: UnlockRecommendation | null;
   bestRoiUnlock: UnlockRecommendation | null;
@@ -1161,8 +1270,9 @@ export interface CompletionEstimatePlan {
     planMs: number;
     catalogCacheHit: boolean;
   };
-  /** Per-skill combat XP drill-down: XP earned and XP remaining per skill, plus ordered XP segments. */
+  /** XP to the level 99 threshold is still known when combat timing is unavailable. */
   combatXpDetail?: {
+    blockers?: string[];
     bySkillHours: Record<string, number>;
     remainingXpBySkill: Record<string, number>;
     xpSegments: CombatXpSegment[];
@@ -1187,23 +1297,29 @@ export interface CompletionEstimatePlan {
       runesUsed: number;
     };
   };
-  /** One row per remaining pet (split from the pet aggregate). */
+  /** Remaining pets, distinguishing verified zero-hour requirements from unavailable estimates. */
   petRows?: Array<{
     petId: string;
     petName: string;
     sourceKind: string;
+  } & ({
     expectedHours: number;
-    p50Hours: number;
-    p90Hours: number;
-    /** Wall-clock hours for concurrent/passive pets (farming, township) whose active contribution is 0. */
+    /** Wall-clock hours for concurrent pets whose active contribution is 0. */
     wallHours?: number;
-  }>;
+    blocker?: undefined;
+  } | {
+    blocker: string;
+    expectedHours?: undefined;
+    wallHours?: undefined;
+  })>;
+  /** Conditional first accepted catch from the imported setup; not included in Cape totals. */
+  caveFishDiscovery?: CaveFishDiscovery;
   /** One row per completion-relevant missing item still demanded. */
   itemDemandRows?: Array<{
     itemId: string;
     itemName: string;
     source: string;
-    hours: number;
+    hours?: number;
     notes?: string;
   }>;
   /** One row per monster still to kill / credited kill target. */

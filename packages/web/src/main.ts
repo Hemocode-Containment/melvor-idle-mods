@@ -1,6 +1,5 @@
 import type {
   AnalysisGoal,
-  AnalysisResult,
   EstimatorConfig,
   HintMetric,
   OverviewResult,
@@ -19,6 +18,7 @@ import {
 } from "./ui/views.ts";
 import {
   analysisGoalKey,
+  decodeAnalysisResult,
   SIMULATION_LIMIT_MS,
   type CompleteMessage,
   type WorkerRequest,
@@ -39,35 +39,16 @@ export interface MountAppOptions {
 
 type EstimatePayload = Pick<CompleteMessage, "plan" | "skills" | "phases" | "snapshot" | "bankAdvice" | "names">;
 type RenderSettings = Pick<DashboardRenderData, "dailyUptimeHours" | "petsTableState" | "openSkillDisclosures">;
-type ActiveAnalysis = NonNullable<DashboardAnalysis["active"]> & { op: number };
+type ActiveAnalysis = NonNullable<DashboardAnalysis["active"]> & {
+  op: number;
+  revision?: number;
+  round?: number;
+};
 
 const RUN_AGAIN = "Run Estimate again to start a new search.";
 
 function settlePhase(phase: OverviewResult["phases"][keyof OverviewResult["phases"]]) {
   return phase === "running" ? "partial" : phase === "pending" ? "notRun" : phase;
-}
-
-function mergeAnalysisResult(
-  prior: AnalysisResult | undefined, next: AnalysisResult | undefined
-): AnalysisResult | undefined {
-  if (!prior || !next) return next ?? prior;
-  if (prior.kind === "skill" && next.kind === "skill") {
-    const retained = prior.targets.filter((target) => !next.targets.some(({ level }) => level === target.level));
-    if (retained.length > 0) {
-      return { ...next, targets: [...next.targets, ...retained].sort((a, b) => a.level - b.level) };
-    }
-  }
-  // A fresh search can return a different prefix before it catches up with prior findings.
-  if (prior.kind === "supplies" && next.kind === "supplies") {
-    const options = [...next.options];
-    const steps = new Set(options.map((option) => JSON.stringify(option.steps)));
-    for (const option of prior.options) {
-      if (!steps.has(JSON.stringify(option.steps))) options.push(option);
-    }
-    options.sort((a, b) => a.elapsedHours - b.elapsedHours || a.steps.length - b.steps.length);
-    return { ...next, options, ...(options.length > 0 ? { reason: undefined } : {}) };
-  }
-  return next;
 }
 
 function defaultCreateWorker(): WorkerLike {
@@ -86,6 +67,11 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     accept: ".txt,.save,.melvor,text/plain",
   });
   const runButton = el("button", { id: "run", type: "button" }, "Estimate");
+  const pauseButton = el(
+    "button",
+    { id: "pause", type: "button", className: "btn-secondary", hidden: true },
+    "Pause"
+  );
   const cancelButton = el(
     "button",
     { id: "cancel", type: "button", className: "btn-secondary", hidden: true },
@@ -155,7 +141,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       el("label", { className: "setting-field" }, "Roadmap metric", metricSelect)
     ),
     el("p", { className: "muted" },
-      "Overview: up to 1 minute after loading. Each analysis runs for up to 1 minute per press."
+      "Recommendations update as the search continues. Pause at any time or switch tabs to pause automatically."
     ),
     loadedFilePill,
     textAreaLabel,
@@ -171,7 +157,16 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       { className: "privacy-note muted" },
       "Runs 100% locally in your browser — your save file never leaves your device."
     ),
+    el(
+      "div",
+      { className: "controls scope-notice" },
+      el("span", { className: "muted" }, "Only Base Game goals count toward completion. Eligible expansion bonuses can help."),
+      ...["Throne of the Herald", "Atlas of Discovery", "Into the Abyss"].map((expansion) =>
+        el("button", { type: "button", className: "btn-secondary", disabled: true }, expansion)
+      )
+    ),
     statusEl,
+    pauseButton,
     cancelButton,
     controlsPanel
   );
@@ -194,6 +189,10 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   let watchdog: number | undefined;
   let deadlineEpochMs: number | undefined;
   let overviewRunning = false;
+  let simulationStarted = false;
+  let manuallyPaused = false;
+  let suspended = false;
+  let workStatus = "";
 
   function clearUploadedFile(): void {
     uploadedSaveText = null;
@@ -238,10 +237,48 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     };
   }
 
-  function setBusy(busy: boolean): void {
-    runButton.disabled = busy;
-    cancelButton.hidden = !busy;
+  function busy(): boolean {
+    return overviewRunning || activeAnalysis?.status === "running";
+  }
+
+  function showStatus(message: string): void {
+    workStatus = message;
+    const visible = suspended
+      ? manuallyPaused ? "Search paused." : "Search paused while this tab is hidden."
+      : message;
+    if (statusEl.textContent !== visible) statusEl.textContent = visible;
+  }
+
+  function syncSuspension(): void {
+    const paused = busy() && (manuallyPaused || document.hidden);
+    if (paused === suspended) return;
+    suspended = paused;
+    activeWorker?.postMessage({ type: "suspend", id: runToken, paused });
+    pauseButton.textContent = paused ? "Resume" : "Pause";
+    if (paused) {
+      root.dataset.paused = "true";
+      clearWatchdog();
+    } else {
+      delete root.dataset.paused;
+      if (busy() && simulationStarted) armWatchdog();
+    }
+    showStatus(workStatus);
+    renderPlan();
+  }
+
+  function updateControls(): void {
+    const running = busy();
+    runButton.disabled = running;
+    pauseButton.hidden = cancelButton.hidden = !running;
     cancelButton.disabled = false;
+    if (running) {
+      document.addEventListener("visibilitychange", syncSuspension);
+    } else {
+      document.removeEventListener("visibilitychange", syncSuspension);
+      manuallyPaused = false;
+      clearWatchdog();
+    }
+    syncSuspension();
   }
 
   function clearWatchdog(): void {
@@ -287,7 +324,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   }
 
   function publishesAnalysis(): boolean {
-    return activeWorker !== null && !overviewRunning && estimate?.phases.methods === "complete";
+    return activeWorker !== null && !suspended && estimate?.phases.methods === "complete";
   }
 
   function renderPlan(): void {
@@ -297,6 +334,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       ...renderSettings,
       analysis: {
         enabled: publishesAnalysis(),
+        paused: suspended,
         active: activeAnalysis,
         findings,
         analyze: (goal) => beginAnalysis("analyze", goal),
@@ -318,7 +356,8 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     activeAnalysis = undefined;
     findings = new Map();
     overviewRunning = false;
-    setBusy(false);
+    simulationStarted = false;
+    updateControls();
     clearDashboard();
     outputEl.replaceChildren();
   }
@@ -336,14 +375,15 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
 
   function settleRetained(message: string, error?: string): void {
     stopWorker();
-    setBusy(false);
     abandonAnalysis(error);
+    const interrupted = overviewRunning;
+    overviewRunning = false;
+    updateControls();
     if (!estimate) {
-      overviewRunning = false;
       showError(message);
       return;
     }
-    if (overviewRunning) {
+    if (interrupted) {
       const { plan, phases } = estimate;
       estimate = {
         ...estimate,
@@ -356,20 +396,20 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
         },
         plan: { ...plan, unlocksPending: false, advicePending: false },
       };
-      overviewRunning = false;
     }
     renderPlan();
-    statusEl.textContent = message;
+    showStatus(message);
   }
 
-  function timeLimitReached(): void {
+  function workerStalled(): void {
     const message = estimate
-      ? "Time limit reached. Results are incomplete."
-      : "Time limit reached before the estimate was ready.";
+      ? "The simulation worker stopped responding. Results are incomplete."
+      : "The simulation worker stopped responding before the estimate was ready.";
     settleRetained(`${message} ${RUN_AGAIN}`);
   }
 
-  function armWatchdog(deadline: number): void {
+  function armWatchdog(deadline = Date.now() + SIMULATION_LIMIT_MS): void {
+    if (suspended || !busy()) return;
     clearWatchdog();
     deadlineEpochMs = deadline;
     const expire = () => {
@@ -377,16 +417,14 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       if (remaining > 0) {
         watchdog = window.setTimeout(expire, remaining);
       } else {
-        timeLimitReached();
+        workerStalled();
       }
     };
     expire();
   }
 
   function showOverviewProgress(): void {
-    if (!estimate) return;
-    const message = overviewStatusText(estimate.phases);
-    if (statusEl.textContent !== message) statusEl.textContent = message;
+    if (estimate && activeAnalysis?.status !== "running") showStatus(overviewStatusText(estimate.phases));
   }
 
   function analysisLabel(goal: AnalysisGoal): string {
@@ -398,16 +436,15 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
   function beginAnalysis(type: "analyze" | "resume", goal: AnalysisGoal): void {
     const worker = activeWorker;
     if (!worker || !publishesAnalysis() || activeAnalysis?.status === "running") return;
-    const deadline = Date.now() + SIMULATION_LIMIT_MS;
     const key = analysisGoalKey(goal);
     if (activeAnalysis && analysisGoalKey(activeAnalysis.goal) !== key) abandonAnalysis();
     const op = ++operation;
     activeAnalysis = { goal, op, status: "running" };
     setFinding(key, { status: "running", result: findings.get(key)?.result });
-    setBusy(true);
-    statusEl.textContent = `${analysisLabel(goal)} running…`;
-    armWatchdog(deadline);
-    const request = { id: runToken, op, deadlineEpochMs: deadline };
+    updateControls();
+    showStatus(`${analysisLabel(goal)} running…`);
+    armWatchdog();
+    const request = { id: runToken, op };
     worker.postMessage(type === "analyze" ? { ...request, type, goal } : { ...request, type });
     renderPlan();
   }
@@ -422,8 +459,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       openSkillDisclosures: new Set(),
     };
     overviewRunning = true;
-    setBusy(true);
-    statusEl.textContent = "Starting background simulation…";
+    showStatus("Starting background simulation…");
 
     let worker: WorkerLike;
     try {
@@ -435,65 +471,72 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     }
 
     activeWorker = worker;
+    let overviewRevision: number | undefined;
     worker.onmessage = (ev: MessageEvent<WorkerResponse>) => {
       const msg = ev.data;
       if (!msg || msg.id !== token || token !== runToken || activeWorker !== worker) return;
       const op = "op" in msg ? msg.op : undefined;
-      if (op === undefined ? !overviewRunning : activeAnalysis?.status !== "running" || activeAnalysis.op !== op) {
-        return;
-      }
+      if (op !== undefined && (activeAnalysis?.status !== "running" || activeAnalysis.op !== op)) return;
+      if (op === undefined && !overviewRunning && msg.type !== "heartbeat" && msg.type !== "error") return;
+      if (!busy()) return;
       if (deadlineEpochMs !== undefined && Date.now() >= deadlineEpochMs) {
-        timeLimitReached();
+        workerStalled();
         return;
       }
       if (msg.type === "simulationStart") {
-        if (deadlineEpochMs === undefined) armWatchdog(msg.deadlineEpochMs);
+        if (simulationStarted) return;
+        simulationStarted = true;
+        armWatchdog(msg.deadlineEpochMs);
         return;
       }
-
-      if (msg.type === "stage") {
-        if (!estimate) statusEl.textContent = msg.message;
+      if (msg.type === "heartbeat" || msg.type === "stage") {
+        if (msg.type === "stage" && !estimate) showStatus(msg.message);
+        if (simulationStarted) armWatchdog();
         return;
       }
-      if (msg.type === "baseline") {
-        if (estimate) return;
-        estimate = msg;
+      if (msg.type === "baseline" || msg.type === "overview" || msg.type === "complete") {
+        if (overviewRevision !== undefined && (msg.revision === undefined || msg.revision <= overviewRevision)) return;
+        if (msg.type === "overview") {
+          if (!estimate) return;
+          estimate = { ...estimate, ...msg.result };
+        } else {
+          if (msg.type === "baseline" && estimate) return;
+          estimate = msg;
+        }
+        overviewRevision = msg.revision;
+        simulationStarted = true;
+        if (msg.type === "complete") {
+          overviewRunning = false;
+          updateControls();
+        }
+        armWatchdog();
         renderPlan();
         showOverviewProgress();
-        return;
-      }
-      if (msg.type === "overview") {
-        if (!estimate) return;
-        estimate = { ...estimate, ...msg.result };
-        renderPlan();
-        showOverviewProgress();
-        return;
-      }
-      if (msg.type === "complete") {
-        clearWatchdog();
-        overviewRunning = false;
-        estimate = msg;
-        renderPlan();
-        showOverviewProgress();
-        setBusy(false);
         return;
       }
       if (msg.type === "analysis") {
-        if (!activeAnalysis || analysisGoalKey(activeAnalysis.goal) !== analysisGoalKey(msg.goal)) return;
         const key = analysisGoalKey(msg.goal);
+        if (!activeAnalysis || analysisGoalKey(activeAnalysis.goal) !== key) return;
+        const { revision, round } = activeAnalysis;
+        if (revision !== undefined && (msg.revision === undefined || msg.revision <= revision)) return;
+        if (round !== undefined && msg.round !== undefined && msg.round < round) return;
         setFinding(key, {
           status: msg.status,
-          result: mergeAnalysisResult(findings.get(key)?.result, msg.result),
+          result: decodeAnalysisResult(msg.result) ?? findings.get(key)?.result,
           pausedBy: msg.pausedBy,
+          stable: msg.stable,
         });
-        if (msg.status !== "running") {
-          clearWatchdog();
+        if (msg.status === "running") {
+          activeAnalysis.revision = msg.revision;
+          activeAnalysis.round = msg.round ?? round;
+        } else {
           activeAnalysis = msg.status === "paused" ? { ...activeAnalysis, status: "paused" } : undefined;
-          setBusy(false);
-          statusEl.textContent = msg.status === "complete"
-            ? `${analysisLabel(msg.goal)} complete.`
-            : `${analysisLabel(msg.goal)} paused${msg.pausedBy === "time" ? " at the time limit" : ""}.`;
+          updateControls();
+          const label = analysisLabel(msg.goal);
+          showStatus(msg.status === "paused" ? `${label} paused.`
+            : msg.stable ? `${label}: best route found so far.` : `${label} complete.`);
         }
+        armWatchdog();
         renderPlan();
         return;
       }
@@ -505,7 +548,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
     worker.onerror = (ev: ErrorEvent) => {
       if (token !== runToken || activeWorker !== worker) return;
       if (deadlineEpochMs !== undefined && Date.now() >= deadlineEpochMs) {
-        timeLimitReached();
+        workerStalled();
         return;
       }
       const message = ev.message || "Unexpected worker error.";
@@ -519,6 +562,7 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       config,
       catalogUrl,
     });
+    updateControls();
   }
 
   function loadFile(file: File): void {
@@ -578,6 +622,11 @@ export function mountApp(root: HTMLElement, options: MountAppOptions = {}): void
       return;
     }
     startEstimate(raw);
+  });
+
+  pauseButton.addEventListener("click", () => {
+    manuallyPaused = !manuallyPaused;
+    syncSuspension();
   });
 
   cancelButton.addEventListener("click", () => {

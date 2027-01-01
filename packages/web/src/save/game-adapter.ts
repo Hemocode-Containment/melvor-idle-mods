@@ -2,6 +2,7 @@ import {
   captureCompletionSnapshot,
   isAgilityObstaclePenalty,
   modifyInterval,
+  playerMaxHitpoints,
   xpForLevel,
   xpToLevel,
   type CompletionSnapshot,
@@ -10,8 +11,11 @@ import {
 } from "@melvor-idle-mods/estimator-core";
 import type { CapeCatalogV2, SkillActionStaticTemplate, SkillStaticTemplate } from "./catalog-capture.ts";
 import type { ParsedSaveFile } from "./decode.ts";
+import { masteryForNamespaces } from "./mastery-entitlement.ts";
+import { atlasDetours, ownedGhostlyParrot } from "./expansion-detours.ts";
 import {
   collectActiveModifiers,
+  collectTrackedExpansionConsumables,
   createModifierTable,
   getActiveSummoningSynergy,
   DEFAULT_REALM_ID,
@@ -21,17 +25,6 @@ import {
 } from "./modifiers.ts";
 
 const DEFAULT_REALM = { id: DEFAULT_REALM_ID, name: "Melvor Realm" };
-
-function virtualLevelForXp(xp: number): number {
-  let lo = 1;
-  let hi = 130;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (xpForLevel(mid) <= xp) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
@@ -195,30 +188,33 @@ function buildVirtualSkills(
   for (const template of catalog.skillTemplates) {
     const parsedSkill = parsed.skills[template.id];
     const xp = parsedSkill?.xp ?? 0;
-    const virtualLevel = virtualLevelForXp(xp);
-    const level = Math.min(99, Math.max(1, virtualLevel));
+    const virtualLevel = xpToLevel(xp, 130);
+    // The Base Game goal stops at 99; the player's actual HP does not.
+    const hpCap = template.id === "melvorD:Hitpoints" && parsed.header.activeNamespaces?.includes("melvorTotH")
+      ? 120 : 99;
+    const level = Math.min(hpCap, virtualLevel);
     const parsedMastery = parsedSkill?.mastery?.actionMastery ?? {};
     const poolXp = parsedSkill?.mastery?.masteryPool?.[realm.id] ?? 0;
 
     const actions = template.actions.map((action) => buildVirtualAction(action, realm));
+    const mastery = masteryForNamespaces(template, parsed.header.activeNamespaces ?? []);
+    // Each eligible action starts at level one, even when it has no stored XP.
+    let currentMasteryLevels = mastery.total;
     const actionMastery = new Map<unknown, { xp: number; level: number }>();
     for (const action of actions) {
+      if (action.hasMastery === false) continue;
       const masteryXp = parsedMastery[action.id] ?? 0;
-      actionMastery.set(action, {
-        xp: masteryXp,
-        level: Math.min(99, Math.max(1, xpToLevel(masteryXp))),
-      });
+      const masteryLevel = xpToLevel(masteryXp);
+      actionMastery.set(action, { xp: masteryXp, level: masteryLevel });
+      currentMasteryLevels += masteryLevel - 1;
     }
-
-    const unlockedActions = template.realmActionLevels.filter((req) => req <= virtualLevel).length;
-    const totalActions = template.realmTotalMasteryActions ?? template.actions.length;
-    const melvorMastery = Object.entries(parsedMastery).filter(([id]) => !id.startsWith("melvorItA:"));
-    const currentMasteryLevels =
-      melvorMastery.reduce(
-        (sum, [, masteryXp]) => sum + Math.min(99, Math.max(1, xpToLevel(masteryXp))),
-        0
-      ) + Math.max(0, totalActions - melvorMastery.length);
-    const basePoolCap = template.baseMasteryPoolCap ?? Math.max(1, template.actions.length * 500_000);
+    // The template lists only Base Game actions; expansion XP still affects realm bonuses.
+    for (const [id, savedXp] of Object.entries(parsedMastery)) {
+      const ns = id.split(":")[0];
+      if ((ns === "melvorTotH" || ns === "melvorAoD") && parsed.header.activeNamespaces?.includes(ns)) {
+        currentMasteryLevels += xpToLevel(savedXp) - 1;
+      }
+    }
 
     const categories = template.categories
       ? {
@@ -240,7 +236,7 @@ function buildVirtualSkills(
       };
     };
 
-    /** Builds the same action-scoped query the game uses for Summoning cost reductions. */
+    /** Recipe effects can be scoped to a realm, skill, category or individual action. */
     const getActionModifierQuery = (action: unknown): ModifierQuery => {
       const actionRecord = asRecord(action);
       const actionId = actionRecord?.id;
@@ -272,6 +268,15 @@ function buildVirtualSkills(
       modQuery: { skillId: template.id, realmId: realm.id } satisfies ModifierQuery,
       getCurrencyModifierQuery,
       getActionModifierQuery,
+      ...(template.id === "melvorD:Smithing" ? {
+        getUncappedCostReduction: (action: unknown, item: { id?: string }) => {
+          const query = getActionModifierQuery(action);
+          return modifiers.getValue("melvorD:skillCostReduction", { ...query, itemId: item.id }) -
+            (item.id === "melvorD:Coal_Ore" ? modifiers.getValue("melvorD:smithingCoalCost", query) : 0);
+        },
+        getFlatCostReduction: (action: unknown, item: { id?: string }) => item.id === "melvorD:Coal_Ore"
+          ? -modifiers.getValue("melvorD:flatSmithingCoalCost", getActionModifierQuery(action)) : 0,
+      } : {}),
       modifyInterval: (baseIntervalMs: number, action: unknown) => {
         const query = getActionModifierQuery(action);
         return modifyInterval(
@@ -284,11 +289,17 @@ function buildVirtualSkills(
       actions: { allObjects: actions },
       actionMastery,
       _masteryPoolXP: new Map<unknown, number>([[realm, poolXp]]),
-      totalUnlockedMasteryActionsInRealm: new Map<unknown, number>([[realm, unlockedActions]]),
-      getBaseMasteryPoolCap: () => basePoolCap,
-      getMasteryPoolCap: () => basePoolCap,
-      getTrueTotalMasteryActionsInRealm: () => totalActions,
-      getTotalCurrentMasteryLevelInRealm: () => currentMasteryLevels,
+      // An unverified catalog blocks the baseline. Avoid its unfiltered expansion counts.
+      ...(mastery.verified ? {
+        realmMasteryUnlockLevels: mastery.levels,
+        totalUnlockedMasteryActionsInRealm: new Map<unknown, number>([
+          [realm, mastery.levels.reduce((n, req) => req <= virtualLevel ? n + 1 : n, 0)],
+        ]),
+        getBaseMasteryPoolCap: () => mastery.poolCap,
+        getMasteryPoolCap: () => mastery.poolCap,
+        getTrueTotalMasteryActionsInRealm: () => mastery.total,
+        getTotalCurrentMasteryLevelInRealm: () => currentMasteryLevels,
+      } : {}),
       getMasteryPoolBonusesInRealm: () =>
         template.poolBonuses.map((bonus) => ({
           percent: bonus.percent,
@@ -358,7 +369,7 @@ function buildAstrology(
       ),
     };
     const masteryXp = masteryRecord[template.id] ?? 0;
-    actionMastery.set(constellation, { level: Math.min(99, Math.max(1, xpToLevel(masteryXp))) });
+    actionMastery.set(constellation, { level: xpToLevel(masteryXp) });
     return constellation;
   });
 
@@ -478,7 +489,10 @@ function buildSummoning(parsed: ParsedSaveFile, catalog: CapeCatalogV2): Record<
 function buildFarming(parsed: ParsedSaveFile, catalog: CapeCatalogV2): Record<string, unknown> {
   const farmingSkill = parsed.skills["melvorD:Farming"];
   const specific = farmingSkill?.skillSpecific as
-    | { plots?: Record<string, { state?: number; planted?: string; compost?: string }> }
+    | {
+        plots?: Record<string, { state?: number; planted?: string; compost?: string; compostLevel?: number; growthTime?: number }>;
+        growthTimers?: Array<{ ticksLeft: number; maxTicks: number; active: boolean; plots: string[] }>;
+      }
     | undefined;
   const plotCategoryById = new Map<string, string>();
   for (const category of Object.keys(catalog.data.farmingCatalog?.categories ?? {})) {
@@ -493,10 +507,25 @@ function buildFarming(parsed: ParsedSaveFile, catalog: CapeCatalogV2): Record<st
     if (/tree/i.test(id)) return "melvorD:Tree";
     return plotCategoryById.get(id) ?? "";
   };
-  const plots = Object.entries(specific?.plots ?? {}).map(([id, plot]) => ({
+  if (!specific?.plots) return {};
+  const timers = new Map<string, { ticksLeft: number; maxTicks: number } | undefined>();
+  for (const timer of specific.growthTimers ?? []) {
+    if (!timer.active) continue;
+    for (const id of timer.plots) {
+      timers.set(id, timers.has(id) ? undefined : { ticksLeft: timer.ticksLeft, maxTicks: timer.maxTicks });
+    }
+  }
+  const plots = Object.entries(specific.plots).map(([id, plot]) => ({
     id,
     state: plot.state ?? 0,
     category: { id: categoryFromPlotId(id) },
+    savedPlot: {
+      plantedId: plot.planted,
+      compostId: plot.compost,
+      compostLevel: plot.compostLevel,
+      growthSeconds: plot.growthTime,
+      timer: timers.get(id),
+    },
   }));
   return { plots: { allObjects: plots } };
 }
@@ -509,7 +538,8 @@ function buildTownship(
   const townshipSkill = parsed.skills["melvorD:Township"];
   const specific = townshipSkill?.skillSpecific as
     | {
-        townData?: { health?: number };
+        townData?: { health?: number; created?: boolean; season?: string; seasonTicksRemaining?: number; worship?: string };
+        tickTimer?: { ticksLeft: number; maxTicks: number; active: boolean };
         tasksCompleted?: string[];
         biomes?: Record<
           string,
@@ -543,11 +573,13 @@ function buildTownship(
   const staticBuildings = catalog.townshipBuildings ?? [];
   const buildingById = new Map(staticBuildings.map((b) => [b.id, b]));
   let populationRaw = 0;
+  let populationKnown = specific?.biomes !== undefined && specific?.townData?.health !== undefined;
   let educationRaw = 0;
   let happinessRaw = 0;
   for (const [biomeId, biomeState] of Object.entries(specific?.biomes ?? {})) {
     const built = biomeState.buildingsBuilt ?? {};
     const efficiencies = biomeState.buildingEfficiency ?? {};
+    if (Object.entries(built).some(([id, count]) => count > 0 && !buildingById.has(id))) populationKnown = false;
     for (const building of staticBuildings) {
       const count = built[building.id] ?? 0;
       if (count <= 0) continue;
@@ -565,6 +597,7 @@ function buildTownship(
           current = candidate;
         }
       }
+      if (efficiencies[current.id] === undefined) populationKnown = false;
       const efficiency = efficiencies[current.id] ?? 100;
       populationRaw += (count * provides.population * efficiency) / 100;
       educationRaw += (count * provides.education * efficiency) / 100;
@@ -579,13 +612,20 @@ function buildTownship(
   );
   const currentPopulation = Math.floor((townPopulation * health) / 100);
   const hallBuilding = { id: "melvorF:Town_Hall" };
-  const hallsFullyEfficient = Object.values(specific?.biomes ?? {}).every(
-    (biome) => !((biome.buildingsBuilt?.[hallBuilding.id] ?? 0) > 0) ||
-      biome.buildingEfficiency?.[hallBuilding.id] === 100
-  );
-  const taxRate = hallsFullyEfficient
-    ? Math.min(catalog.townshipBaseTaxRate + get("melvorD:townshipTaxPerCitizen") +
-        (buildingCounts.get(hallBuilding.id) ?? 0) * 10, 80)
+  let hallEquivalents = 0;
+  let hallEfficiencyKnown = true;
+  for (const biome of Object.values(specific?.biomes ?? {})) {
+    const count = biome.buildingsBuilt?.[hallBuilding.id] ?? 0;
+    if (count <= 0) continue;
+    const efficiency = biome.buildingEfficiency?.[hallBuilding.id];
+    if (efficiency === undefined) {
+      hallEfficiencyKnown = false;
+      break;
+    }
+    hallEquivalents += Math.max(1, count * efficiency / 100);
+  }
+  const taxRate = hallEfficiencyKnown
+    ? Math.min(catalog.townshipBaseTaxRate + get("melvorD:townshipTaxPerCitizen") + hallEquivalents * 10, 80)
     : undefined;
   const gpGainRate = taxRate === undefined ? undefined : Math.floor(
     currentPopulation *
@@ -595,6 +635,10 @@ function buildTownship(
   );
   return {
     townData: { health },
+    ...(specific?.tickTimer ? { savedClock: { ...specific.tickTimer,
+      created: specific.townData?.created, season: specific.townData?.season,
+      seasonTicksRemaining: specific.townData?.seasonTicksRemaining, worship: specific.townData?.worship,
+      populationKnown } } : {}),
     currentPopulation,
     currentEducation: education,
     currentHappiness: happiness,
@@ -609,7 +653,8 @@ function buildTownship(
     },
     buildings: {
       allObjects: [...buildingCounts.keys()].map((id) => ({ id, namespace: id.split(":")[0] })),
-      getObjectByID: (id: string) => (id === hallBuilding.id ? hallBuilding : undefined),
+      getObjectByID: (id: string) => id === hallBuilding.id ? hallBuilding :
+        specific?.biomes !== undefined ? buildingById.get(id) : undefined,
     },
     countNumberOfBuildings: (building: unknown) => {
       const id = asRecord(building)?.id;
@@ -737,7 +782,7 @@ function buildCompletion(
   let skillLevelsCurrent = 0;
   for (const skill of skills) {
     const level = asRecord(skill)?.level;
-    if (typeof level === "number") skillLevelsCurrent += level;
+    if (typeof level === "number") skillLevelsCurrent += Math.min(99, level);
   }
   const skillLevelsMax = catalog.skillTemplates.length * 99;
 
@@ -745,17 +790,15 @@ function buildCompletion(
   let masteryMax = 0;
   for (const template of catalog.skillTemplates) {
     const parsedMastery = parsed.skills[template.id]?.mastery?.actionMastery ?? {};
-    const storedByNamespace: Record<string, number> = {};
-    for (const [actionId, xp] of Object.entries(parsedMastery)) {
-      const ns = actionId.split(":")[0];
-      if (ns !== "melvorD" && ns !== "melvorF") continue;
-      storedByNamespace[ns] = (storedByNamespace[ns] ?? 0) + 1;
-      masteryCurrent += Math.min(99, Math.max(1, xpToLevel(xp)));
-    }
-    for (const ns of ["melvorD", "melvorF"]) {
-      const total = template.totalMasteryActionsByNamespace?.[ns] ?? 0;
-      masteryMax += total * 99;
-      masteryCurrent += Math.max(0, total - (storedByNamespace[ns] ?? 0));
+    if (!template.hasMastery) continue;
+    const counts = template.totalMasteryActionsByNamespace;
+    const total = (counts.melvorD ?? 0) + (counts.melvorF ?? 0);
+    masteryMax += total * 99;
+    masteryCurrent += total;
+    for (const action of template.actions) {
+      const xp = parsedMastery[action.id];
+      if (!xp || action.hasMastery === false) continue;
+      masteryCurrent += xpToLevel(xp) - 1;
     }
   }
 
@@ -903,11 +946,12 @@ function buildCombatPlayer(
   if (get("melvorD:halveAttackInterval") > 0) attackInterval /= 2;
   attackInterval = Math.max(250, Math.floor(attackInterval / 50) * 50);
 
-  // Max HP
-  let maxHitpoints = numberMultiplier * levels.hitpoints;
-  maxHitpoints += numberMultiplier * get("melvorD:flatMaxHitpoints");
-  maxHitpoints = apply(maxHitpoints, get("melvorD:maxHitpoints", { damageTypeId: "melvorD:Normal" }));
-  maxHitpoints = Math.max(numberMultiplier, maxHitpoints);
+  const maxHitpoints = playerMaxHitpoints(
+    numberMultiplier * levels.hitpoints,
+    get("melvorD:flatMaxHitpoints"),
+    get("melvorD:maxHitpoints", { damageTypeId: "melvorD:Normal" }),
+    numberMultiplier
+  );
 
   // Accuracy
   let accuracyBonus = 0;
@@ -1097,9 +1141,14 @@ function buildCombatPlayer(
     evasion: { melee: evasionMelee, ranged: evasionRanged, magic: evasionMagic },
   };
 
+  const equippedFoodSlots = Object.entries(parsed.combat.player.foodSlots ?? {})
+    .filter(([itemId, quantity]) => itemId !== "melvorD:Empty_Food" && typeof quantity === "number" && quantity > 0)
+    .map(([itemId, quantity]) => ({ item: { id: itemId }, quantity }));
+
   return {
     equipment,
     equipmentSets,
+    food: { slots: equippedFoodSlots },
     stats,
     attackType,
     prayerPoints: parsed.combat.player.prayerPoints ?? 0,
@@ -1125,7 +1174,7 @@ function buildBankQty(parsed: ParsedSaveFile): Map<string, number> {
   return quantities;
 }
 
-export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatalogV2): CompletionSnapshot {
+export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatalogV2, includeExpansionAlternatives = true): CompletionSnapshot {
   const hydrated = hydrateCatalog(catalog);
   const activeModifiers = collectActiveModifiers(parsed, catalog);
   const modifiers = createModifierTable(activeModifiers);
@@ -1217,12 +1266,12 @@ export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatal
   const course = agilitySpecific?.courses?.[realm.id];
   const builtObstacles = new Map<unknown, { id: string }>();
   const obstacleOrder = new Map((catalog.allAgilityObstacleOrder ?? []).map((id, index) => [id, index]));
-  const builtObstacleIds = Object.values(course?.builtObstacles ?? {}).sort(
-    (a, b) =>
+  const builtEntries = Object.entries(course?.builtObstacles ?? {}).sort(
+    ([, a], [, b]) =>
       (obstacleOrder.get(a) ?? Number.MAX_SAFE_INTEGER) -
       (obstacleOrder.get(b) ?? Number.MAX_SAFE_INTEGER)
   );
-  for (const id of builtObstacleIds) builtObstacles.set(id, { id });
+  for (const [slot, id] of builtEntries) builtObstacles.set(Number(slot), { id });
   const builtPillars = new Map<unknown, { id: string }>();
   for (const id of Object.values(course?.builtPillars ?? {})) builtPillars.set(id, { id });
   const costCap = (modifiers.getValue("melvorD:agilityItemCostReductionCanReach100") as number) > 0 ? 100 : 95;
@@ -1331,6 +1380,7 @@ export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatal
       modQuery: { currencyId: "melvorD:SlayerCoins" } satisfies ModifierQuery,
     },
     modifiers,
+    settings: { enablePerfectCooking: parsed.settings.enablePerfectCooking !== false },
     skills: { allObjects: skills },
     items: {
       allObjects: [...virtualItemsById.values()],
@@ -1398,6 +1448,19 @@ export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatal
     gameLike as unknown as Parameters<typeof captureCompletionSnapshot>[0],
     catalogForCapture
   );
+  snapshot.lockedItemIds = parsed.bank.lockedItems;
+  if (parsed.itemCharges) {
+    snapshot.gemGloveCharges = Math.max(0, parsed.itemCharges["melvorD:Gem_Gloves"] ?? 0);
+    snapshot.miningGloveCharges = Math.max(0, parsed.itemCharges["melvorD:Mining_Gloves"] ?? 0);
+  }
+  const fishingQuery = { skillId: "melvorD:Fishing", realmId: DEFAULT_REALM_ID };
+  const fishingDoubleItems = modifiers.getValue("melvorD:doubleItemsSkill", fishingQuery);
+  const fishingAdditionalPrimaryPct = modifiers.getValue("melvorD:additionalPrimaryProductChance", fishingQuery);
+  const fishingSkill = snapshot.skills["melvorD:Fishing"];
+  if (fishingSkill) {
+    fishingSkill.fishingDoubleItems = fishingDoubleItems > 0;
+    fishingSkill.fishingAdditionalPrimaryPct = fishingAdditionalPrimaryPct;
+  }
   const rareProbabilities = rareDropProbabilities(catalog, parsed, skills);
   if (rareProbabilities.size > 0) {
     for (const item of Object.values(snapshot.items)) {
@@ -1406,6 +1469,329 @@ export function buildSnapshotFromSave(parsed: ParsedSaveFile, catalog: CapeCatal
         if (!source.sourceName.startsWith("Skilling rare drop (") || !source.requiresSkillId) return source;
         const probability = rareProbabilities.get(`${item.id}|${source.requiresSkillId}`);
         return probability !== undefined ? { ...source, probability } : source;
+      });
+    }
+  }
+  const entitledNamespaces = ["melvorTotH", "melvorAoD", "melvorItA"]
+    .filter((ns) => activeNamespaces.has(ns));
+  const isExpansionItem = (id: string): boolean => /^(melvorTotH|melvorAoD|melvorItA):/.test(id);
+  const acquired = new Set([...bankQty].filter(([id, qty]) => isExpansionItem(id) && qty > 0).map(([id]) => id));
+  const unbankedGear = new Set<string>();
+  for (const set of parsed.combat.player.equipmentSets) {
+    for (const slot of set.equipment) {
+      if (!slot.equipped || !slot.item) continue;
+      if (isExpansionItem(slot.item)) acquired.add(slot.item);
+      if (!(bankQty.get(slot.item)! > 0)) unbankedGear.add(slot.item);
+    }
+  }
+  const requestedSetIndex = parsed.combat.player.equipmentSet ?? 0;
+  const selectedSetIndex = parsed.combat.player.equipmentSets[requestedSetIndex] ? requestedSetIndex : 0;
+  const selectedSet = parsed.combat.player.equipmentSets[selectedSetIndex];
+  // A consumable can add a separate charge cost even with unchanged seed costs.
+  const potatoQuery = { skillId: "melvorD:Farming", realmId: DEFAULT_REALM_ID,
+    categoryId: "melvorD:Allotment", actionId: "melvorD:Potatoes", itemId: "melvorD:Potatoes" };
+  const farm = snapshot.skills[potatoQuery.skillId];
+  const potato = farm?.masteryActions.find((action) => action.id === potatoQuery.actionId);
+  // Skill-wide values include the pool, but not the crop's action-scoped bonuses.
+  // The replay checks those skill values against the saved pool before advancing.
+  snapshot.standardPotatoGrowth = !!farm && !!potato && !snapshot.globalModifiers.halveSkillInterval &&
+    modifiers.getValue("melvorD:skillInterval", potatoQuery) === farm.intervalModPct - (potato.masteryLevel === 99 ? 10 : 0) &&
+    modifiers.getValue("melvorD:flatSkillInterval", potatoQuery) === 0;
+  snapshot.standardPlantingCost = !!farm && !!potato && !!selectedSet && !snapshot.activeSummoningSynergyKey &&
+    // Only the inert equipment from the controls (or empty slots). A charge
+    // or conditional effect need not appear in the current modifier totals.
+    selectedSet.equipment.every((slot) => !slot.equipped ||
+      (slot.slot === "melvorD:Helmet" && slot.item === "melvorF:Elder_Crown") ||
+      (slot.slot === "melvorD:Weapon" && slot.item === "melvorD:Sunset_Rapier")) &&
+    !activeModifiers.some(({ source, effect }) =>
+      !source.startsWith("mastery:melvorD:Farming:melvorD:Potatoes:") &&
+      !source.startsWith("pool:melvorD:Farming:") &&
+      /farming|compost|preservation|primaryProduct|doubling|skillXP|masteryXP|skillInterval/i.test(effect.modifierId) &&
+      createModifierTable([{ source, effect }]).getValue(effect.modifierId, potatoQuery) !== 0) &&
+    !activeModifiers.some(({ effect }) => effect.value !== 0 && /farmingSeedCost|compost/i.test(effect.modifierId)) &&
+    modifiers.getValue("melvorD:flatBasePrimaryProductQuantity", potatoQuery) === 0.4 * potato.masteryLevel &&
+    modifiers.getValue("melvorD:basePrimaryProductQuantity", potatoQuery) === farm.primaryQtyPct + (potato.masteryLevel === 99 ? 20 : 0) &&
+    modifiers.getValue("melvorD:masteryXP", potatoQuery) === farm.masteryXpModPct &&
+    modifiers.getValue("melvorD:farmingCropsCannotDie", potatoQuery) ===
+      (snapshot.globalModifiers.farmingCropsCannotDiePct ?? 0) + (potato.masteryLevel >= 50 ? 1 : 0) &&
+    ["flatAdditionalPrimaryProductQuantity", "additionalPrimaryProductChance", "skillItemDoublingChance",
+      "globalItemDoublingChance", "doubleItemsSkill", "skillXP"].every((key) => modifiers.getValue(`melvorD:${key}`, potatoQuery) === 0);
+  if (selectedSet?.equipment.some((slot) => slot.equipped && slot.item === "melvorD:Cooking_Gloves")) {
+    snapshot.activeCookingGloveCharges = parsed.itemCharges?.["melvorD:Cooking_Gloves"] ?? 0;
+  }
+  if (snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig") {
+    snapshot.activeCookingTablets = {};
+    for (const slot of selectedSet?.equipment ?? []) {
+      if (slot.equipped && slot.item && (slot.slot === "melvorD:Summon1" || slot.slot === "melvorD:Summon2")) {
+        snapshot.activeCookingTablets[slot.item] = slot.quantity ?? 0;
+      }
+    }
+  }
+  const activeEquipmentIds = (selectedSet?.equipment ?? [])
+    .filter((slot) => slot.equipped && slot.item && slot.slot !== "melvorD:Passive" && isExpansionItem(slot.item))
+    .map((slot) => slot.item!);
+  const cartography = parsed.skills["melvorAoD:Cartography"]?.skillSpecific as {
+    worldMaps?: Record<string, {
+      position?: [number, number];
+      pois?: Record<string, { discovered?: boolean }>;
+      bonuses?: Record<string, boolean>;
+    }>;
+  } | undefined;
+  const discoveredPoiIds: string[] = [];
+  const activePoiIds: string[] = [];
+  const awardedMapBonusIds: string[] = [];
+  if (activeNamespaces.has("melvorAoD")) {
+    for (const [mapId, map] of Object.entries(cartography?.worldMaps ?? {})) {
+      for (const [id, poi] of Object.entries(map.pois ?? {})) {
+        if (!poi.discovered) continue;
+        discoveredPoiIds.push(id);
+        const template = catalog.cartographyPois[id];
+        if (template?.mapId === mapId && template.q !== undefined && template.r !== undefined &&
+            map.position?.[0] === template.q && map.position?.[1] === template.r) activePoiIds.push(id);
+      }
+      for (const [id, awarded] of Object.entries(map.bonuses ?? {})) {
+        if (awarded === true) awardedMapBonusIds.push(id);
+      }
+    }
+  }
+  const activeCape = selectedSet?.equipment.find((slot) => slot.slot === "melvorD:Cape" && slot.equipped)?.item;
+  snapshot.expansion = {
+    entitledNamespaces,
+    acquiredItemIds: [...acquired],
+    activeEquipmentIds,
+    ...(activeCape && isExpansionItem(activeCape) ? { activeCapeItemId: activeCape } : {}),
+    discoveredPoiIds,
+    activePoiIds,
+    awardedMapBonusIds,
+    unavailableActiveEffects: (selectedSet?.equipment ?? []).flatMap((slot) =>
+      slot.slot === "melvorD:Consumable" && slot.equipped && slot.item && isExpansionItem(slot.item)
+        ? [`The equipped expansion consumable ${slot.item} has unpriced event depletion and replacement.`]
+        : []),
+    trackedConsumables: collectTrackedExpansionConsumables(parsed, catalog),
+    unavailableBaselineEvidence: [
+      ...(catalog.skillTemplates.some((skill) =>
+        skill.hasMastery && !masteryForNamespaces(skill, parsed.header.activeNamespaces ?? []).verified)
+        ? ["The static catalog cannot establish the entitled Melvor mastery action counts and pool caps."]
+        : []),
+      ...(fishingAdditionalPrimaryPct < 0 || fishingAdditionalPrimaryPct > 100
+        ? ["Fishing: additional primary resource chances outside 0–100% are not verified."]
+        : []),
+    ],
+    reconstructFishingCape: activeNamespaces.has("melvorTotH") ||
+      (parsed.gameMode === "melvorD:Standard" && activeNamespaces.has("melvorF") &&
+       (parsed.skills["melvorD:Fishing"]?.xp ?? 0) > xpForLevel(99)),
+    unavailableDetours: [
+      ...(activeNamespaces.has("melvorAoD")
+        ? atlasDetours(parsed, catalog.expansion, discoveredPoiIds, acquired, bankQty)
+        : []),
+      ...(activeNamespaces.has("melvorTotH")
+        ? ["Post-99 expansion unlock acquisition and upkeep are not priced."]
+        : []),
+    ],
+  };
+
+  // Reconstruct rather than patch individual rates: GP, combat stats, and skill
+  // effects all come from the same save and the same modifier pipeline.
+  const wreathId = "melvorAoD:Golden_Wreath";
+  const helmet = selectedSet?.equipment.find((slot) => slot.slot === "melvorD:Helmet");
+  const wreathMods = catalog.allItemModifiers?.[wreathId];
+  const expected: ModEffectSpec[] = [
+    { modifierId: "melvorD:flatCurrencyGain", value: 100, currencyId: "melvorD:GP" },
+    { modifierId: "melvorD:nonCombatSkillXP", value: 3 },
+    { modifierId: "melvorD:masteryXP", value: 3, realmId: "melvorD:Melvor" },
+  ];
+  const knownWreath = wreathMods?.modifiers.length === expected.length &&
+    expected.every((effect) => wreathMods.modifiers.some((m) =>
+      Object.keys(m).length === Object.keys(effect).length &&
+      Object.entries(effect).every(([key, value]) => Object.entries(m).some(([k, v]) => k === key && v === value)))) &&
+    wreathMods.statModifiers.length === 0 && (wreathMods.conditionalModifiers?.length ?? 0) === 0;
+  if (includeExpansionAlternatives && activeNamespaces.has("melvorAoD") && selectedSet &&
+      !helmet?.equipped && (bankQty.get(wreathId) ?? 0) >= 1 && knownWreath &&
+      !activeEquipmentIds.includes(wreathId)) {
+    let remaining = 1;
+    const tabs = parsed.bank.tabs.map((tab) => {
+      if (!remaining || (tab[wreathId] ?? 0) < 1) return tab;
+      remaining = 0;
+      return { ...tab, [wreathId]: tab[wreathId]! - 1 };
+    });
+    const equipment = selectedSet.equipment.filter((slot) => slot.slot !== "melvorD:Helmet");
+    equipment.push({
+      slot: "melvorD:Helmet", equipped: true, item: wreathId,
+      quantity: 1, quickEquip: [],
+    });
+    const equipmentSets = parsed.combat.player.equipmentSets.map((set, index) =>
+      index === selectedSetIndex ? { ...set, equipment } : set);
+    const variant: ParsedSaveFile = {
+      ...parsed,
+      bank: { ...parsed.bank, tabs },
+      combat: { ...parsed.combat, player: { ...parsed.combat.player, equipmentSets } },
+    };
+    snapshot.expansion.ownedAlternatives = [{
+      id: "owned-golden-wreath",
+      name: "Equip owned Golden Wreath",
+      snapshot: buildSnapshotFromSave(variant, catalog, false),
+      setup: ["Equip the Golden Wreath already in the bank in the empty Helmet slot."],
+    }];
+  }
+
+  const superiorId = "melvorTotH:Superior_Fishing_Skillcape";
+  const cape = selectedSet?.equipment.find((slot) => slot.slot === "melvorD:Cape");
+  const superiorMods = catalog.allItemModifiers?.[superiorId];
+  const superiorExpected: ModEffectSpec[] = [
+    { modifierId: "melvorD:doubleItemsSkill", value: 1, skillId: "melvorD:Fishing" },
+    { modifierId: "melvorD:additionalPrimaryProductChance", value: 100, skillId: "melvorD:Fishing" },
+    { modifierId: "melvorD:additionalRandomSkillItemChance", value: 1, skillId: "melvorD:Fishing", itemId: "melvorTotH:Lost_Chest", realmId: "melvorD:Melvor" },
+  ];
+  const knownSuperior = superiorMods?.modifiers.length === superiorExpected.length &&
+    superiorExpected.every((effect) => superiorMods.modifiers.some((m) =>
+      Object.keys(m).length === Object.keys(effect).length &&
+      Object.entries(effect).every(([key, value]) => Object.entries(m).some(([k, v]) => k === key && v === value)))) &&
+    superiorMods.statModifiers.length === 0 && (superiorMods.conditionalModifiers?.length ?? 0) === 0;
+  const savedFishing = parsed.skills["melvorD:Fishing"];
+  if (includeExpansionAlternatives && activeNamespaces.has("melvorTotH") &&
+      parsed.gameMode === "melvorD:Standard" && selectedSet && !cape?.equipped &&
+      savedFishing && savedFishing.xp > xpForLevel(120) &&
+      (savedFishing.levelCap === -1 || savedFishing.levelCap >= 120) &&
+      fishingAdditionalPrimaryPct === 0 && (bankQty.get(superiorId) ?? 0) >= 1 && knownSuperior) {
+    let remaining = 1;
+    const tabs = parsed.bank.tabs.map((tab) => {
+      if (!remaining || (tab[superiorId] ?? 0) < 1) return tab;
+      remaining = 0;
+      return { ...tab, [superiorId]: tab[superiorId]! - 1 };
+    });
+    const equipment = selectedSet.equipment.filter((slot) => slot.slot !== "melvorD:Cape");
+    equipment.push({ slot: "melvorD:Cape", equipped: true, item: superiorId, quantity: 1, quickEquip: [] });
+    const equipmentSets = parsed.combat.player.equipmentSets.map((set, index) =>
+      index === selectedSetIndex ? { ...set, equipment } : set);
+    const variant: ParsedSaveFile = {
+      ...parsed,
+      bank: { ...parsed.bank, tabs },
+      combat: { ...parsed.combat, player: { ...parsed.combat.player, equipmentSets } },
+    };
+    (snapshot.expansion.ownedAlternatives ??= []).push({
+      id: "owned-superior-fishing-cape",
+      name: "Equip owned Superior Fishing Skillcape",
+      snapshot: buildSnapshotFromSave(variant, catalog, false),
+      setup: ["Equip the Superior Fishing Skillcape already in the bank in the empty Cape slot."],
+    });
+  }
+
+  // The regular cape requires Fishing 99; the Superior comparison additionally
+  // requires 120 and Throne of the Herald. Both need an unmodified shop.
+  const regularId = "melvorD:Fishing_Skillcape";
+  const regularMods = catalog.allItemModifiers?.[regularId];
+  const regularShop = shopCatalog.find((entry) => entry.id === regularId);
+  const knownRegular = regularMods?.modifiers.length === 1 &&
+    regularMods.modifiers[0]?.modifierId === "melvorD:doubleItemsSkill" &&
+    regularMods.modifiers[0]?.skillId === "melvorD:Fishing" &&
+    regularMods.modifiers[0]?.value === 1 &&
+    Object.keys(regularMods.modifiers[0]).length === 3 &&
+    regularMods.statModifiers.length === 0 && (regularMods.conditionalModifiers?.length ?? 0) === 0 &&
+    regularShop?.gpCost === 1_000_000 && regularShop.scCost === 0 &&
+    regularShop.itemCosts.length === 0 && regularShop.containsItemIds.length === 1 &&
+    regularShop.containsItemIds[0] === regularId &&
+    regularShop.requiresSkillId === "melvorD:Fishing" && regularShop.requiresSkillLevel === 99 &&
+    !regularShop.requiresDungeonId && !regularShop.requiresTownshipTasks &&
+    !regularShop.requiresTownshipBuildings && !regularShop.requiresSlayerTasks;
+  const usedSlots = parsed.bank.tabs.reduce((sum, tab) => sum + Object.keys(tab).length, 0);
+  // Count permanent slots only; active bonus slots are not needed as evidence.
+  const extraSlots = purchasedIds["melvorD:Extra_Bank_Slot"] ?? 0;
+  const claimedSlots = parsed.stats.items["melvorF:Bank_Slot_Token"]?.TimesClaimed ?? 0;
+  const permanentSlots = 20 + extraSlots + claimedSlots;
+  const knownSlots = activeNamespaces.has("melvorF") &&
+    Number.isSafeInteger(extraSlots) && extraSlots >= 0 &&
+    Number.isSafeInteger(claimedSlots) && claimedSlots >= 0 &&
+    Number.isSafeInteger(permanentSlots) && modifiers.getValue("melvorD:bankSpace") >= 0;
+  const bankHasRoom = activeNamespaces.has("melvorF") &&
+    Number.isSafeInteger(extraSlots) && extraSlots >= 0 &&
+    Number.isSafeInteger(claimedSlots) && claimedSlots >= 0 &&
+    usedSlots < 20 + extraSlots + claimedSlots && modifiers.getValue("melvorD:bankSpace") >= 0;
+  // Count every tab, not just completion items. Even an idle-safe preset may
+  // need to put equipped items back before the first reward is banked.
+  if (knownSlots && snapshot.isSupportedMode && activeNamespaces.has("melvorD") &&
+      parsed.header.gameMode === parsed.gameMode && (!snapshot.isHardcore || extraSlots <= 88) &&
+      parsed.diagnostics.exactEofMatch && !parsed.diagnostics.warnings.length &&
+      !parsed.header.customNamespaces.length && !parsed.header.mods?.mods.length && !Object.keys(parsed.mods).length &&
+      !activeModifiers.some(({ effect }) => effect.modifierId === "melvorD:bankSpace" && effect.value < 0) &&
+      parsed.tutorial.complete && !parsed.combat.combatActive && !parsed.combat.fightInProgress &&
+      parsed.bank.tabs.length && usedSlots === bankQty.size) {
+    snapshot.bankFreeSlotsLowerBound = Math.max(0, permanentSlots - usedSlots - unbankedGear.size);
+  }
+  const wallet = parsed.currencies["melvorD:GP"]?.quantity;
+  const purchaseContext = includeExpansionAlternatives && activeNamespaces.has("melvorF") &&
+    parsed.gameMode === "melvorD:Standard" && parsed.tutorial.complete &&
+    selectedSet && !cape?.equipped && savedFishing?.unlocked === true &&
+    savedFishing.xp > xpForLevel(99) && (savedFishing.levelCap === -1 || savedFishing.levelCap >= 99) &&
+    fishingAdditionalPrimaryPct === 0 && knownRegular &&
+    !parsed.combat.combatActive && !parsed.combat.fightInProgress &&
+    (parsed.header.customNamespaces?.length ?? 0) === 0 && (parsed.header.mods?.mods.length ?? 0) === 0 &&
+    !activeModifiers.some(({ effect }) => /shop.*cost|cost.*shop/i.test(effect.modifierId)) &&
+    Number.isFinite(wallet) && wallet === parsed.header.gp;
+  if (purchaseContext) {
+    const regularOwned = (bankQty.get(regularId) ?? 0) >= 1;
+    const canBuyRegular = !regularOwned && bankHasRoom && wallet! >= 1_000_000 &&
+      (regularShop!.buyLimit === undefined || (regularShop!.timesBought ?? 0) < regularShop!.buyLimit);
+    const canBuySuperior = activeNamespaces.has("melvorTotH") && knownSuperior &&
+      savedFishing.xp > xpForLevel(120) && (savedFishing.levelCap === -1 || savedFishing.levelCap >= 120) &&
+      (bankQty.get(superiorId) ?? 0) === 0 && bankHasRoom &&
+      wallet! >= 10_000_000 && (purchasedIds[superiorId] ?? 0) === 0;
+    const reconstruct = (itemId: string, price: number, owned: boolean): CompletionSnapshot => {
+      let remaining = owned ? 1 : 0;
+      const tabs = parsed.bank.tabs.map((tab) => {
+        if (!remaining || (tab[itemId] ?? 0) < 1) return tab;
+        remaining = 0;
+        return { ...tab, [itemId]: tab[itemId]! - 1 };
+      });
+      const equipment = selectedSet.equipment.filter((slot) => slot.slot !== "melvorD:Cape");
+      equipment.push({ slot: "melvorD:Cape", equipped: true, item: itemId, quantity: 1, quickEquip: [] });
+      const equipmentSets = parsed.combat.player.equipmentSets.map((set, index) =>
+        index === selectedSetIndex ? { ...set, equipment } : set);
+      const gp = parsed.header.gp - price;
+      const variant: ParsedSaveFile = {
+        ...parsed,
+        header: { ...parsed.header, gp },
+        currencies: { ...parsed.currencies, "melvorD:GP": { ...parsed.currencies["melvorD:GP"]!, quantity: gp } },
+        bank: { ...parsed.bank, tabs },
+        combat: { ...parsed.combat, player: { ...parsed.combat.player, equipmentSets } },
+        stats: !owned && itemId === regularId
+          ? { ...parsed.stats, items: { ...parsed.stats.items, [itemId]: {
+              ...parsed.stats.items[itemId], TimesFound: (parsed.stats.items[itemId]?.TimesFound ?? 0) + 1,
+            } } }
+          : parsed.stats,
+      };
+      return buildSnapshotFromSave(variant, catalog, false);
+    };
+    if (regularOwned) {
+      (snapshot.expansion.ownedAlternatives ??= []).push({
+        id: "owned-fishing-cape", name: "Equip owned Fishing Skillcape",
+        snapshot: reconstruct(regularId, 0, true),
+        setup: ["Equip the Fishing Skillcape already in the bank in the empty Cape slot."],
+      });
+    } else if (canBuyRegular) {
+      (snapshot.expansion.paidAlternatives ??= []).push({
+        id: "buy-fishing-cape", name: "Buy Fishing Skillcape", eligibility: "purchase-now", upfrontGp: 1_000_000,
+        snapshot: reconstruct(regularId, 1_000_000, false),
+        setup: ["Buy the Fishing Skillcape for 1,000,000 GP and equip it in the empty Cape slot."],
+      });
+    }
+    if (canBuySuperior && (regularOwned || canBuyRegular)) {
+      (snapshot.expansion.paidAlternatives ??= []).push({
+        id: "buy-superior-fishing-cape", name: "Buy Superior Fishing Skillcape", eligibility: "purchase-now", upfrontGp: 10_000_000,
+        snapshot: reconstruct(superiorId, 10_000_000, false),
+        setup: ["Buy the Superior Fishing Skillcape for 10,000,000 GP and equip it in the empty Cape slot."],
+      });
+    }
+  }
+  if (includeExpansionAlternatives && activeNamespaces.has("melvorAoD") && snapshot.globalModifiers.offItemChancePct === 0) {
+    const parrot = ownedGhostlyParrot(parsed, catalog, selectedSetIndex);
+    if (parrot) {
+      const equipped = buildSnapshotFromSave(parrot, catalog, false);
+      equipped.expansion!.unavailableBaselineEvidence.push(
+        "Ghostly Parrot: nest, Firemaking and rare-drop modifiers are not verified for the remaining work."
+      );
+      (snapshot.expansion.ownedAlternatives ??= []).push({
+        id: "owned-ghostly-parrot", name: "Equip owned Ghostly Parrot", snapshot: equipped,
+        setup: ["Equip the Ghostly Parrot already in the bank in the empty Cape slot."],
       });
     }
   }

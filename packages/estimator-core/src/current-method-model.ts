@@ -11,7 +11,23 @@ export interface CurrentMethod {
   hours: number;
   lane: "active" | "passive";
   xp: Quantities;
+  /** Portion of the batch XP paid on planting rather than harvest. */
+  plantingXp?: Quantities;
   outputs: Quantities;
+  /** Whole units assured on every completion, excluding expected loot and doubling. */
+  guaranteedOutputs?: Quantities;
+  /** Per-completion XP assured independently of expected or conditional rewards. */
+  guaranteedXp?: Quantities;
+  /** The rate is informative, but cannot establish an XP award or a timed level change. */
+  xpTransitionBlocker?: string;
+  /** Starting-state reward order verified for these incoming mastery levels and pool checkpoints. */
+  verifiedCrossing?: { masteryLevels: readonly number[]; poolPcts: readonly number[] };
+  /** Bounds on Fishing action mastery XP, not an average. Absent means unknown. */
+  masteryPerActionRange?: { min: number; max: number };
+  /** Cash available for subsequent purchases even when random payouts fail. */
+  guaranteedGp?: number;
+  /** A missing transition prevents this rate from funding a carried route. */
+  progressionBlocker?: string;
   inputs: Quantities;
   firstBatchInputs?: Quantities;
   gp: number;
@@ -22,10 +38,14 @@ export interface CurrentMethod {
   sourceKind?: DropSourceSnapshot["kind"];
   sourceId?: string;
   minimumLevels?: Quantities;
+  /** Gear the selected combat preset must still own when its batch starts. */
+  requiredEquipmentIds?: string[];
   /** Active attention within a batch whose main clock is passive. */
   activityHours?: number;
   /** Action-level Mastery XP per batch keyed by mastery action ID. */
   masteryByAction?: Quantities;
+  /** The active, ordered prefix of a built course. Each obstacle pays independently. */
+  agilityObstacles?: readonly CurrentMethod[];
   chargeItems?: Quantities;
 }
 
@@ -50,6 +70,47 @@ export interface CurrentSupplyPlan {
   idleSafe: boolean;
 }
 
+/** Counts actual work performed by an optionally instrumented supply frontier. */
+export interface SupplyFrontierStats {
+  candidateCount: number;
+  sizeSum: number;
+  sizeMax: number;
+  size0To31: number;
+  size32To255: number;
+  size256To2047: number;
+  size2048Plus: number;
+  candidateRejectDominated: number;
+  candidateRejectHull: number;
+  comparisons: number;
+  economyComparisons: number;
+  rejectBasic: number;
+  rejectStock: number;
+  rejectXp: number;
+  rejectValue: number;
+  passes: number;
+  saleLookups: number;
+  saleCacheMisses: number;
+  cashRejectAfterBasic: number;
+  cashRejectAlsoStock: number;
+  cashRejectAlsoXp: number;
+  cashRejectWithSale: number;
+  stockStrictChecks: number;
+  avoidableStockStrictChecks: number;
+  sameStockSalePairs: number;
+}
+
+/** Create a fresh, independently accumulated frontier work collector. */
+export function createSupplyFrontierStats(): SupplyFrontierStats {
+  return {
+    candidateCount: 0, sizeSum: 0, sizeMax: 0, size0To31: 0, size32To255: 0,
+    size256To2047: 0, size2048Plus: 0, candidateRejectDominated: 0, candidateRejectHull: 0,
+    comparisons: 0, economyComparisons: 0, rejectBasic: 0, rejectStock: 0, rejectXp: 0,
+    rejectValue: 0, passes: 0, saleLookups: 0, saleCacheMisses: 0, cashRejectAfterBasic: 0,
+    cashRejectAlsoStock: 0, cashRejectAlsoXp: 0, cashRejectWithSale: 0, stockStrictChecks: 0,
+    avoidableStockStrictChecks: 0, sameStockSalePairs: 0,
+  };
+}
+
 export interface CurrentSupplyOptions {
   /** Omit for recurring economics; providing stock never changes the method rates. */
   stock?: Quantities;
@@ -63,8 +124,8 @@ export interface CurrentSupplyOptions {
   reserve?: ReadonlySet<string>;
   /** XP that can make one supply path more useful for the same route. */
   goals?: ReadonlySet<string>;
-  /** Allow cash-first rejection in Max continuations when opening prices are acyclic. */
-  cashFirstForecast?: boolean;
+  /** Optional collector for supply frontier diagnostics. */
+  frontierStats?: SupplyFrontierStats;
 }
 
 export const SUPPLY_EPSILON = 1e-9;

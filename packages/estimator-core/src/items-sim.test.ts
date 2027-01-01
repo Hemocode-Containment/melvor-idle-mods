@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { evaluateBestMonsterFight } from "./combat-sim.ts";
 import { indexCurrentMethods } from "./current-methods.ts";
 import type { CurrentMethod } from "./current-method-model.ts";
-import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
+import { estimateDynamicGpEconomy, estimateItemsAndEconomy, projectCollection } from "./items-sim.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import type { BaseItemSnapshot, CompletionSnapshot, SkillSnapshot } from "./types.ts";
 
@@ -84,6 +84,7 @@ function makeSnapshot(items: Record<string, BaseItemSnapshot>, overrides: Partia
       "melvorD:Fletching": makeSkill("melvorD:Fletching", "Fletching", 99, 13_500_000),
       "melvorD:Fishing": makeSkill("melvorD:Fishing", "Fishing", 99, 13_500_000),
       "melvorD:Herblore": makeSkill("melvorD:Herblore", "Herblore", 99, 13_500_000),
+      "melvorD:Hitpoints": { ...makeSkill("melvorD:Hitpoints", "Hitpoints", 99, 13_500_000), isCombat: true, hasMastery: false },
     },
     items,
     monsters: {
@@ -139,7 +140,7 @@ function makeSnapshot(items: Record<string, BaseItemSnapshot>, overrides: Partia
       skillLevelsCurrent: 2200,
       skillLevelsMax: 2376,
       masteryCurrent: 40_000,
-      masteryMax: 55_044,
+      masteryMax: 54_945,
       itemsCurrent: 1200,
       itemsMax: 1281,
       monstersCurrent: 161,
@@ -191,6 +192,716 @@ function makeFishingSaleSnapshot(): CompletionSnapshot {
   return snapshot;
 }
 
+describe("joint collection projection", () => {
+  const method = (id: string, overrides: Partial<CurrentMethod> = {}): CurrentMethod => ({
+    id, name: id, setup: [], leadSkillIds: [], hours: 0, lane: "active",
+    xp: {}, inputs: {}, outputs: {}, gp: 0, gpCost: 0, idleSafe: true, ...overrides,
+  });
+
+  const cats = [
+    ["melvorF:Marcy", 35, 1],
+    ["melvorF:Roger", 35, 2],
+    ["melvorF:Ace", 40, 4],
+    ["melvorF:Layla", 60, 6],
+    ["melvorF:MisterFuzzbutt", 80, 8],
+    ["melvorF:OctaviusLepidus", 95, 10],
+  ] as const;
+
+  const catSnapshot = (count = 10): CompletionSnapshot => {
+    const base = makeSnapshot({});
+    return {
+      ...base,
+      townshipMalcsCats: count,
+      skills: { ...base.skills, "melvorD:Township": makeSkill("melvorD:Township", "Township", 99, 13_500_000) },
+      pets: Object.fromEntries(cats.map(([id, , buildings]) => [id, {
+        id, name: id, unlocked: false, acquiredBy: "Township", sourceKind: "townshipShop" as const,
+        requiresTownshipBuildings: buildings,
+      }])),
+      shopCatalog: cats.map(([id, level, buildings]) => ({
+        id, name: id, gpCost: 1_000_000, scCost: 0, itemCosts: [], containsItemIds: [],
+        containsPetId: id, modifiers: [], requiresSkillId: "melvorD:Township",
+        requiresSkillLevel: level, requiresTownshipBuildings: buildings,
+      })),
+    };
+  };
+
+  it("buys all six verified cats once from the same GP and exposes the first purchase", () => {
+    const snap = catSnapshot();
+    const methods = indexCurrentMethods(snap, []);
+    const needed = { items: 0, monsters: 0, pets: 6 };
+    const funded = projectCollection(snap, methods, { remainingGp: 6_000_000 }, needed);
+    expect(funded.pets.hours).toBe(0);
+    expect(funded.pets.purchasedPetIds).toEqual(cats.map(([id]) => id));
+    expect(funded.pets.next).toMatchObject({ action: "Buy melvorF:Marcy", upfrontGp: 1_000_000, quantity: 1 });
+    const short = projectCollection(snap, methods, { remainingGp: 5_999_999 }, needed);
+    expect(short.pets.hours).toBeUndefined();
+    expect(short.pets.purchasedPetIds).toBeUndefined();
+    expect(short.pets.blocker).toContain("Octavius");
+    expect(projectCollection(snap, methods, {}, needed).pets.purchasedPetIds).toBeUndefined();
+  });
+
+  it("does not infer cat eligibility or a price from total buildings, missing gates or invalid shop rows", () => {
+    const base = catSnapshot();
+    const marcy = base.pets["melvorF:Marcy"]!;
+    const shop = base.shopCatalog![0]!;
+    const one = { ...base, pets: { [marcy.id]: marcy }, shopCatalog: [shop] };
+    const project = (snap: CompletionSnapshot) => projectCollection(snap, indexCurrentMethods(snap, []),
+      { remainingGp: 1_000_000 }, { items: 0, monsters: 0, pets: 1 }).pets;
+    expect(project(one).purchasedPetIds).toEqual([marcy.id]);
+    for (const variant of [
+      { ...one, townshipMalcsCats: undefined, townshipBuildingCount: 100 },
+      { ...one, townshipMalcsCats: 0 },
+      { ...one, skills: { ...one.skills, "melvorD:Township": makeSkill("melvorD:Township", "Township", 34, 0) } },
+      { ...one, shopCatalog: [] },
+      { ...one, shopCatalog: [{ ...shop, gpCost: 0 }] },
+      { ...one, shopCatalog: [{ ...shop, requiresTownshipBuildings: 2 }] },
+      { ...one, shopCatalog: [{ ...shop, requiresTownshipTasks: 1 }], townshipTasksCompleted: 0 },
+      { ...one, shopCatalog: [{ ...shop, requiresTownshipTasks: NaN }] },
+      { ...one, shopCatalog: [{ ...shop, buyLimit: NaN }] },
+      { ...one, shopCatalog: [{ ...shop, itemCosts: [{ itemId: "test:Token", quantity: 1 }] }] },
+      { ...one, shopPurchasedIds: [shop.id] },
+    ]) {
+      expect(project(variant).hours).toBeUndefined();
+      expect(project(variant).purchasedPetIds).toBeUndefined();
+    }
+    expect(project({ ...one, pets: { [marcy.id]: { ...marcy, unlocked: true } } }).purchasedPetIds).toBeUndefined();
+  });
+
+  it("keeps an actionable purchase without claiming a complete joint route when other work is unresolved", () => {
+    const base = catSnapshot();
+    const id = "melvorF:Marcy";
+    const pet = base.pets[id]!;
+    const snap = { ...base, pets: { [id]: pet }, shopCatalog: [base.shopCatalog![0]!],
+      items: { "test:Unknown": makeItem("test:Unknown") } };
+    const result = projectCollection(snap, indexCurrentMethods(snap, []),
+      { remainingGp: 1_000_000 }, { items: 1, monsters: 0, pets: 1 });
+    expect(result.items.blocker).toContain("test:Unknown");
+    expect(result.pets.next?.upfrontGp).toBe(1_000_000);
+    expect(result.pets.purchasedPetIds).toBeUndefined();
+
+    const b = { id: "melvorF:B", name: "B", acquiredBy: "Township",
+      unlocked: false, sourceKind: "townshipTick" as const };
+    const withRoll = { ...base, pets: { [id]: pet, [b.id]: b }, shopCatalog: [base.shopCatalog![0]!] };
+    const unresolved = projectCollection(withRoll, indexCurrentMethods(withRoll, []),
+      { remainingGp: 1_000_000 }, { items: 0, monsters: 0, pets: 2 });
+    expect(unresolved.pets.blocker).toContain("B");
+    expect(unresolved.pets.next?.upfrontGp).toBe(1_000_000);
+    expect(unresolved.pets.purchasedPetIds).toBeUndefined();
+  });
+
+  it("prices B from the saved first tick without adding the concurrent Township level tick", () => {
+    const b = { id: "melvorF:B", name: "B", unlocked: false, acquiredBy: "Township",
+      sourceKind: "townshipTick" as const };
+    const base = catSnapshot();
+    const snap = { ...base, pets: { [b.id]: b },
+      townshipSavedClock: { active: true, created: true, ticksLeft: 2, maxTicks: 72_000 } };
+    const methods = indexCurrentMethods(snap, []);
+    const needed = { items: 0, monsters: 0, pets: 1 };
+    const firstTick = 2 / 72_000;
+    const projected = projectCollection(snap, methods, { skillsWallHours: firstTick }, needed);
+    expect(projected.pets.hours).toBe(0);
+    expect(projected.pets.wallHours).toBe(119 + firstTick);
+    expect(projected.overlapBlocker).toBeUndefined();
+    expect(projected.pets.next?.action).toBe("Wait for Township updates");
+    for (const progress of [
+      { skillsHours: 1 }, { masteryHours: 1 }, { skillsWallHours: 1 },
+      { monsterKills: { "melvorD:Golbin": 1 } }, { dungeonClears: { "test:Dungeon": 1 } },
+    ]) {
+      const concurrent = projectCollection(snap, methods, progress, needed);
+      expect(concurrent.pets.wallHours).toBe(119 + firstTick);
+      expect(concurrent.overlapBlocker).toContain("joint timing");
+    }
+    for (const clock of [
+      undefined,
+      { active: false, created: true, ticksLeft: 2, maxTicks: 72_000 },
+      { active: true, created: false, ticksLeft: 2, maxTicks: 72_000 },
+      { active: true, created: true, ticksLeft: 0, maxTicks: 72_000 },
+      { active: true, created: true, ticksLeft: 72_001, maxTicks: 72_000 },
+      { active: true, created: true, ticksLeft: 2, maxTicks: 71_999 },
+    ]) {
+      const invalid = { ...snap, townshipSavedClock: clock };
+      const blocked = projectCollection(invalid, methods, {}, needed);
+      expect(blocked.pets.wallHours).toBeUndefined();
+      expect(blocked.pets.blocker).toContain("active Township timer");
+    }
+  });
+
+  it("credits a scheduled Village Golbin at the threshold despite unknown Raid progress", () => {
+    const id = "melvorD:Golbin";
+    const pet = "melvorD:GoldenGolbin";
+    const base = makeSnapshot({});
+    const snap = { ...base, monsters: { [id]: { ...base.monsters[id]!, killCount: 42_068 } },
+      pets: { [pet]: { id: pet, name: "Golden Golbin", unlocked: false, acquiredBy: "Golbin",
+        sourceKind: "monster" as const, sourceId: id, weight: 42_069 } } };
+    const fight = method("fight Golbin", { hours: 0.25, sourceKind: "monster", sourceId: id,
+      requiredEquipmentIds: [] });
+    const methods = indexCurrentMethods(snap, [fight]);
+    const needed = { items: 0, monsters: 0, pets: 1 };
+    const one = projectCollection(snap, methods, {}, needed);
+    expect(one.pets.hours).toBe(0.25);
+    expect(one.pets.next?.quantity).toBe(1);
+    const credited = projectCollection(snap, methods, { monsterKills: { [id]: 1 } }, needed);
+    expect(credited.pets.hours).toBe(0);
+    expect(credited.pets.next).toBeUndefined();
+    const tooEarly = { ...snap, monsters: { [id]: { ...snap.monsters[id]!, killCount: 42_067 } } };
+    expect(projectCollection(tooEarly, methods, {}, needed).pets.blocker).toContain("unresolved");
+    const noFight = projectCollection(snap, indexCurrentMethods(snap, []), {}, needed);
+    expect(noFight.pets.blocker).toContain("idle-safe");
+  });
+
+  it("shares collection GP with gear while retaining fixed-pet and item objectives", () => {
+    const base = catSnapshot();
+    const marcy = base.pets["melvorF:Marcy"]!;
+    const boss = "melvorD:Golbin";
+    const dungeon = "test:Dungeon";
+    const fixed = "test:FixedPet";
+    const item = "test:Gear";
+    const snap = { ...base,
+      items: { [item]: makeItem(item) },
+      monsters: { [boss]: { ...base.monsters[boss]!, killCount: 0 } },
+      dungeons: { [dungeon]: { id: dungeon, name: dungeon, completions: 0,
+        monsterIds: [boss], fixedPetClears: true, isGatekeeper: false } },
+      pets: { [marcy.id]: marcy, [fixed]: { id: fixed, name: fixed, unlocked: false,
+        acquiredBy: "Dungeon", sourceKind: "dungeon" as const, sourceId: dungeon, weight: 1 } },
+      shopCatalog: [base.shopCatalog![0]!],
+    };
+    const clear = method("clear", { hours: 0.5, sourceKind: "dungeon", sourceId: dungeon, requiredEquipmentIds: [] });
+    const buy = method("buy gear", { sourceKind: "shop", sourceId: item, gpCost: 10,
+      outputs: { [item]: 1 }, guaranteedOutputs: { [item]: 1 } });
+    const methods = indexCurrentMethods(snap, [clear, buy]);
+    const needed = { items: 1, monsters: 1, pets: 2 };
+    const funded = projectCollection(snap, methods, { remainingGp: 1_000_010 }, needed);
+    expect(funded.items.hours).toBe(0);
+    expect(funded.monsters.hours).toBe(0);
+    expect(funded.pets.hours).toBe(0.5);
+    expect(funded.pets.purchasedPetIds).toEqual([marcy.id]);
+    expect(funded.pets.next?.action).toBe("clear");
+    const short = projectCollection(snap, methods, { remainingGp: 1_000_009 }, needed);
+    expect(short.items.hours).toBe(0);
+    expect(short.pets.hours).toBeUndefined();
+    expect(short.pets.purchasedPetIds).toBeUndefined();
+  });
+
+  it("settles an explicitly guaranteed available chest without an encounter", () => {
+    const chest = "test:Chest";
+    const reward = "test:Reward";
+    const snap = makeSnapshot({
+      [chest]: makeItem(chest, [], 1, true),
+      [reward]: makeItem(reward, [{ kind: "chest", sourceId: chest, sourceName: "Open", probability: 1, quantity: 1 }]),
+    }, { lockedItemIds: [] });
+    const open = method("open", { sourceKind: "chest", sourceId: chest,
+      inputs: { [chest]: 1 }, outputs: { [reward]: 1 }, guaranteedOutputs: { [reward]: 1 } });
+    const fight = method("unnecessary fight", { sourceKind: "monster", sourceId: "melvorD:Golbin",
+      hours: 1, requiredEquipmentIds: [], outputs: { [reward]: 1 }, guaranteedOutputs: { [reward]: 1 } });
+    const result = projectCollection(snap, indexCurrentMethods(snap, [open, fight]),
+      { remainingStock: { [chest]: 1 }, remainingGp: 0 }, { items: 1, monsters: 0, pets: 0 });
+    expect(result.items.hours).toBe(0);
+    expect(result.items.next?.action).toBe("open");
+    expect(result.monsters.hours).toBe(0);
+    expect(result.items.next?.action).not.toBe("unnecessary fight");
+  });
+
+  it("does not open locked, spent or expected chests, or infer a guaranteed stack", () => {
+    const chest = "test:Chest";
+    const reward = "test:Reward";
+    const snap = makeSnapshot({
+      [chest]: makeItem(chest, [], 1, true),
+      [reward]: makeItem(reward, [{ kind: "chest", sourceId: chest, sourceName: "Open", probability: 1, quantity: 1 }]),
+    }, { lockedItemIds: [chest] });
+    const open = method("open", { sourceKind: "chest", sourceId: chest, inputs: { [chest]: 1 },
+      outputs: { [reward]: 1 }, guaranteedOutputs: { [reward]: 1 } });
+    const indexed = indexCurrentMethods(snap, [open]);
+    const locked = projectCollection(snap, indexed, { remainingStock: { [chest]: 1 }, remainingGp: 0 },
+      { items: 1, monsters: 0, pets: 0 });
+    expect(locked.items.hours).toBeUndefined();
+    expect(locked.items.next?.action).toContain("Unlock");
+    const spent = projectCollection(snap, indexed, { remainingStock: {}, remainingGp: 0 },
+      { items: 1, monsters: 0, pets: 0 });
+    expect(spent.items.hours).toBeUndefined();
+    expect(spent.items.next).toBeUndefined();
+    snap.lockedItemIds = [];
+    const averageOnly = indexCurrentMethods(snap, [{ ...open, guaranteedOutputs: undefined }]);
+    expect(projectCollection(snap, averageOnly, { remainingStock: { [chest]: 1 }, remainingGp: 0 },
+      { items: 1, monsters: 0, pets: 0 }).items.hours).toBeUndefined();
+  });
+
+  it("never turns tiny joint weighted outcomes into guaranteed discoveries", () => {
+    const chest = "test:Chest";
+    for (let missing = 0; missing <= 2; missing++) {
+      for (let opens = 0; opens <= 2; opens++) {
+        const snap = makeSnapshot({
+          [chest]: makeItem(chest, [], opens, true),
+          ...Object.fromEntries(["A", "B"].map((id, index) => {
+            const item = `test:${id}`;
+            return [item, makeItem(item, [{ kind: "chest", sourceId: chest, sourceName: "Open",
+              probability: 1 / 3, quantity: 1 }], 0, index >= missing)];
+          })),
+        });
+        // Enumerate all three outcomes, including the irrelevant result.
+        const outcomes = Array.from({ length: 3 ** opens }, (_, n) => {
+          const hits = new Set<number>();
+          for (let i = 0; i < opens; i++) { hits.add(n % 3); n = Math.floor(n / 3); }
+          return Array.from({ length: missing }, (_, i) => hits.has(i)).every(Boolean);
+        });
+        expect(outcomes.every(Boolean)).toBe(missing === 0);
+        const projected = projectCollection(snap, indexCurrentMethods(snap, []),
+          { remainingStock: { [chest]: opens }, remainingGp: 0 }, { items: missing, monsters: 0, pets: 0 });
+        expect(projected.items.hours === 0).toBe(outcomes.every(Boolean));
+        if (missing && opens) expect(projected.items.next?.action.toLowerCase()).toContain("inspect");
+      }
+    }
+  });
+
+  it("prices a fixed-roster dungeon once for its missing waves and counted monster pet", () => {
+    const a = "test:A";
+    const b = "test:B";
+    const dungeon = "test:Dungeon";
+    const pet = "test:Pet";
+    const base = makeSnapshot({});
+    const monster = base.monsters["melvorD:Golbin"]!;
+    const clear = method("clear", { hours: 0.5, sourceKind: "dungeon", sourceId: dungeon,
+      requiredEquipmentIds: [] });
+    // Exhaust all missing-log masks and 0..2 previously scheduled complete
+    // runs. The roster [A,A,B] is deterministic, so enumerate its wave kills.
+    for (let mask = 0; mask < 4; mask++) for (let previous = 0; previous <= 2; previous++) {
+      const snap = makeSnapshot({}, {
+        monsters: {
+          [a]: { ...monster, id: a, name: a, killCount: mask & 1 ? 0 : 2 },
+          [b]: { ...monster, id: b, name: b, killCount: mask & 2 ? 0 : 1 },
+        },
+        dungeons: { [dungeon]: { id: dungeon, name: dungeon, completions: 0,
+          monsterIds: [a, a, b], fixedPetClears: false, isGatekeeper: false } },
+        pets: { [pet]: { id: pet, name: pet, unlocked: false, acquiredBy: "Monster",
+          sourceKind: "monster", sourceId: a, weight: 2 } },
+      });
+      const prior = { [a]: previous * 2, [b]: previous };
+      const needsLog = Boolean(mask && previous === 0);
+      const needsPet = snap.monsters[a]!.killCount + prior[a]! < 2;
+      // The clear can advance the pet when the log requires it. Otherwise the
+      // unsupported solo pet encounter stays blocked rather than inventing one.
+      const result = projectCollection(snap, indexCurrentMethods(snap, [clear]),
+        { monsterKills: prior, dungeonClears: { [dungeon]: previous }, remainingGp: 0 },
+        { items: 0, monsters: Number(Boolean(mask & 1)) + Number(Boolean(mask & 2)), pets: 1 });
+      expect(result.monsters.hours).toBe(needsLog ? 0.5 : 0);
+      expect(result.pets.hours).toBe(needsPet && !needsLog ? undefined : 0);
+      if (needsLog) expect(result.monsters.next).toMatchObject({ action: "clear", quantity: 1 });
+    }
+  });
+
+  it("retains dungeon encounter and unknown-drop blockers for unsupported routes", () => {
+    const boss = "test:Boss";
+    const dungeon = "test:Dungeon";
+    const reward = "test:Random";
+    const base = makeSnapshot({});
+    const snap = makeSnapshot({ [reward]: makeItem(reward, [
+      { kind: "dungeon", sourceId: dungeon, sourceName: "Dungeon", probability: 0.5, quantity: 1 },
+    ]) }, {
+      monsters: { [boss]: { ...base.monsters["melvorD:Golbin"]!, id: boss, name: boss, killCount: 0 } },
+      dungeons: { [dungeon]: { id: dungeon, name: dungeon, completions: 0,
+        monsterIds: [boss], fixedPetClears: false, isGatekeeper: false } },
+    });
+    const clear = method("clear", { hours: 0.5, sourceKind: "dungeon", sourceId: dungeon,
+      requiredEquipmentIds: [] });
+    const needed = { items: 1, monsters: 1, pets: 0 };
+    const projected = projectCollection(snap, indexCurrentMethods(snap, [clear]), {}, needed);
+    expect(projected.monsters.hours).toBe(0.5);
+    expect(projected.items.hours).toBeUndefined();
+    expect(projected.items.blocker).toContain("shared rolls");
+    for (const invalid of [
+      { ...clear, idleSafe: false },
+      { ...clear, progressionBlocker: "unknown gate" },
+      { ...clear, inputs: { "test:Food": 1 } },
+    ]) {
+      const blocked = projectCollection(snap, indexCurrentMethods(snap, [invalid]), {}, needed);
+      expect(blocked.monsters.hours).toBeUndefined();
+      expect(blocked.monsters.blocker).toContain("idle-safe");
+      expect(blocked.items.hours).toBeUndefined();
+    }
+    const incomplete = { ...snap, dungeons: { [dungeon]: { ...snap.dungeons[dungeon]!,
+      monsterIds: [boss, "test:MissingWave"] } } };
+    expect(projectCollection(incomplete, indexCurrentMethods(incomplete, [clear]), {}, needed)
+      .monsters.hours).toBeUndefined();
+    for (const id of ["melvorF:Into_the_Mist", "melvorF:Impending_Darkness", "melvorTotH:Lair_of_the_Spider_Queen"]) {
+      const variable = { ...snap, dungeons: { [id]: { ...snap.dungeons[dungeon]!, id } } };
+      const variableClear = { ...clear, sourceId: id };
+      expect(projectCollection(variable, indexCurrentMethods(variable, [variableClear]), {}, needed)
+        .monsters.hours).toBeUndefined();
+      const pet = "test:FixedPet";
+      const withPet = { ...variable,
+        dungeons: { [id]: { ...variable.dungeons[id]!, fixedPetClears: true } },
+        pets: { [pet]: { id: pet, name: pet, unlocked: false, acquiredBy: "Dungeon",
+          sourceKind: "dungeon" as const, sourceId: id, weight: 1 } } };
+      const blockedPet = projectCollection(withPet, indexCurrentMethods(withPet, [variableClear]), {},
+        { ...needed, pets: 1 });
+      expect(blockedPet.pets.hours).toBeUndefined();
+      expect(blockedPet.monsters.hours).toBeUndefined();
+      const guaranteed = { ...variableClear, outputs: { [reward]: 1 }, guaranteedOutputs: { [reward]: 1 } };
+      expect(projectCollection(variable, indexCurrentMethods(variable, [guaranteed]), {}, needed)
+        .items.hours).toBeUndefined();
+    }
+  });
+
+  it("prefers a faster solo encounter when it is available", () => {
+    const boss = "test:Boss";
+    const dungeon = "test:Dungeon";
+    const base = makeSnapshot({});
+    const snap = makeSnapshot({}, {
+      monsters: { [boss]: { ...base.monsters["melvorD:Golbin"]!, id: boss, name: boss, killCount: 0 } },
+      dungeons: { [dungeon]: { id: dungeon, name: dungeon, completions: 0,
+        monsterIds: [boss], fixedPetClears: false, isGatekeeper: false } },
+    });
+    const solo = method("solo", { hours: 0.2, sourceKind: "monster", sourceId: boss, requiredEquipmentIds: [] });
+    const clear = method("clear", { hours: 0.5, sourceKind: "dungeon", sourceId: dungeon, requiredEquipmentIds: [] });
+    const projected = projectCollection(snap, indexCurrentMethods(snap, [solo, clear]), {},
+      { items: 0, monsters: 1, pets: 0 });
+    expect(projected.monsters.hours).toBe(0.2);
+    expect(projected.monsters.next?.action).toBe("solo");
+  });
+
+  it("credits a forced shared clear before choosing a cheaper competing dungeon", () => {
+    const a = "test:A";
+    const b = "test:B";
+    const small = "test:SmallDungeon";
+    const shared = "test:SharedDungeon";
+    const monster = makeSnapshot({}).monsters["melvorD:Golbin"]!;
+    const smallClear = method("small", { hours: 0.1, sourceKind: "dungeon", sourceId: small,
+      requiredEquipmentIds: [] });
+    const sharedClear = method("shared", { hours: 0.5, sourceKind: "dungeon", sourceId: shared,
+      requiredEquipmentIds: [] });
+    for (const order of [[a, b], [b, a]]) {
+      const snap = makeSnapshot({}, {
+        monsters: Object.fromEntries(order.map((id) => [id, { ...monster, id, name: id, killCount: 0 }])),
+        dungeons: {
+          [small]: { id: small, name: small, completions: 0, monsterIds: [a], isGatekeeper: false },
+          [shared]: { id: shared, name: shared, completions: 0, monsterIds: [a, a, b], isGatekeeper: false },
+        },
+      });
+      const needed = { items: 0, monsters: 2, pets: 0 };
+      const result = projectCollection(snap, indexCurrentMethods(snap, [smallClear, sharedClear]), {}, needed);
+      expect(result.monsters.hours).toBe(0.5);
+      expect(result.monsters.next).toMatchObject({ action: "shared", quantity: 1 });
+      const unsafe = { ...sharedClear, idleSafe: false };
+      const blocked = projectCollection(snap, indexCurrentMethods(snap, [smallClear, unsafe]), {}, needed);
+      expect(blocked.monsters.hours).toBeUndefined();
+      expect(blocked.monsters.blocker).toContain("idle-safe");
+      const alreadyKilled = { ...snap, monsters: { ...snap.monsters, [b]: { ...snap.monsters[b]!, killCount: 1 } } };
+      const onlyA = projectCollection(alreadyKilled, indexCurrentMethods(alreadyKilled, [smallClear, sharedClear]), {},
+        { ...needed, monsters: 1 });
+      expect(onlyA.monsters.hours).toBe(0.1);
+      expect(onlyA.monsters.next?.action).toBe("small");
+    }
+  });
+
+  it("shares repeated dungeon waves with monster logs and fixed pets", () => {
+    const boss = "melvorD:Golbin";
+    const dungeon = "test:Dungeon";
+    const pet = "test:Pet";
+    const snap = makeSnapshot({}, {
+      monsters: { [boss]: { ...makeSnapshot({}).monsters[boss]!, killCount: 0 } },
+      dungeons: { [dungeon]: { id: dungeon, name: dungeon, completions: 1,
+        monsterIds: [boss, boss], fixedPetClears: true, isGatekeeper: false } },
+      pets: { [pet]: { id: pet, name: pet, unlocked: false, acquiredBy: "Dungeon",
+        sourceKind: "dungeon", sourceId: dungeon, weight: 3 } },
+    });
+    const clear = method("clear", { hours: 0.5, sourceKind: "dungeon", sourceId: dungeon, requiredEquipmentIds: [] });
+    const projected = projectCollection(snap, indexCurrentMethods(snap, [clear]),
+      { remainingStock: {}, remainingGp: 0 }, { items: 0, monsters: 1, pets: 1 });
+    expect(projected.pets.hours).toBe(1);
+    expect(projected.monsters.hours).toBe(0);
+    expect(projected.pets.next?.quantity).toBe(2);
+  });
+
+  it("credits one log fight toward a counted pet and respects saved and scheduled kills", () => {
+    const boss = "melvorD:Golbin";
+    const pet = "test:Pet";
+    const snap = makeSnapshot({}, {
+      monsters: { [boss]: { ...makeSnapshot({}).monsters[boss]!, killCount: 0 } },
+      pets: { [pet]: { id: pet, name: pet, unlocked: false, acquiredBy: "Monster",
+        sourceKind: "monster", sourceId: boss, weight: 3 } },
+    });
+    const fight = method("fight", { hours: 0.25, sourceKind: "monster", sourceId: boss, requiredEquipmentIds: [] });
+    const indexed = indexCurrentMethods(snap, [fight]);
+    const projected = projectCollection(snap, indexed, { remainingStock: {}, remainingGp: 0 },
+      { items: 0, monsters: 1, pets: 1 });
+    expect(projected.monsters.hours).toBe(0.25);
+    expect(projected.pets.hours).toBe(0.5);
+    const scheduled = projectCollection(snap, indexed,
+      { remainingStock: {}, remainingGp: 0, monsterKills: { [boss]: 3 } },
+      { items: 0, monsters: 1, pets: 1 });
+    expect(scheduled.monsters.hours).toBe(0);
+    expect(scheduled.pets.hours).toBe(0);
+  });
+
+  it("does not charge a separate Chicken fight before a required Coop clear, in either log order", () => {
+    const dungeon = "melvorD:Chicken_Coop";
+    const chicken = "melvorD:Chicken";
+    const chick = "melvorD:Chick";
+    const boss = "melvorD:MummaChicken";
+    const chest = "melvorD:Egg_Chest";
+    const monster = makeSnapshot({}).monsters["melvorD:Golbin"]!;
+    const solo = method("solo", { sourceKind: "monster", sourceId: chicken, requiredEquipmentIds: [], hours: 0.1 });
+    const clear = method("coop", { sourceKind: "dungeon", sourceId: dungeon, requiredEquipmentIds: [], hours: 0.5,
+      outputs: { [chest]: 1.25 } });
+    for (const order of [[chicken, chick, boss], [boss, chick, chicken]]) {
+      const snap = makeSnapshot({
+        [chest]: makeItem(chest, [{ kind: "dungeon", sourceId: dungeon, sourceName: "Dungeon: Chicken Coop",
+          probability: 1, quantity: 1 }]),
+      }, {
+        monsters: Object.fromEntries(order.map((id) => [id, { ...monster, id, name: id, killCount: 0 }])),
+        dungeons: { [dungeon]: { id: dungeon, name: "Chicken Coop", completions: 0,
+          monsterIds: [chicken, chicken, chicken, chicken, chick, boss], rewardChestId: chest, isGatekeeper: false } },
+      });
+      const result = projectCollection(snap, indexCurrentMethods(snap, [solo, clear]), {},
+        { items: 1, monsters: 3, pets: 0 });
+      expect(result.monsters.hours).toBe(0.5);
+      expect(result.monsters.next).toMatchObject({ action: "coop", quantity: 1 });
+      expect(result.monsters.next?.setup.join(" ")).toContain(chest);
+      expect(result.items.hours).toBeUndefined();
+      expect(result.items.blocker).toContain("bank space");
+    }
+  });
+
+  it("credits a joint Volcanic Cave clear only when all competing stacks fit", () => {
+    const dungeon = "melvorD:Volcanic_Cave";
+    const boss = "melvorD:Golbin";
+    const chest = "melvorD:Elite_Chest";
+    const cape = "melvorD:Fire_Cape";
+    const book = "melvorD:Futures_Prophecy";
+    const reward = { kind: "dungeon" as const, sourceId: dungeon, sourceName: "Dungeon: Volcanic Cave", probability: 1, quantity: 1 };
+    const base = makeSnapshot({ [chest]: makeItem(chest, [reward]), [cape]: makeItem(cape, [reward]) }, {
+      monsters: { [boss]: { ...makeSnapshot({}).monsters[boss]!, killCount: 0 } },
+      dungeons: { [dungeon]: { id: dungeon, name: "Volcanic Cave", completions: 0, monsterIds: [boss],
+        rewardChestId: chest, oneTimeRewardId: book, isGatekeeper: false } },
+    });
+    const clear = method("cave", { sourceKind: "dungeon", sourceId: dungeon, requiredEquipmentIds: [], hours: 0.5 });
+    const project = (snapshot: CompletionSnapshot, progress = {}) =>
+      projectCollection(snapshot, indexCurrentMethods(snapshot, [clear]), progress, { items: 2, monsters: 1, pets: 0 });
+    const fit = project({ ...base, bankFreeSlotsLowerBound: 5 });
+    expect(fit.items.hours).toBe(0.5);
+    expect(fit.monsters.hours).toBe(0);
+    expect(fit.items.next?.action).toBe("cave");
+    for (const slots of [undefined, 4, -1, 5.5]) {
+      const blocked = project({ ...base, bankFreeSlotsLowerBound: slots });
+      expect(blocked.items.hours).toBeUndefined();
+      expect(blocked.items.blocker).toContain("bank space");
+      expect(blocked.monsters.hours).toBe(0.5);
+    }
+    const alreadyCleared = { ...base, bankFreeSlotsLowerBound: 4,
+      dungeons: { [dungeon]: { ...base.dungeons[dungeon]!, completions: 1 } } };
+    expect(project(alreadyCleared).items.hours).toBe(0.5);
+    expect(project(alreadyCleared, { skillsHours: 1 }).items.hours).toBeUndefined();
+    expect(project(alreadyCleared, { remainingGp: base.gp - 1 }).items.hours).toBeUndefined();
+    expect(project(alreadyCleared, { dungeonClears: { [dungeon]: 1 } }).items.hours).toBeUndefined();
+    expect(project(alreadyCleared, { remainingStock: { "melvorAoD:Unknown_Stack": 1 } }).items.hours).toBeUndefined();
+    const competingOutput = { ...clear, guaranteedOutputs: { "test:Extra": 1 } };
+    expect(projectCollection(alreadyCleared, indexCurrentMethods(alreadyCleared, [competingOutput]), {},
+      { items: 2, monsters: 1, pets: 0 }).items.hours).toBeUndefined();
+    const unverifiedExpansion = { ...alreadyCleared, hasExpansionsActive: true };
+    expect(project(unverifiedExpansion).items.hours).toBeUndefined();
+
+    const withStack = { ...alreadyCleared, bankFreeSlotsLowerBound: 3,
+      items: { ...base.items, [cape]: makeItem(cape, [reward], 1, true) } };
+    const stacked = projectCollection(withStack, indexCurrentMethods(withStack, [clear]), {},
+      { items: 1, monsters: 1, pets: 0 });
+    expect(stacked.items.hours).toBe(0.5);
+    const moved = { ...clear, requiredEquipmentIds: [cape] };
+    const movedResult = projectCollection(withStack, indexCurrentMethods(withStack, [moved]),
+      { remainingStock: { [cape]: 1 } }, { items: 1, monsters: 1, pets: 0 });
+    expect(movedResult.items.hours).toBeUndefined();
+  });
+
+  it("does not reuse a reserved reward slot for a different dungeon", () => {
+    const coop = "melvorD:Chicken_Coop";
+    const den = "melvorF:Dragons_Den";
+    const egg = "melvorD:Egg_Chest";
+    const elder = "melvorF:Elder_Chest";
+    const boss = "melvorD:Golbin";
+    const snap = makeSnapshot({
+      [egg]: makeItem(egg, [{ kind: "dungeon", sourceId: coop, sourceName: "Dungeon: Chicken Coop", probability: 1, quantity: 1 }]),
+      [elder]: makeItem(elder, [{ kind: "dungeon", sourceId: den, sourceName: "Dungeon: Dragons Den", probability: 1, quantity: 1 }]),
+    }, { bankFreeSlotsLowerBound: 4, dungeons: {
+      [coop]: { id: coop, name: "Chicken Coop", completions: 1, monsterIds: [boss],
+        rewardChestId: egg, isGatekeeper: false },
+      [den]: { id: den, name: "Dragons Den", completions: 1, monsterIds: [boss],
+        rewardChestId: elder, isGatekeeper: false },
+    } });
+    const clears = [method("coop", { sourceKind: "dungeon", sourceId: coop, requiredEquipmentIds: [], hours: 0.5 }),
+      method("den", { sourceKind: "dungeon", sourceId: den, requiredEquipmentIds: [], hours: 0.5 })];
+    const methods = indexCurrentMethods(snap, clears);
+    expect(projectCollection(snap, methods, {}, { items: 2, monsters: 0, pets: 0 }).items.hours).toBe(1);
+    const short = { ...snap, bankFreeSlotsLowerBound: 3 };
+    expect(projectCollection(short, methods, {}, { items: 2, monsters: 0, pets: 0 }).items.hours).toBeUndefined();
+  });
+
+  it("shares a fixed-pet clear once and reserves repeated rare stacks across clears", () => {
+    const dungeon = "melvorD:Chicken_Coop";
+    const boss = "melvorD:Golbin";
+    const chest = "melvorD:Egg_Chest";
+    const pet = "test:Fixed";
+    const reward = { kind: "dungeon" as const, sourceId: dungeon, sourceName: "Dungeon: Chicken Coop", probability: 1, quantity: 1 };
+    const snap = makeSnapshot({ [chest]: makeItem(chest, [reward]) }, {
+      bankFreeSlotsLowerBound: 3,
+      monsters: { [boss]: { ...makeSnapshot({}).monsters[boss]!, killCount: 0 } },
+      dungeons: { [dungeon]: { id: dungeon, name: "Chicken Coop", completions: 0, monsterIds: [boss],
+        rewardChestId: chest, fixedPetClears: true, isGatekeeper: false } },
+      pets: { [pet]: { id: pet, name: pet, unlocked: false, acquiredBy: "Dungeon",
+        sourceKind: "dungeon", sourceId: dungeon, weight: 2 } },
+    });
+    const clear = method("coop", { sourceKind: "dungeon", sourceId: dungeon, requiredEquipmentIds: [], hours: 0.5 });
+    const result = projectCollection(snap, indexCurrentMethods(snap, [clear]), {}, { items: 1, monsters: 1, pets: 1 });
+    expect(result.pets.hours).toBe(1);
+    expect(result.items.hours).toBe(0);
+    expect(result.monsters.hours).toBe(0);
+    expect(result.pets.next?.quantity).toBe(2);
+  });
+
+  it("groups direct clear rewards in one conditional action without promising stock or chest contents", () => {
+    const id = "melvorD:Volcanic_Cave";
+    const chest = "melvorD:Elite_Chest";
+    const cape = "melvorD:Fire_Cape";
+    const book = "melvorD:Futures_Prophecy";
+    const loot = "test:Loot";
+    const reward = { kind: "dungeon" as const, sourceId: id, sourceName: "Dungeon: Volcanic Cave", probability: 1, quantity: 1 };
+    const snap = makeSnapshot({
+      [chest]: makeItem(chest, [reward]), [cape]: makeItem(cape, [reward]),
+      [book]: makeItem(book, [{ ...reward, sourceName: "Dungeon First Clear: Volcanic Cave" }]),
+      [loot]: makeItem(loot, [{ kind: "chest", sourceId: chest, sourceName: "Open", probability: 0.2, quantity: 1 }]),
+    }, { dungeons: { [id]: { id, name: "Volcanic Cave", monsterIds: ["melvorD:Golbin"], completions: 1,
+      rewardChestId: chest, oneTimeRewardId: book, isGatekeeper: false } } });
+    const clear = method("cave", { sourceKind: "dungeon", sourceId: id, requiredEquipmentIds: [], hours: 0.5,
+      outputs: { [chest]: 1.25, [cape]: 1.25 } });
+    const needed = { items: 4, monsters: 0, pets: 0 };
+    const run = () => projectCollection(snap, indexCurrentMethods(snap, [clear]), {}, needed).items;
+    const result = run();
+    expect(result.hours).toBeUndefined();
+    expect(result.next).toMatchObject({ action: "cave", quantity: 1 });
+    expect(result.next?.setup.join(" ")).toContain("free bank slots");
+    expect(result.next?.stop).toContain(chest);
+    expect(result.next?.stop).toContain(cape);
+    expect(result.next?.stop).not.toContain(book);
+    expect(result.next?.stop).not.toContain(loot);
+    for (const invalid of [{ ...clear, idleSafe: false }, { ...clear, progressionBlocker: "gate" },
+      { ...clear, inputs: { "test:Food": 1 } }]) {
+      expect(projectCollection(snap, indexCurrentMethods(snap, [invalid]), {}, needed).items.next).toBeUndefined();
+    }
+    snap.hasExpansionsActive = true;
+    expect(run().next).toBeUndefined();
+    snap.expansion = { entitledNamespaces: ["melvorAoD"], acquiredItemIds: ["melvorAoD:Ring_of_Deception"],
+      activeEquipmentIds: [], discoveredPoiIds: [], activePoiIds: [], awardedMapBonusIds: [],
+      unavailableActiveEffects: [], unavailableBaselineEvidence: [], unavailableDetours: [] };
+    expect(run().next).toBeUndefined();
+  });
+
+  it("uses the funded preset that actually guarantees the shared chest rather than the fastest fight", () => {
+    const id = "test:Dungeon";
+    const boss = "melvorD:Golbin";
+    const chest = "test:Chest";
+    const loot = "test:Loot";
+    const snap = makeSnapshot({ [chest]: makeItem(chest), [loot]: makeItem(loot) }, {
+      lockedItemIds: [],
+      monsters: { [boss]: { ...makeSnapshot({}).monsters[boss]!, killCount: 0 } },
+      dungeons: { [id]: { id, name: id, monsterIds: [boss], completions: 0, isGatekeeper: false } },
+    });
+    const fast = method("fast", { sourceKind: "dungeon", sourceId: id, hours: 0.25, requiredEquipmentIds: [],
+      outputs: { [chest]: 1.2 } });
+    const assured = { ...fast, id: "assured", name: "assured", hours: 0.5, guaranteedOutputs: { [chest]: 1 } };
+    const open = method("open", { sourceKind: "chest", sourceId: chest, inputs: { [chest]: 1 },
+      outputs: { [loot]: 1 }, guaranteedOutputs: { [loot]: 1 } });
+    const result = projectCollection(snap, indexCurrentMethods(snap, [fast, assured, open]),
+      { remainingGp: 0 }, { items: 2, monsters: 1, pets: 0 });
+    expect(result.items.hours).toBe(0.5);
+    expect(result.items.next).toMatchObject({ action: "assured", quantity: 1 });
+    expect(result.monsters.hours).toBe(0);
+  });
+
+  it("shares a guaranteed dungeon chest with a wave log and a fixed-clear pet", () => {
+    const boss = "melvorD:Golbin";
+    const dungeon = "test:Dungeon";
+    const chest = "test:Chest";
+    const reward = "test:Reward";
+    const pet = "test:Pet";
+    const snap = makeSnapshot({
+      [chest]: makeItem(chest, [], 0, true),
+      [reward]: makeItem(reward, [{ kind: "chest", sourceId: chest, sourceName: "Open", probability: 1, quantity: 1 }]),
+    }, {
+      lockedItemIds: [],
+      monsters: { [boss]: { ...makeSnapshot({}).monsters[boss]!, killCount: 0 } },
+      dungeons: { [dungeon]: { id: dungeon, name: dungeon, completions: 0,
+        monsterIds: [boss], rewardChestId: chest, fixedPetClears: true, isGatekeeper: false } },
+      pets: { [pet]: { id: pet, name: pet, unlocked: false, acquiredBy: "Dungeon",
+        sourceKind: "dungeon", sourceId: dungeon, weight: 1 } },
+    });
+    const clear = method("clear", { hours: 0.5, sourceKind: "dungeon", sourceId: dungeon,
+      requiredEquipmentIds: [], outputs: { [chest]: 1 }, guaranteedOutputs: { [chest]: 1 } });
+    const open = method("open", { sourceKind: "chest", sourceId: chest, inputs: { [chest]: 1 },
+      outputs: { [reward]: 1 }, guaranteedOutputs: { [reward]: 1 } });
+    const projected = projectCollection(snap, indexCurrentMethods(snap, [clear, open]),
+      { remainingStock: {}, remainingGp: 0 }, { items: 1, monsters: 1, pets: 1 });
+    expect(projected.items.hours).toBe(0);
+    expect(projected.monsters.hours).toBe(0);
+    expect(projected.pets.hours).toBe(0.5);
+    expect(projected.pets.next?.action).toBe("clear");
+  });
+
+  it("rejects fractional encounter credits and fractional stock", () => {
+    const ingredient = "test:Token";
+    const reward = "test:Reward";
+    const snap = makeSnapshot({ [ingredient]: makeItem(ingredient, [], 2, true), [reward]: makeItem(reward) });
+    const buy = method("buy", { sourceKind: "shop", sourceId: reward, gpCost: 1,
+      inputs: { [ingredient]: 1 }, outputs: { [reward]: 1 }, guaranteedOutputs: { [reward]: 1 } });
+    const indexed = indexCurrentMethods(snap, [buy]);
+    const partial = projectCollection(snap, indexed, { remainingStock: { [ingredient]: 1.5 }, remainingGp: 1 },
+      { items: 1, monsters: 0, pets: 0 });
+    expect(partial.items.hours).toBeUndefined();
+    const random = projectCollection(snap, indexed,
+      { remainingStock: { [ingredient]: 2 }, remainingGp: 1, monsterKills: { "test:Boss": 1.5 } },
+      { items: 1, monsters: 0, pets: 0 });
+    expect(random.items.blocker).toContain("whole, guaranteed");
+  });
+
+  it("uses only explicit assured drops and refuses depleted combat equipment", () => {
+    const boss = "melvorD:Golbin";
+    const reward = "test:Reward";
+    const sword = "test:Sword";
+    const snap = makeSnapshot({
+      [reward]: makeItem(reward),
+      [sword]: { ...makeItem(sword, [], 1, true), type: "Equipment" },
+    }, { monsters: { [boss]: { ...makeSnapshot({}).monsters[boss]!, killCount: 0 } } });
+    const fight = method("fight", { hours: 0.25, sourceKind: "monster", sourceId: boss,
+      requiredEquipmentIds: [sword], outputs: { [reward]: 1 }, guaranteedOutputs: { [reward]: 1 } });
+    const indexed = indexCurrentMethods(snap, [fight]);
+    const projected = projectCollection(snap, indexed, { remainingStock: { [sword]: 1 }, remainingGp: 0 },
+      { items: 1, monsters: 1, pets: 0 });
+    expect(projected.items.hours).toBe(0.25);
+    expect(projected.monsters.hours).toBe(0);
+    const depleted = projectCollection(snap, indexed, { remainingStock: {}, remainingGp: 0 },
+      { items: 1, monsters: 1, pets: 0 });
+    expect(depleted.items.hours).toBeUndefined();
+    expect(depleted.monsters.hours).toBeUndefined();
+    const expectedOnly = indexCurrentMethods(snap, [{ ...fight, guaranteedOutputs: undefined }]);
+    expect(projectCollection(snap, expectedOnly, { remainingStock: { [sword]: 1 }, remainingGp: 0 },
+      { items: 1, monsters: 1, pets: 0 }).items.hours).toBeUndefined();
+  });
+
+  it("spends whole shared stock and GP once across funded purchases", () => {
+    const ingredient = "test:Token";
+    const a = "test:A";
+    const b = "test:B";
+    const snap = makeSnapshot({ [ingredient]: makeItem(ingredient, [], 1, true),
+      [a]: makeItem(a), [b]: makeItem(b) });
+    const buy = (id: string) => method(id, { sourceKind: "shop", sourceId: id,
+      inputs: { [ingredient]: 1 }, gpCost: 10, outputs: { [id]: 1 }, guaranteedOutputs: { [id]: 1 } });
+    const indexed = indexCurrentMethods(snap, [buy(a), buy(b)]);
+    const insufficient = projectCollection(snap, indexed, { remainingStock: { [ingredient]: 1 }, remainingGp: 20 },
+      { items: 2, monsters: 0, pets: 0 });
+    expect(insufficient.items.hours).toBeUndefined();
+    const funded = projectCollection(snap, indexed, { remainingStock: { [ingredient]: 2 }, remainingGp: 20 },
+      { items: 2, monsters: 0, pets: 0 });
+    expect(funded.items.hours).toBe(0);
+    expect(funded.items.next?.upfrontGp).toBe(10);
+  });
+});
+
 describe("items-sim", () => {
   const estimate = (snapshot: CompletionSnapshot, extra: Partial<Parameters<typeof estimateItemsAndEconomy>[0]> = {}) =>
     estimateItemsAndEconomy({
@@ -204,7 +915,29 @@ describe("items-sim", () => {
       ...extra,
     });
 
-  it("converts a monster container's expected opens to kills using drop chance, quantity and loot doubling", () => {
+  it("does not bypass an unavailable alternative basket through a static recursive source", () => {
+    const shafts = "melvorF:Arrow_Shafts";
+    const arrows = "test:Arrows";
+    const missing = "test:MissingLogs";
+    const snap = makeSnapshot({
+      [shafts]: makeItem(shafts, [{ kind: "skill", sourceId: "melvorD:Fletching",
+        sourceName: "Fletching: Shafts", probability: 1, quantity: 15 }], 0, true),
+      [arrows]: makeItem(arrows, [{ kind: "skill", sourceId: "melvorD:Fletching",
+        sourceName: "Fletching: Arrows", probability: 1, quantity: 15, inputs: [{ itemId: shafts, quantity: 15 }] }]),
+    });
+    snap.skills["melvorD:Fletching"]!.masteryActions = [{
+      id: shafts, name: "Shafts", productId: shafts, productQty: 15, levelReq: 1, masteryLevel: 1,
+      masteryXp: 0, baseIntervalMs: 2000, baseXp: 5, inputs: [],
+      alternativeCosts: [{ itemCosts: [{ itemId: missing, quantity: 1 }], quantityMultiplier: 1 }],
+    }];
+    const blocked = estimate(snap, { masteryRemainingBySkill: { "melvorD:Fletching": 10 } });
+    expect(blocked.blockers.some((blocker) => blocker.includes(arrows))).toBe(true);
+    snap.items[missing] = makeItem(missing, [], 1, true);
+    const funded = estimate(snap);
+    expect(funded.blockers.some((blocker) => blocker.includes(arrows))).toBe(false);
+  });
+
+  it("blocks an unproven monster container stack while retaining the separately discovered chest", () => {
     const chest = "test:Chest";
     const reward = "test:Reward";
     const snap = makeSnapshot({
@@ -218,9 +951,9 @@ describe("items-sim", () => {
     snap.monsters["melvorD:Golbin"]!.slayerAreaId = "test:Area";
     snap.globalModifiers.combatLootDoublingPct = 100;
     const result = estimate(snap);
-    // 20 opens / (0.1 * 2 * 2) = 50 kills; discovering the chest costs no extra hunt.
-    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBeCloseTo(50);
-    expect(result.slayerAreaKillsCredited["test:Area"]).toBeCloseTo(50);
+    expect(result.blockers.some((b) => b.includes(reward))).toBe(true);
+    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBeCloseTo(10);
+    expect(result.slayerAreaKillsCredited["test:Area"]).toBeCloseTo(10);
     expect(result.grindCredit.earnedXp.hitpoints).toBeGreaterThan(0);
   });
 
@@ -239,14 +972,14 @@ describe("items-sim", () => {
     expect(estimate(snap).grindCredit.killsByMonster["melvorD:Golbin"]).toBeUndefined();
   });
 
-  it("credits only the remaining Signet hunt after combat overlap", () => {
+  it("blocks Signet overlap when eligible attacks and ring equipment are unknown", () => {
     const snap = makeSnapshot({ "melvorD:Signet_Ring_Half_B": makeItem("melvorD:Signet_Ring_Half_B") });
     snap.monsters["melvorD:Golbin"]!.combatLevel = 200;
     const alone = estimate(snap);
     const overlapped = estimate(snap, { remainingMonstersHours: 1 });
-    expect(alone.grindCredit.killsByMonster["melvorD:Golbin"]).toBeCloseTo(2500);
-    expect(overlapped.grindCredit.killsByMonster["melvorD:Golbin"]).toBeGreaterThan(0);
-    expect(overlapped.grindCredit.killsByMonster["melvorD:Golbin"]).toBeLessThan(2500);
+    expect(alone.blockers.some((b) => b.includes("Signet_Ring_Half_B"))).toBe(true);
+    expect(overlapped.blockers).toEqual(alone.blockers);
+    expect(overlapped.grindCredit.killsByMonster["melvorD:Golbin"]).toBeUndefined();
   });
 
   it("records only the additional Slayer Coin farm task kills", () => {
@@ -292,6 +1025,73 @@ describe("items-sim", () => {
       .toBeCloseTo(result.grindCredit.killsByMonster["melvorD:Golbin"]!);
   });
 
+  it("prices missing dungeon chest rewards per clear including doubled stacks", () => {
+    const dungeon = "test:Dungeon";
+    const chest = "test:Chest";
+    const source = { kind: "chest" as const, sourceId: chest, sourceName: "Open: Chest", probability: 0.25, quantity: 1 };
+    const snap = makeSnapshot({
+      "test:A": makeItem("test:A", [source]),
+      "test:B": makeItem("test:B", [source]),
+    }, { dungeons: { [dungeon]: {
+      id: dungeon, name: dungeon, completions: 0, monsterIds: ["melvorD:Golbin"],
+      rewardChestId: chest, isGatekeeper: false,
+    } } });
+    const both = estimate(snap);
+    expect(both.dungeonClearsCredited[dungeon]).toBeCloseTo(6);
+    expect(both.randomCredits.dungeons.has(dungeon)).toBe(true);
+    snap.items["test:A"]!.discovered = true;
+    const one = estimate(snap);
+    expect(one.dungeonClearsCredited[dungeon]).toBeCloseTo(4);
+    snap.globalModifiers.combatLootDoublingPct = 100;
+    const doubled = estimate(snap);
+    expect(doubled.dungeonClearsCredited[dungeon]).toBeCloseTo(1 / (1 - 0.75 ** 2));
+    snap.items[chest] = makeItem(chest, [], 1, true);
+    const banked = estimate(snap);
+    expect(banked.dungeonClearsCredited[dungeon]).toBeCloseTo(0.75 / (1 - 0.75 ** 2));
+  });
+
+  it("uses a safe source rather than an unsafe monster alternative", () => {
+    const item = "test:Item";
+    const snap = makeSnapshot({
+      [item]: makeItem(item, [
+        { kind: "monster", sourceId: "test:MissingMonster", sourceName: "Monster", probability: 1, quantity: 1 },
+        { kind: "skill", sourceId: "melvorD:Smithing", sourceName: "Smithing", probability: 1, quantity: 1 },
+      ]),
+    });
+    const result = estimate(snap);
+    expect(result.blockers.some((b) => b.includes(item))).toBe(false);
+    expect(result.grindCredit.killsByMonster["test:MissingMonster"]).toBeUndefined();
+  });
+
+  it("does not rank modified Smithing costs directly or through dependent recipes", () => {
+    const bar = "test:Steel";
+    const product = "test:Product";
+    const steelSource = {
+      kind: "skill" as const, sourceId: "melvorD:Smithing", sourceName: "Smithing: Steel",
+      probability: 1, quantity: 1, inputs: [{ itemId: "melvorD:Coal_Ore", quantity: 2 }],
+    };
+    const snap = makeSnapshot({
+      [bar]: makeItem(bar, [steelSource]),
+      [product]: makeItem(product, [{
+        kind: "skill", sourceId: "melvorD:Fletching", sourceName: "Fletching: Product",
+        probability: 1, quantity: 1, inputs: [{ itemId: bar, quantity: 1 }],
+      }]),
+    });
+    snap.skills["melvorD:Smithing"]!.masteryActions = [{
+      id: bar, name: "Steel", productId: bar, productQty: 1, levelReq: 1,
+      masteryLevel: 1, masteryXp: 0, baseIntervalMs: 2000, baseXp: 1,
+      inputs: [{ itemId: "melvorD:Coal_Ore", quantity: 2 }],
+    }];
+    const mods = emptySimModifiers();
+    expect(estimate(snap, { mods }).blockers.some((blocker) => blocker.includes(bar))).toBe(false);
+    mods.smithingCoalCostPct = -50;
+    const direct = estimate(snap, { mods });
+    expect(direct.blockers.some((blocker) => blocker.includes(bar))).toBe(true);
+    snap.items[bar]!.discovered = true;
+    const indirect = estimate(snap, { mods });
+    expect(indirect.blockers.some((blocker) => blocker.includes(product))).toBe(true);
+  });
+
   it("shares dungeon clears among direct rewards and the chest contents", () => {
     const dungeon = "test:Dungeon";
     const chest = "test:DungeonChest";
@@ -317,7 +1117,7 @@ describe("items-sim", () => {
     expect(directOnly.grindCredit.killsByMonster["melvorD:Golbin"]).toBe(1);
   });
 
-  it("matches Standard and Augmented drops to the next stronghold tier's requirements", () => {
+  it("blocks locked stronghold tiers while retaining the available Standard reward", () => {
     const id = "test:Stronghold";
     const source = (tier: string) => ({
       kind: "stronghold" as const, sourceId: id, sourceName: `Stronghold (${tier}): Test`,
@@ -338,9 +1138,11 @@ describe("items-sim", () => {
       },
     });
     const result = estimate(snap);
-    expect(result.strongholdPrerequisiteClearsCredited[id]).toBe(2);
-    expect(result.strongholdClearsCredited[id]).toBe(1);
-    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBe(3);
+    expect(result.strongholdPrerequisiteClearsCredited[id]).toBeUndefined();
+    expect(result.strongholdClearsCredited[id]).toBeUndefined();
+    expect(result.grindCredit.killsByMonster["melvorD:Golbin"]).toBe(1);
+    expect(result.blockers).toContainEqual(expect.stringContaining("test:A1"));
+    expect(result.blockers).toContainEqual(expect.stringContaining("test:Superior"));
   });
 
   it("shares stronghold reward rolls and credits only selected tier routes", () => {
@@ -355,7 +1157,8 @@ describe("items-sim", () => {
       ]),
     }, {
       strongholds: {
-        [stronghold]: { id: stronghold, name: stronghold, monsterIds: ["melvorD:Golbin", "melvorD:Golbin"] },
+        [stronghold]: { id: stronghold, name: stronghold, monsterIds: ["melvorD:Golbin", "melvorD:Golbin"],
+          tierRequiredItems: { standard: [], augmented: [], superior: [] } },
       },
     });
     const result = estimate(snap);
@@ -460,7 +1263,7 @@ describe("items-sim", () => {
       passiveGpEarned: 0,
       slayerCoinsPerHour: 50_000,
       remainingMonstersHours: 0,
-    }).itemsRng.expectedHours;
+    });
 
     herbSnap.skills["melvorD:Herblore"]!.masteryActions[0]!.masteryLevel = 1;
     const hDirect = estimateItemsAndEconomy({
@@ -471,8 +1274,9 @@ describe("items-sim", () => {
       passiveGpEarned: 0,
       slayerCoinsPerHour: 50_000,
       remainingMonstersHours: 0,
-    }).itemsRng.expectedHours;
-    expect(hLocked).toBeGreaterThan(hDirect);
+    });
+    expect(hLocked.blockers).toContainEqual(expect.stringContaining("Attack_Potion_I"));
+    expect(hDirect.blockers).toContainEqual(expect.stringContaining("Attack_Potion_I"));
   });
 
   it("derives dynamic GP/hr from progression methods and Township passive Town Halls", () => {
@@ -488,13 +1292,12 @@ describe("items-sim", () => {
     const lateGp = estimateDynamicGpEconomy({
       snapshot: late,
       mods: emptySimModifiers(),
-      estimatedActiveRunHours: 100,
       progressionMode: "milestone",
     });
 
     expect(lateGp.activeGpPerHour).toBeGreaterThan(earlyGp.activeGpPerHour);
     expect(lateGp.townshipPassiveGpPerHour).toBe(2_500_000);
-    expect(lateGp.netGpToFarm).toBeLessThan(earlyGp.netGpToFarm);
+    expect(lateGp.netGpToFarm).toBe(earlyGp.netGpToFarm);
   });
 
   it("uses live skillCatalog fishingAreas and fishingSpecialWeights for special item RNG", () => {
@@ -511,7 +1314,7 @@ describe("items-sim", () => {
         sources: [],
       },
     });
-    const baseHours = estimateItemsAndEconomy({
+    const base = estimateItemsAndEconomy({
       snapshot: snap,
       mods: emptySimModifiers(),
       allowManualBossClears: true,
@@ -519,7 +1322,7 @@ describe("items-sim", () => {
       passiveGpEarned: 0,
       slayerCoinsPerHour: 50_000,
       remainingMonstersHours: 0,
-    }).itemsRng.expectedHours;
+    });
 
     snap.fishingSecretAreaUnlocked = true;
     snap.skillCatalog = {
@@ -527,7 +1330,7 @@ describe("items-sim", () => {
       fishingAreas: [{ id: "melvorD:SecretArea", name: "Secret", isSecret: true, fishChance: 70, junkChance: 10, specialChance: 20, fishIds: [] }],
       fishingSpecialWeights: [{ itemId: "melvorD:Ancient_Ring_Of_Mastery", weight: 1, totalWeight: 1000 }],
     };
-    const boostedHours = estimateItemsAndEconomy({
+    const boosted = estimateItemsAndEconomy({
       snapshot: snap,
       mods: emptySimModifiers(),
       allowManualBossClears: true,
@@ -535,9 +1338,10 @@ describe("items-sim", () => {
       passiveGpEarned: 0,
       slayerCoinsPerHour: 50_000,
       remainingMonstersHours: 0,
-    }).itemsRng.expectedHours;
+    });
 
-    expect(boostedHours).toBeLessThan(baseHours);
+    expect(base.blockers.some((b) => b.includes("Fishing specials"))).toBe(true);
+    expect(boosted.blockers.some((b) => b.includes("Fishing specials"))).toBe(true);
   });
 
   describe("Agility course GP", () => {
@@ -585,6 +1389,17 @@ describe("items-sim", () => {
       expect(projected.bestMethodName).toBe("Agility Course");
       // Rope Swing has the longer base interval but earns 4625 GP every 400 ms.
       expect(projected.activeGpPerHour).toBeCloseTo(41_625_000);
+    });
+
+    it("does not price hypothetical Agility slots behind a built course gap", () => {
+      const snapshot = course(2);
+      snapshot.agilityBuiltObstacleIds = ["melvorF:CargoNet", "melvorF:RopeSwing"];
+      const economy = estimateDynamicGpEconomy({ snapshot, mods: emptySimModifiers(), progressionMode: "milestone" });
+      expect(economy.bestMethodName).toBe("Agility Course");
+      expect(economy.activeGpPerHour).toBeCloseTo(4625 * 3_600_000 / 1450);
+      expect(estimate(snapshot).blockers).toContain(
+        "Agility: filling the course gap can reactivate obstacles or a pillar. Rebuild costs and the resulting rates are unverified."
+      );
     });
 
     it("adds flat GP after applying the combined percentage and rounding each reward down", () => {
@@ -663,13 +1478,11 @@ describe("items-sim", () => {
       snapshot: snap,
       mods: emptySimModifiers(),
       totalGpNeeded: 500_000_000,
-      estimatedActiveRunHours: 2500,
       progressionMode: "milestone",
     });
     expect(eco.bestMethodName).toBe("Dragon Javelins");
     expect(eco.activeGpPerHour).toBeGreaterThan(1_000_000);
-    // Town Hall projection uses townshipPopulation * 15 * 0.8 = 120,000 GP/hr -> not worth 400M capital
-    expect(eco.townshipPassiveGpPerHour).toBe(0);
+    expect(eco.townshipPassiveGpPerHour).toBeUndefined();
   });
 
   it("offsets shop GP with surplus GP > 200M, credits Fishing Mastery against Fishing Specials, and skips fake Dragon Javelins below levelReq", () => {
@@ -722,8 +1535,9 @@ describe("items-sim", () => {
     // 350M GP covers both 200M Cape + 100M Shop item -> 0 GP farming hours!
     expect(resNoFish.gpEconomy.totalGpNeeded).toBe(0);
     expect(resNoFish.gpEconomy.activeGpFarmHours).toBe(0);
-    // 300h of Fishing Mastery dramatically reduces residual Fishing Special RNG time.
-    expect(resWithFish.itemsRng.expectedHours).toBeLessThan(resNoFish.itemsRng.expectedHours * 0.5);
+    // A skill-hour aggregate cannot establish how many eligible special rolls occurred.
+    expect(resWithFish.blockers.some((b) => b.includes("Fishing specials"))).toBe(true);
+    expect(resNoFish.blockers.some((b) => b.includes("Fishing specials"))).toBe(true);
 
     // Lv 80 save with real Dragon Javelin actions must NOT get fake 3.2M GP/hr Dragon Javelins.
     snap.skills["melvorD:Woodcutting"]!.level = 80;
@@ -751,7 +1565,7 @@ describe("items-sim", () => {
     expect(ownedEco.bestMethodName).not.toBe("Dragon Javelins");
   });
 
-  it("uses unlocked Leprechaun+Monkey GP synergy and exact Town Hall break-even under 1200h", () => {
+  it("uses unlocked Leprechaun+Monkey GP synergy without projecting Town Hall income", () => {
     const snap = makeSnapshot({}, { gp: 10_000_000, townshipPopulation: 350_000, townHallCount: 0, townshipGpPerHour: 0 });
     snap.skills["melvorD:Thieving"] = {
       ...makeSkill("melvorD:Thieving", "Thieving", 99, 13_034_431),
@@ -779,28 +1593,24 @@ describe("items-sim", () => {
       snapshot: snap,
       mods: emptySimModifiers(),
       totalGpNeeded: 300_000_000,
-      estimatedActiveRunHours: 600,
     });
     snap.unlockedSummoningSynergies = ["melvorF:Leprechaun|melvorF:Monkey"];
     const unlockedGp = estimateDynamicGpEconomy({
       snapshot: snap,
       mods: emptySimModifiers(),
       totalGpNeeded: 300_000_000,
-      estimatedActiveRunHours: 600,
       progressionMode: "milestone",
     });
     expect(unlockedGp.activeGpPerHour).toBeGreaterThan(lockedGp.activeGpPerHour * 2);
     expect(unlockedGp.bestMethodName).toContain("Leprechaun+Monkey");
-    // 40,000 pop => ~600k GP/hr per Town Hall => 100M breaks even in ~167h (< 600 * 0.55 = 330h).
-    expect(unlockedGp.townHallBreakEvenHours).toBeDefined();
-    expect(unlockedGp.townHallBreakEvenHours!).toBeLessThan(250);
+    expect(unlockedGp.netGpToFarm).toBe(300_000_000);
   });
 
   it("values raw fish sales after live and simulated special shifts and junk removal", () => {
     const snapshot = makeFishingSaleSnapshot();
     const mods = emptySimModifiers();
     const run = () => estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
-    const fullCatchRate = 10_000 * 3600;
+    const fullCatchRate = 10_000 * 3600 * 1.004;
 
     expect(run().activeGpPerHour).toBeCloseTo(0.75 * fullCatchRate);
     snapshot.globalModifiers.fishingSpecialShiftPct = 5;
@@ -809,6 +1619,23 @@ describe("items-sim", () => {
     expect(run().activeGpPerHour).toBeCloseTo(0.60 * fullCatchRate);
     snapshot.globalModifiers.cannotFishJunk = true;
     expect(run().activeGpPerHour).toBeCloseTo(0.75 * fullCatchRate);
+  });
+
+  it("values cape catches after doubling but excludes junk, specials and Lost Chests", () => {
+    const snapshot = makeFishingSaleSnapshot();
+    const fish = snapshot.skills["melvorD:Fishing"]!;
+    const mods = emptySimModifiers();
+    const run = () => estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
+    fish.fishingDoubleItems = true;
+    fish.fishingAdditionalPrimaryPct = 100;
+    expect(run().activeGpPerHour).toBeCloseTo(0.75 * (2 * 1.004 + 1) * 10_000 * 3600);
+    fish.masteryActions[0]!.masteryLevel = 99;
+    expect(run().activeGpPerHour).toBeCloseTo(0.87 * 5 * 10_000 * 3600);
+    mods.skillDoubleItemsFlag[fish.id] = true;
+    expect(run().activeGpPerHour).toBeCloseTo(0.87 * 5 * 10_000 * 3600);
+    delete snapshot.skillCatalog;
+    fish.masteryActions = [];
+    expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });
   });
 
   it("uses the Fishing fallback only without modeled fish areas, not when specials cap out", () => {
@@ -868,7 +1695,7 @@ describe("items-sim", () => {
     const economy = estimateDynamicGpEconomy({ snapshot, mods, progressionMode: "milestone" });
     expect(economy.bestMethodName).toBe("Fishing (Fish, Pig+Octopus)");
     // Without a Summoning skill fixture, tablet overhead is 180 GP and 0.00008 h per attempt.
-    expect(economy.activeGpPerHour).toBeCloseTo((0.6 * (10_000 + 0.75 * 10_000) - 180) / (1 / 3600 + 0.00008));
+    expect(economy.activeGpPerHour).toBeCloseTo((0.6 * (10_000 * 1.004 + 0.75 * 10_000) - 180) / (1 / 3600 + 0.00008));
   });
 
   it("does not invent cooked GP for Pig+Octopus when a fish has no cooking recipe", () => {
@@ -918,6 +1745,8 @@ describe("items-sim", () => {
 
   it("limits owned Thieving advice to NPCs the save can reach now", () => {
     const snap = makeSnapshot({});
+    // Synthetic NPCs lack captured failure damage, so make both attempts certain.
+    snap.globalModifiers.thievingStealth = 1_000;
     snap.skills = {
       "melvorD:Thieving": {
         ...makeSkill("melvorD:Thieving", "Thieving", 77, 1_500_000),
@@ -934,7 +1763,7 @@ describe("items-sim", () => {
     expect(milestone.bestMethodName).toBe("Thieving (Far)");
   });
 
-  it("requires Summoning levels for both familiars before advising a synergy", () => {
+  it("requires both discovered marks and Summoning levels before advising a synergy", () => {
     const familiar = (name: string, levelReq: number) => ({
       ...npc(name, levelReq, 0),
       id: `melvorF:${name}`,
@@ -954,6 +1783,9 @@ describe("items-sim", () => {
       },
     };
     snap.unlockedSummoningSynergies = ["melvorF:Leprechaun|melvorF:Monkey"];
+    const missingMarks = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
+    expect(missingMarks.bestMethodName).toBe("Thieving: Knight");
+    snap.summoningMarkCounts = { "melvorF:Leprechaun": 1, "melvorF:Monkey": 1 };
     const met = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() });
     expect(met.bestMethodName).toBe("Thieving: Knight (Leprechaun+Monkey)");
     expect(met.bestMethodSetup).toContain("Craft and equip Leprechaun and Monkey tablets");
@@ -1086,39 +1918,67 @@ describe("items-sim", () => {
     expect(eco.bestMethodName).toBe("Controlled Fishing Sale");
     expect(eco.bestMethodSetup).toEqual(["Catch and sell one fish"]);
     expect(eco.activeGpPerHour).toBeCloseTo(1000, 9);
-    expect(eco.townshipPassiveGpPerHour).toBe(0);
-    expect(eco.townHallAdvice).toBeUndefined();
+    expect(eco.townshipPassiveGpPerHour).toBeUndefined();
+    expect(eco.townHallAdvice).toMatchObject({ status: "unknown", reason: expect.stringContaining("count") });
+    expect(eco.townHallAdvice.builtHalls).toBeUndefined();
   });
 
-  it("classifies Town Hall advice with the Cape projection's payback test", () => {
-    const advise = (overrides: Partial<CompletionSnapshot>, totalGpNeeded = 300_000_000) => {
-      const snap = makeSnapshot({}, overrides);
-      snap.skills["melvorD:Township"] = makeSkill("melvorD:Township", "Township", 99, 13_034_431);
-      snap.townshipCatalog = { townHallMaxUpgrades: 8, townHallGpCost: 100_000_000, incompleteTasksCount: 0 };
-      return estimateDynamicGpEconomy({
-        snapshot: snap,
-        mods: emptySimModifiers(),
-        totalGpNeeded,
-        estimatedActiveRunHours: 600,
-        progressionMode: "milestone",
-      }).townHallAdvice!;
-    };
-    const build = advise({ townshipPopulation: 350_000 });
-    expect(build.status).toBe("build");
-    expect(build.gpPerHourPerHall).toBeCloseTo(525_000);
-    expect(build.paybackHours).toBeCloseTo(190.5, 1);
-    const save = advise({ townshipPopulation: 40_000 });
-    expect(save.status).toBe("save");
-    expect(save.gpPerHourPerHall).toBeCloseTo(60_000);
-    expect(save.paybackHours).toBeCloseTo(1666.7, 1);
-    expect(advise({ townshipPopulation: 39_999 }).status).toBe("locked");
-    expect(advise({ townshipPopulation: 350_000, townHallCount: 8 }).status).toBe("complete");
-    expect(advise({ townshipPopulation: 350_000 }, 0).status).toBe("covered");
-    const unknown = advise({});
-    expect(unknown.status).toBe("unknown");
-    expect(unknown.gpPerHourPerHall).toBeUndefined();
-    // A live rate with no built hall would only yield the invented fallback.
-    expect(advise({ townshipGpPerHour: 1_000 }).status).toBe("unknown");
+  it.each([
+    [79, 40_000, 0, "locked"],
+    [80, 39_999, 1, "locked"],
+    [80, 40_000, 1, "unknown"],
+    [80, 39_999, 8, "complete"],
+  ] as const)("uses saved Town Hall conditions at level %i, population %i and %i built", (level, population, builtHalls, status) => {
+    const snap = makeSnapshot({}, { townshipPopulation: population, townHallCount: builtHalls, townshipGpPerHour: 1000 });
+    snap.skills["melvorD:Township"] = makeSkill("melvorD:Township", "Township", level, 0);
+    const eco = estimateDynamicGpEconomy({
+      snapshot: snap, mods: emptySimModifiers(), totalGpNeeded: 300_000_000, progressionMode: "milestone",
+    });
+    expect(eco.townshipPassiveGpPerHour).toBe(1000);
+    expect(eco.netGpToFarm).toBe(300_000_000);
+    expect(eco.townHallAdvice).toMatchObject({ status, builtHalls, maxHalls: 8 });
+    if (status === "unknown") expect(eco.townHallAdvice).toMatchObject({ reason: expect.stringContaining("repair costs") });
+  });
+
+  it.each(["owned", "milestone"] as const)("preserves missing and zero tax without spending future income in %s mode", (progressionMode) => {
+    const snapshot = makeSnapshot({});
+    const estimate = () => estimateDynamicGpEconomy({
+      snapshot, mods: emptySimModifiers(), totalGpNeeded: 500_000, progressionMode,
+    });
+    const missing = estimate();
+    expect(missing.townshipPassiveGpPerHour).toBeUndefined();
+    expect(missing.netGpToFarm).toBe(500_000);
+    snapshot.townshipGpPerHour = 0;
+    const zero = estimate();
+    expect(zero.townshipPassiveGpPerHour).toBe(0);
+    expect(zero.netGpToFarm).toBe(500_000);
+    snapshot.townshipGpPerHour = 100_000;
+    expect(estimate().netGpToFarm).toBe(500_000);
+  });
+
+  it("reports a known Town Hall lock even when the saved count is missing", () => {
+    const snap = makeSnapshot({}, { townshipPopulation: 39_999 });
+    snap.skills["melvorD:Township"] = makeSkill("melvorD:Township", "Township", 80, 0);
+    const advice = estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() }).townHallAdvice;
+    expect(advice).toMatchObject({ status: "locked", reason: "Population 39999 is below 40,000." });
+    expect(advice.builtHalls).toBeUndefined();
+  });
+
+  it("distinguishes a locked Township and unavailable Township level", () => {
+    const snap = makeSnapshot({}, { townHallCount: 0, townshipPopulation: 40_000 });
+    const status = () => estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() }).townHallAdvice;
+    expect(status()).toMatchObject({ status: "unknown", reason: expect.stringContaining("Township level") });
+    snap.skills["melvorD:Township"] = { ...makeSkill("melvorD:Township", "Township", 80, 0), unlocked: false };
+    expect(status()).toMatchObject({ status: "locked", reason: "Township is locked." });
+  });
+
+  it("distinguishes unverified Town Hall tax from a missing population", () => {
+    const snap = makeSnapshot({}, { townHallCount: 1 });
+    snap.skills["melvorD:Township"] = makeSkill("melvorD:Township", "Township", 80, 0);
+    const status = () => estimateDynamicGpEconomy({ snapshot: snap, mods: emptySimModifiers() }).townHallAdvice;
+    expect(status()).toMatchObject({ status: "unknown", builtHalls: 1, reason: expect.stringContaining("population") });
+    snap.townshipPopulation = 40_000;
+    expect(status()).toMatchObject({ status: "unknown", builtHalls: 1, reason: expect.stringContaining("Current tax income is unavailable") });
   });
 
   it("does not apply global GP modifiers to Township tax income", () => {

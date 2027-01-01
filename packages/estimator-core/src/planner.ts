@@ -1,33 +1,38 @@
 import {
-  combatSkillArrival,
   counterAttackStyle,
   addKills,
   estimateSlayerCoinsPerHour,
   monsterCoinGp,
   evaluateBestMonsterFight,
-  evaluateDetailedDungeonClear,
   simulateCombatCompletion,
 } from "./combat-sim.ts";
 import type { CombatCompletionSimulation, CombatGrindCredit, DetailedMonsterFightResult, ScheduledFight } from "./combat-sim.ts";
-import { agilityCourseRate } from "./agility.ts";
+import { agilityCourseHasGap, agilityCourseRate } from "./agility.ts";
+import { CAVE_FISH_ITEM_ID, estimateCaveFishDiscovery } from "./cave-fish-discovery.ts";
 import { createGpComparisonJob } from "./current-gp-comparison.ts";
 import type { CurrentGpComparisonJob, CurrentGpResult } from "./current-gp-comparison.ts";
 import { createCurrentMethodsJob } from "./current-methods.ts";
+import { unchargedMiningGemBonus } from "./current-skill-methods.ts";
 import { dragonhideInputQuantity, PIG_MONKEY_SYNERGY } from "./dragonhide-cost.ts";
 import { resolveSummoningSynergy } from "./current-summoning-synergy.ts";
+import { requiresAlternativeCost } from "./snapshot.ts";
 import type { CurrentMethodsJob } from "./current-methods.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
 import { simulateFarmingLeveling, simulateTownshipProgression } from "./farming-township-sim.ts";
-import { createPetFarmJob, simulateCombatPets, simulateNonCombatPets } from "./pets-sim.ts";
+import { createPetFarmJob, createPetFarmRounds, simulateCombatPets, simulateNonCombatPets } from "./pets-sim.ts";
 import type { PetFarmJob, PetRow } from "./pets-sim.ts";
 import {
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
   DEFAULT_THIEVING_PERCEPTION,
   bestMultiTreeSelection,
-  cookingSuccessRatio,
+  cookingActionSuccessRatio,
+  COOKING_CAP_BLOCKER,
+  COOKING_GLOVE_BONUS_PCT,
+  FISHING_ROLL_BLOCKER,
   fishingActionChances,
+  miningGemChancePct,
   fishingAreaAccessible,
   fishingAreaForAction,
   effectiveDoublingMultiplier,
@@ -35,9 +40,7 @@ import {
   evaluateThievingCycleSeconds,
   thievingGpPerSuccess,
   modifyXp,
-  sumRngHours,
   xpForLevel,
-  xpRemaining,
 } from "./rates.ts";
 import {
   affectedMasterySkills,
@@ -47,11 +50,11 @@ import {
   emptySimModifiers,
   simulateAllMastery,
 } from "./mastery-sim.ts";
-import { createSearchBudget, stepWithinBudget } from "./search-budget.ts";
+import { actionableInstructions, createSearchBudget, RecommendationRounds, stepWithinBudget } from "./search-budget.ts";
 import { createSkillcapeAdviceSession, overviewSkillRows } from "./skillcape-routes.ts";
 import type { SkillcapeAdviceOptions, SkillcapeAdviceSession, SkillcapeDeepSearchJob } from "./skillcape-routes.ts";
-import { createUnlockRecommendationEvaluator, describeMasteryPlanSteps } from "./unlocks.ts";
-import type { UnlockRecommendationResult } from "./unlocks.ts";
+import { describeMasteryPlanSteps } from "./unlocks.ts";
+import { projectCape, progressCategories, type CompletionEvidence } from "./cape-projection.ts";
 import type { SimModifiers, SimulateAllResult } from "./mastery-sim.ts";
 import type {
   AnalysisGoal,
@@ -66,7 +69,7 @@ import type {
   MasteryActionSnapshot,
   OverviewResult,
   PetFarmAdvice,
-  RngRangeHours,
+  ExpectedHours,
   SkillMasteryPlan,
   SkillSnapshot,
 } from "./types.ts";
@@ -99,13 +102,11 @@ function bestActionForLevel(
     let baseExpectedXp = act.baseXp;
     if (skill.id === "melvorD:Fishing") {
       const area = fishingAreaForAction(snapshot, act);
-      if (area) {
-        if (!fishingAreaAccessible(snapshot, area)) continue;
-        const chances = fishingActionChances(snapshot, skill, act, area,
-          snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
-        if (!chances) continue;
-        baseExpectedXp = act.baseXp * (1 - chances.junk) + chances.junk;
-      }
+      if (!area || !fishingAreaAccessible(snapshot, area)) continue;
+      const chances = fishingActionChances(snapshot, skill, act, area,
+        snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+      if (!chances) continue;
+      baseExpectedXp = act.baseXp * (1 - chances.junk) + chances.junk;
     }
     let sec = Math.max(0.25, act.baseIntervalMs / 1000);
     if (skill.id === "melvorD:Thieving") {
@@ -134,7 +135,7 @@ function bestActionForLevel(
       best = act;
     }
   }
-  return best ?? (skill.id === "melvorD:Fishing" ? undefined : skill.masteryActions[0]);
+  return best;
 }
 
 function estimateSingleNonCombatSkillHours(
@@ -143,7 +144,7 @@ function estimateSingleNonCombatSkillHours(
   mods: SimModifiers,
   targetLevel: number = BASE_GAME_SKILL_CAP,
   dailyUptimeHours: number = 24
-): { activeHours: number; wallHours: number } {
+): { activeHours: number; wallHours: number; blocker?: undefined } | { blocker: string } {
   const goalLevel = Math.min(BASE_GAME_SKILL_CAP, Math.max(1, targetLevel));
   if (skill.level >= goalLevel) {
     return { activeHours: 0, wallHours: 0 };
@@ -159,17 +160,19 @@ function estimateSingleNonCombatSkillHours(
     return simulateFarmingLeveling(snapshot, skill, mods, goalLevel, dailyUptimeHours);
   }
 
-  // Alt Magic fallback when actions aren't mastery actions.
-  if (skill.masteryActions.length === 0) {
-    const remXp = xpRemaining(skill.xp, goalLevel);
-    return { activeHours: remXp / 65_000, wallHours: 0 };
+  if (!skill.unlocked || skill.masteryActions.length === 0) {
+    return { blocker: `${skill.name}: no accessible training action.` };
   }
 
   // Segment XP curve across progressive level brackets so early levels don't lock late rates.
   const brackets = [1, 20, 40, 60, 75, 90, 99];
   let totalHours = 0;
   let cursorXp = skill.xp;
+  let gloveCharges = snapshot.activeCookingGloveCharges ?? 0;
   const targetXp = xpForLevel(goalLevel);
+  if (cursorXp === targetXp) {
+    return { blocker: `${skill.name}: the table XP is not a level-up; a further positive XP award is required.` };
+  }
 
   for (let i = 0; i < brackets.length - 1; i += 1) {
     const bLow = brackets[i]!;
@@ -177,7 +180,7 @@ function estimateSingleNonCombatSkillHours(
     const segEndXp = Math.min(targetXp, xpForLevel(bHigh));
     if (cursorXp >= segEndXp) continue;
 
-    const segXp = segEndXp - cursorXp;
+    let segXp = segEndXp - cursorXp;
     const midLevel = Math.max(skill.level, Math.floor((bLow + bHigh) / 2));
     const xpPct =
       skill.xpModPct +
@@ -191,6 +194,7 @@ function estimateSingleNonCombatSkillHours(
         : 1;
     let xpPerHour = 0;
     if (skill.id === "melvorD:Agility" && snapshot.agilityCatalog && snapshot.agilityCatalog.obstacles.length > 0) {
+      if (agilityCourseHasGap(snapshot)) return { blocker: "Agility: restoring this course can reactivate unpriced obstacle or pillar effects." };
       xpPerHour = agilityCourseRate(snapshot, mods, { kind: "xp", level: midLevel, xpPct });
     } else if (treeLimit >= 2) {
       // Multi-tree cutting (live game source): every action yields one cut from EACH active tree
@@ -213,28 +217,39 @@ function estimateSingleNonCombatSkillHours(
     }
     if (xpPerHour <= 0) {
       const act = bestActionForLevel(snapshot, skill, midLevel, mods);
-      if (!act) continue;
+      if (!act) return { blocker: `${skill.name}: no verified action for this level.` };
       const intervalSec =
         effectiveActionIntervalMs(skill, act, mods, snapshot.globalModifiers.halveSkillInterval, {
           level: midLevel,
           globalMods: snapshot.globalModifiers,
         }) / 1000;
-      let effectiveXpPct = xpPct;
-      if (skill.id === "melvorD:Firemaking" && act.bonfireXpBonusPct && act.bonfireXpBonusPct > 0) {
-        // Realistic semi-active default: 100% Bonfire uptime with Bonfire Potions, conservative 50% uptime otherwise.
-        const hasBonfirePot =
-          (snapshot.items["melvorF:Controlled_Heat_Potion_IV"]?.bankQty ?? 0) > 0 ||
-          (snapshot.items["melvorF:Controlled_Heat_Potion_III"]?.bankQty ?? 0) > 0;
-        effectiveXpPct += act.bonfireXpBonusPct * (hasBonfirePot ? 1 : 0.5);
-      }
+      // A banked potion is not proof of sustained bonfire uptime.
+      const effectiveXpPct = xpPct;
       let successFactor = 1;
       if (skill.id === "melvorD:Cooking") {
-        successFactor = cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct, snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig");
+        const pigMole = snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig";
+        if (gloveCharges > 0) {
+          const charged = cookingActionSuccessRatio(act, mods.successfulCookChancePct, pigMole);
+          if (charged === undefined) return { blocker: COOKING_CAP_BLOCKER };
+          const xp = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * charged +
+            modifyXp(1, effectiveXpPct, snapshot.globalModifiers.halveSkillXp) * (1 - charged);
+          const attempts = Math.min(gloveCharges, Math.ceil(segXp / xp));
+          totalHours += attempts * intervalSec / 3600;
+          gloveCharges -= attempts;
+          cursorXp += attempts * xp;
+          if (cursorXp >= segEndXp) continue;
+          segXp = segEndXp - cursorXp;
+        }
+        const ratio = cookingActionSuccessRatio(act, (mods.successfulCookChancePct ?? 0) -
+          (snapshot.activeCookingGloveCharges ? COOKING_GLOVE_BONUS_PCT : 0), pigMole);
+        if (ratio === undefined) return { blocker: COOKING_CAP_BLOCKER };
+        successFactor = ratio;
       } else if (skill.id === "melvorD:Fishing") {
         const area = fishingAreaForAction(snapshot, act);
         const chances = area && fishingActionChances(snapshot, skill, act, area,
           snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
-        if (chances) successFactor = 1 - chances.junk;
+        if (!chances) return { blocker: FISHING_ROLL_BLOCKER };
+        successFactor = 1 - chances.junk;
       }
       const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor +
         ((skill.id === "melvorD:Cooking" || skill.id === "melvorD:Fishing")
@@ -270,45 +285,10 @@ function addGrindCredit(
   credit.runesUsed += runesPerAction * count;
 }
 
-function estimateMonsterKillSeconds(
-  snapshot: CompletionSnapshot,
-  monsterId: string,
-  mods: SimModifiers,
-  allowManualBossClears: boolean
-): { seconds: number; isGatekeeperBlocked: boolean } {
-  const m = snapshot.monsters[monsterId];
-  if (!m) return { seconds: 15, isGatekeeperBlocked: false };
-  const fight = evaluateBestMonsterFight({
-    snapshot,
-    monster: m,
-    mods,
-    progressionMode: "milestone",
-    allowManualClears: allowManualBossClears,
-  });
-  return {
-    seconds: fight.secondsPerKill,
-    isGatekeeperBlocked: !fight.isIdleSafe && !allowManualBossClears,
-  };
-}
-
-function estimateDungeonClearSeconds(
-  snapshot: CompletionSnapshot,
-  dungeonId: string,
-  mods: SimModifiers,
-  allowManualBossClears: boolean
-): number {
-  return evaluateDetailedDungeonClear({
-    snapshot,
-    dungeonId,
-    mods,
-    progressionMode: "milestone",
-    allowManualClears: allowManualBossClears,
-  }).seconds;
-}
-
 interface MonsterLogFights {
   fights: Map<string, DetailedMonsterFightResult>;
   hours: number;
+  blockers: string[];
 }
 
 interface SlayerRates {
@@ -316,16 +296,21 @@ interface SlayerRates {
   fightsPerHour: ScheduledFight[];
 }
 
-function remainingMonsterFights(snapshot: CompletionSnapshot, mods: SimModifiers, allowManualClears: boolean): MonsterLogFights {
+function remainingMonsterFights(snapshot: CompletionSnapshot, mods: SimModifiers): MonsterLogFights {
   const fights = new Map<string, DetailedMonsterFightResult>();
+  const blockers: string[] = [];
   let hours = 0;
   for (const monster of Object.values(snapshot.monsters)) {
     if (monster.killCount > 0) continue;
-    const fight = evaluateBestMonsterFight({ snapshot, monster, mods, progressionMode: "milestone", allowManualClears });
+    const fight = evaluateBestMonsterFight({ snapshot, monster, mods, progressionMode: "owned", allowManualClears: false });
+    if (fight.eligibility !== "idle") {
+      blockers.push(`${monster.name}: ${fight.safetyReason ?? "no verified idle-safe encounter."}`);
+      continue;
+    }
     fights.set(monster.id, fight);
     hours += fight.secondsPerKill / 3600;
   }
-  return { fights, hours };
+  return { fights, hours, blockers };
 }
 
 function planCombatWithMonsterLog(
@@ -355,7 +340,8 @@ function planCombatWithMonsterLog(
   for (let pass = 0; pass < 32 && pending.size > 0; pass += 1) {
     let added = false;
     for (const [id, fight] of pending) {
-      const count = 1 - (grindCredit.killsByMonster[id] ?? 0) - (combatSim.killsByMonster[id] ?? 0);
+      const plannedKills = combatSim.blockers.length ? 0 : combatSim.killsByMonster[id] ?? 0;
+      const count = 1 - (grindCredit.killsByMonster[id] ?? 0) - plannedKills;
       if (count <= 1e-6) continue;
       const hours = fight.secondsPerKill / 3600;
       monstersHours += count * hours;
@@ -378,7 +364,8 @@ function planCombatWithMonsterLog(
   // remaining log fights explicitly, bounding work and ensuring every entry is covered.
   let addedFallback = false;
   for (const [id, fight] of pending) {
-    if ((combatSim.killsByMonster[id] ?? 0) + (grindCredit.killsByMonster[id] ?? 0) >= 1 - 1e-6) continue;
+    const plannedKills = combatSim.blockers.length ? 0 : combatSim.killsByMonster[id] ?? 0;
+    if (plannedKills + (grindCredit.killsByMonster[id] ?? 0) >= 1 - 1e-6) continue;
     const count = 1 - (grindCredit.killsByMonster[id] ?? 0);
     const hours = fight.secondsPerKill / 3600;
     monstersHours += count * hours;
@@ -400,7 +387,9 @@ interface EvalReuseContext {
   unitHours: Map<string, number>;
   allocation: ReturnType<typeof buildBankAllocations>;
   /** Includes exactly the farming hours in gpEconomy, before combat income is known. */
-  preliminaryItemsRng: RngRangeHours;
+  preliminaryItemsRng: ExpectedHours;
+  itemBlockers: string[];
+  combatPetBlockers: string[];
   preliminaryPassiveGp: number;
   monsterLog: MonsterLogFights;
   slayerRates: SlayerRates;
@@ -410,7 +399,7 @@ interface EvalReuseContext {
   finalGpEconomy: GpEconomySummary;
   scEconomy: ScEconomySummary;
   monstersHours: number;
-  combatPetsRng: RngRangeHours;
+  combatPetsRng: ExpectedHours;
   combatSim: CombatCompletionSimulation;
   combatGrindCredit: CombatGrindCredit;
   slayerTaskKills: Record<string, number>;
@@ -431,7 +420,7 @@ interface CoreEstimateResult {
   totalActiveHours: number;
   totalWallHours: number;
   totalExpectedHours: number;
-  rngRange: RngRangeHours;
+  evidence: CompletionEvidence;
 }
 
 interface ThievingNpcLootProfile {
@@ -444,7 +433,9 @@ interface DoublingEconomyIndex {
   consumersByItem: Map<string, Set<string>>;
   thievingByNpcName: Map<string, ThievingNpcLootProfile>;
   thievingCurrencyByActionId: Map<string, MasteryActionSnapshot>;
-  surplusActionMeta: Map<string, { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }>;
+  surplusActionMeta: Map<string, {
+    productSellGp: number; productQty: number; inputsSellGp: number; coalSellGp: number; extraBar: number;
+  }>;
   miningNoGemsActionIds: Set<string>;
   avgGemSellGp: number;
 }
@@ -459,7 +450,7 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
   const consumersByItem = new Map<string, Set<string>>();
   for (const skill of Object.values(snapshot.skills)) {
     for (const act of skill.masteryActions) {
-      for (const inp of act.inputs) {
+      for (const inp of [...act.inputs, ...(act.alternativeCosts ?? []).flatMap((option) => option.itemCosts)]) {
         consumedItemIds.add(inp.itemId);
         let set = consumersByItem.get(inp.itemId);
         if (!set) {
@@ -496,16 +487,15 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     thievingCurrencyByActionId.set(act.id, act);
   }
 
-  const surplusActionMeta = new Map<
-    string,
-    { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }
-  >();
+  const surplusActionMeta: DoublingEconomyIndex["surplusActionMeta"] = new Map();
   const pigMonkey = snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY &&
     !!resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", emptySimModifiers());
   for (const skill of Object.values(snapshot.skills)) {
     if (!skill.hasMastery || skill.id === "melvorD:Farming") continue;
     for (const act of skill.masteryActions) {
-      if (!act.productId || consumedItemIds.has(act.productId)) continue;
+      // The selected basket can change when stock runs out; generic per-action
+      // metadata cannot reconstruct its cost or yield.
+      if (!act.productId || consumedItemIds.has(act.productId) || requiresAlternativeCost(act)) continue;
       const productSellGp = snapshot.items[act.productId]?.sellsForGp ?? 0;
       if (productSellGp <= 0) continue;
       const inputsSellGp = act.inputs.reduce(
@@ -514,8 +504,10 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
         ) * (snapshot.items[inp.itemId]?.sellsForGp ?? 0),
         0
       );
+      const coal = skill.id === "melvorD:Smithing" ? act.inputs.find((inp) => inp.itemId === "melvorD:Coal_Ore") : undefined;
       surplusActionMeta.set(act.id, {
-        skillId: skill.id,
+        coalSellGp: coal ? coal.quantity * (snapshot.items[coal.itemId]?.sellsForGp ?? 0) : 0,
+        extraBar: (act.smithingModifiers?.additionalProductChancePct ?? 0) / 100,
         productSellGp,
         productQty: Math.max(1, act.productQty),
         inputsSellGp,
@@ -629,9 +621,11 @@ function computePassiveDoublingCredits(params: {
       if (step.actionsCount <= 0) continue;
       const meta = idx.surplusActionMeta.get(step.actionId);
       if (!meta) continue;
+      // Only supported recipes produce scheduled steps. Captured cape discounts are already priced.
+      const inputsSellGp = meta.inputsSellGp + meta.coalSellGp * mods.smithingCoalCostPct / 100;
       const netGpPerAct = Math.max(
         0,
-        meta.productSellGp * (meta.productQty * dbl + addProd) - meta.inputsSellGp * (1 - pres)
+        meta.productSellGp * (meta.productQty * dbl + addProd + meta.extraBar) - inputsSellGp * (1 - pres)
       );
       passiveGpEarned += step.actionsCount * netGpPerAct;
     }
@@ -643,12 +637,17 @@ function computePassiveDoublingCredits(params: {
   if (agilityHours > 0) {
     passiveGpEarned += agilityHours * agilityCourseRate(snapshot, mods, { kind: "built" });
   }
-  if (mods.miningGemChanceBonusPct > 0) {
+  if (mods.miningGemChanceBonusPct > 0 && snapshot.globalModifiers.miningGemChanceBonusPct !== undefined) {
     const mineRes = sim.results.get("melvorD:Mining");
+    const base = unchargedMiningGemBonus(snapshot)!;
+    const offItem = snapshot.globalModifiers.offItemChancePct + mods.offItemChancePct;
+    const delta = (miningGemChancePct(base + mods.miningGemChanceBonusPct, offItem) -
+      miningGemChancePct(base, offItem)) / 100;
+    const gemDbl = skillDoublingMult(snapshot, mods, "melvorD:Mining");
     let extraGems = 0;
     for (const step of mineRes?.plan.steps ?? []) {
       if (idx.miningNoGemsActionIds.has(step.actionId) || step.actionsCount <= 0) continue;
-      extraGems += step.actionsCount * (mods.miningGemChanceBonusPct / 100);
+      extraGems += step.actionsCount * delta * gemDbl;
     }
     passiveGpEarned += extraGems * idx.avgGemSellGp;
     if (totalGatherRemaining > 0.05) {
@@ -760,6 +759,7 @@ export function evaluateRemainingCompletion(
       BASE_GAME_SKILL_CAP,
       config.dailyUptimeHours
     );
+    if (res.blocker !== undefined) continue;
     nonCombatSkillActiveHours += res.activeHours;
     maxWallHours = Math.max(maxWallHours, res.wallHours);
     skillHoursMap[skill.id] = (skillHoursMap[skill.id] ?? 0) + res.activeHours;
@@ -823,6 +823,7 @@ export function evaluateRemainingCompletion(
     levelingHoursBySkill[skill.id] = skill.isCombat ? 0 : (skillHoursMap[skill.id] ?? 0);
   }
   const touchesUnitHours =
+    diff.fishingSpecialBonusPct !== 0 ||
     diff.globalDoublingPct !== 0 ||
     diff.globalPreservationPct !== 0 ||
     diff.globalIntervalPct !== 0 ||
@@ -863,7 +864,12 @@ export function evaluateRemainingCompletion(
     affected: reuse ? affectedMasterySkills(diff, snapshot) : undefined,
   });
   const masteryPlans: SkillMasteryPlan[] = [];
+  const masteryBlockers: string[] = [];
   for (const [skillId, res] of sim.results) {
+    if (!res.reachedTarget || res.blocker) {
+      masteryBlockers.push(res.blocker ?? res.plan.supplyWarning ?? `${res.plan.skillName}: mastery requirements are not fully priced.`);
+      continue;
+    }
     const resHours = res.residualActiveHours + res.residualGatherHours;
     totalMasteryActive += resHours;
     maxWallHours = Math.max(maxWallHours, res.residualWallHours);
@@ -910,17 +916,19 @@ export function evaluateRemainingCompletion(
   const credits = computePassiveDoublingCredits({ snapshot, mods, sim, unitHours, skillHoursMap });
   const monsterLog = reuse && !affectsCombat
     ? reuse.monsterLog
-    : remainingMonsterFights(snapshot, mods, config.allowManualBossClears);
+    : remainingMonsterFights(snapshot, mods);
   const slayerRates = reuse && !affectsCombat && diff.slayerCoinGainPct === 0
     ? reuse.slayerRates
     : estimateSlayerCoinsPerHour(snapshot, mods, snapshot.skills["melvorD:Slayer"]?.level ?? 1);
 
   let monstersHours: number;
-  let preliminaryItemsRng: RngRangeHours;
+  let preliminaryItemsRng: ExpectedHours;
+  let itemBlockers: string[];
+  let combatPetBlockers: string[];
   let gpPerHour: number;
   let gpEconomy: GpEconomySummary;
   let scEconomy: ScEconomySummary;
-  let combatPetsRng: RngRangeHours;
+  let combatPetsRng: ExpectedHours;
   let combatGrindCredit: CombatGrindCredit;
   let slayerTaskKills: Record<string, number>;
   let combatSim: CombatCompletionSimulation;
@@ -932,6 +940,8 @@ export function evaluateRemainingCompletion(
   if (reuse && !affectsCombat && !affectsItems && !affectsCombatUpkeepOrXp) {
     monstersHours = reuse.monstersHours;
     preliminaryItemsRng = reuse.preliminaryItemsRng;
+    itemBlockers = reuse.itemBlockers;
+    combatPetBlockers = reuse.combatPetBlockers;
     preliminaryPassiveGp = reuse.preliminaryPassiveGp;
     gpPerHour = reuse.gpPerHour;
     gpEconomy = reuse.gpEconomy;
@@ -956,6 +966,7 @@ export function evaluateRemainingCompletion(
       remainingMonstersHours: monsterLog.hours,
     });
     preliminaryItemsRng = itemsRes.itemsRng;
+    itemBlockers = itemsRes.blockers;
     gpPerHour = itemsRes.gpEconomy.activeGpPerHour;
     gpEconomy = itemsRes.gpEconomy;
     scEconomy = itemsRes.scEconomy;
@@ -974,9 +985,11 @@ export function evaluateRemainingCompletion(
       strongholdClearsCredited: itemsRes.strongholdClearsCredited,
       strongholdPrerequisiteClearsCredited: itemsRes.strongholdPrerequisiteClearsCredited,
       monsterKillsCredited: itemsRes.grindCredit.killsByMonster,
+      randomCredits: itemsRes.randomCredits,
       grindCredit: combatGrindCredit,
     });
     combatPetsRng = combatPets;
+    combatPetBlockers = combatPets.blockers;
     combatPetRows = combatPets.rows;
     ({ monstersHours, combatSim } = planCombatWithMonsterLog(
       snapshot, mods, monsterLog, combatGrindCredit, dungeonClearsCredited, combatPets.dungeonPetClears
@@ -999,33 +1012,6 @@ export function evaluateRemainingCompletion(
   }
   const totalSkillActive = nonCombatSkillActiveHours + combatSkillHours;
 
-  // Populate combat skill hours (Lv 1->99 training + dungeon/monster/item/pet combat grinds)
-  // so all 8 Combat Skill Pets and all 10 Combat Summoning Marks receive real overlap.
-  const fullSkillHoursMap: Record<string, number> = { ...skillHoursMap };
-  const extraCombatGrindHours = monstersHours + combatPetsRng.expectedHours;
-  const totalCombatAllHours = combatSkillHours + extraCombatGrindHours;
-  for (const [sid, hrs] of Object.entries(combatSim.bySkillHours)) {
-    fullSkillHoursMap[sid] = (fullSkillHoursMap[sid] ?? 0) + hrs;
-  }
-  if (extraCombatGrindHours > 0) {
-    // Dungeon/stronghold/monster combat grinds roll Hitpoints, Prayer, and the combat style skills.
-    fullSkillHoursMap["melvorD:Hitpoints"] = (fullSkillHoursMap["melvorD:Hitpoints"] ?? 0) + totalCombatAllHours;
-    fullSkillHoursMap["melvorD:Prayer"] = (fullSkillHoursMap["melvorD:Prayer"] ?? 0) + totalCombatAllHours * 0.75;
-    fullSkillHoursMap["melvorD:Attack"] = (fullSkillHoursMap["melvorD:Attack"] ?? 0) + extraCombatGrindHours * 0.12;
-    fullSkillHoursMap["melvorD:Strength"] = (fullSkillHoursMap["melvorD:Strength"] ?? 0) + extraCombatGrindHours * 0.18;
-    fullSkillHoursMap["melvorD:Defence"] = (fullSkillHoursMap["melvorD:Defence"] ?? 0) + extraCombatGrindHours * 0.1;
-    fullSkillHoursMap["melvorD:Ranged"] = (fullSkillHoursMap["melvorD:Ranged"] ?? 0) + extraCombatGrindHours * 0.3;
-    fullSkillHoursMap["melvorD:Magic"] = (fullSkillHoursMap["melvorD:Magic"] ?? 0) + extraCombatGrindHours * 0.3;
-  } else if (combatSkillHours > 0) {
-    fullSkillHoursMap["melvorD:Hitpoints"] = Math.max(
-      fullSkillHoursMap["melvorD:Hitpoints"] ?? 0,
-      combatSkillHours
-    );
-    fullSkillHoursMap["melvorD:Prayer"] = Math.max(
-      fullSkillHoursMap["melvorD:Prayer"] ?? 0,
-      combatSkillHours * 0.75
-    );
-  }
   // Price the current kills once. A reused mastery plan can also produce less passive GP.
   const extraPct = mods.currencyGainPct + mods.combatGpGainPct;
   const passiveGpEarned = credits.passiveGpEarned +
@@ -1035,12 +1021,12 @@ export function evaluateRemainingCompletion(
       fights: combatGrindCredit.fights,
       onTask: slayerTaskKills,
     }) +
-    monsterCoinGp({
+    (combatSim.blockers.length ? 0 : monsterCoinGp({
       snapshot, extraPct,
       kills: combatSim.killsByMonster,
       fights: combatSim.trainingFights,
       onTask: combatSim.onTaskKillsByMonster,
-    });
+    }));
   const finalGpEconomy = passiveGpEarned === preliminaryPassiveGp
     ? gpEconomy
     : estimateDynamicGpEconomy({
@@ -1048,35 +1034,18 @@ export function evaluateRemainingCompletion(
         mods,
         totalGpNeeded: gpEconomy.totalGpNeeded,
         passiveGpEarned,
-        estimatedActiveRunHours: gpEconomy.estimatedActiveRunHours,
         progressionMode: "milestone",
       });
   const farmDelta = finalGpEconomy.activeGpFarmHours - gpEconomy.activeGpFarmHours;
   const itemsRng = farmDelta === 0 ? preliminaryItemsRng : {
     expectedHours: preliminaryItemsRng.expectedHours + farmDelta,
-    p50Hours: preliminaryItemsRng.p50Hours + farmDelta,
-    p90Hours: preliminaryItemsRng.p90Hours + farmDelta,
   };
   totalMasteryActive =
     Math.max(0, totalMasteryActive - credits.thievSupplySavedHours) + combatSim.upkeepHours;
 
-  const nonCombatPets = simulateNonCombatPets({
-    snapshot,
-    mods,
-    skillTotalHoursBySkill: fullSkillHoursMap,
-    totalActiveRunHours:
-      totalSkillActive +
-      totalMasteryActive +
-      itemsRng.expectedHours +
-      monstersHours +
-      combatPetsRng.expectedHours,
-  });
+  const nonCombatPets = simulateNonCombatPets(snapshot);
   const petRows: PetRow[] = [...combatPetRows, ...nonCombatPets.rows];
-  const petsRes = {
-    activeRng: sumRngHours([combatPetsRng, nonCombatPets.activeRng]),
-    wallHours: nonCombatPets.wallHours,
-  };
-  maxWallHours = Math.max(maxWallHours, petsRes.wallHours);
+  maxWallHours = Math.max(maxWallHours, nonCombatPets.wallHours);
 
   const uptimeScale = 24 / Math.max(1, Math.min(24, config.dailyUptimeHours));
   const scaledActive =
@@ -1084,14 +1053,10 @@ export function evaluateRemainingCompletion(
       totalMasteryActive +
       itemsRng.expectedHours +
       monstersHours +
-      petsRes.activeRng.expectedHours) *
+      combatPetsRng.expectedHours) *
     uptimeScale;
   const scaledWall = maxWallHours;
   const totalExpectedHours = Math.max(scaledActive, scaledWall);
-
-  const combinedRng = sumRngHours([itemsRng, petsRes.activeRng]);
-  const deterministicBase =
-    (totalSkillActive + totalMasteryActive + monstersHours) * uptimeScale;
 
   const categories: CategoryEstimate[] = [
     {
@@ -1131,8 +1096,8 @@ export function evaluateRemainingCompletion(
       label: "Pets",
       current: snapshot.currentProgress.petsCurrent,
       maximum: snapshot.currentProgress.petsMax,
-      remainingActiveHours: petsRes.activeRng.expectedHours * uptimeScale,
-      remainingWallHours: petsRes.wallHours,
+      remainingActiveHours: combatPetsRng.expectedHours * uptimeScale,
+      remainingWallHours: nonCombatPets.wallHours,
     },
   ];
 
@@ -1143,6 +1108,8 @@ export function evaluateRemainingCompletion(
       unitHours,
       allocation,
       preliminaryItemsRng,
+      itemBlockers,
+      combatPetBlockers,
       preliminaryPassiveGp,
       monsterLog,
       slayerRates,
@@ -1169,33 +1136,15 @@ export function evaluateRemainingCompletion(
     totalActiveHours: scaledActive,
     totalWallHours: scaledWall,
     totalExpectedHours,
-    rngRange: {
-      expectedHours: totalExpectedHours,
-      p50Hours: Math.max(scaledWall, deterministicBase + combinedRng.p50Hours * uptimeScale),
-      p90Hours: Math.max(scaledWall, deterministicBase + combinedRng.p90Hours * uptimeScale),
+    evidence: {
+      // Log, item and pet fights can consume supplies even with every combat skill capped.
+      skills: combatSim.blockers,
+      mastery: masteryBlockers,
+      items: itemBlockers,
+      monsters: monsterLog.blockers,
+      pets: [...combatPetBlockers, ...nonCombatPets.blockers],
     },
   };
-}
-
-function serializeSimModifiers(mods: SimModifiers): string {
-  const parts: string[] = [];
-  for (const key of Object.keys(mods).sort()) {
-    const val = (mods as unknown as Record<string, unknown>)[key];
-    if (val === undefined || val === 0 || val === false) continue;
-    if (val instanceof Set) {
-      if (val.size === 0) continue;
-      parts.push(`${key}=[${[...val].sort().join(",")}]`);
-    } else if (typeof val === "object" && val !== null) {
-      const entries = Object.entries(val as Record<string, unknown>)
-        .filter(([, v]) => v !== undefined && v !== 0 && v !== false)
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-      if (entries.length === 0) continue;
-      parts.push(`${key}={${entries.map(([k, v]) => `${k}:${String(v)}`).join(",")}}`);
-    } else {
-      parts.push(`${key}=${String(val)}`);
-    }
-  }
-  return parts.join(";");
 }
 
 export interface CompletionProjectionJob {
@@ -1214,7 +1163,12 @@ export interface CompletionProjectionJob {
 /** Full completion plan job: projection/unlocks followed by incremental current-save advice. */
 export interface CompletionPlanJob extends CompletionProjectionJob {
   /** One skill's deep routes, searched from the completed plan's shared caches. */
-  deepSearch(skillId: string, options?: Pick<SkillcapeAdviceOptions, "now">): SkillcapeDeepSearchJob;
+  deepSearch(skillId: string, options?: Pick<SkillcapeAdviceOptions, "now" | "onStage">): SkillcapeDeepSearchJob;
+}
+
+export interface CreateCompletionPlanOptions {
+  /** Optional progress hook for current-save advice and later deep searches. */
+  onStage?: (stage: string, detail?: string | number) => void;
 }
 
 type PlanPhase = (budgetMs: number) => boolean;
@@ -1244,13 +1198,14 @@ function createPlanAdviceJob(
   snapshot: CompletionSnapshot,
   config: EstimatorConfig,
   projection: CompletionProjectionJob,
+  methodsJob: CurrentMethodsJob,
+  onStage?: (stage: string, detail?: string | number) => void,
 ): CompletionPlanJob {
   let session: SkillcapeAdviceSession | undefined;
   function* phases(): Generator<PlanPhase, CompletionEstimatePlan> {
     yield (budgetMs) => projection.stepBatch(budgetMs);
     const projected = projection.finalize();
 
-    const methodsJob = createCurrentMethodsJob(snapshot, config);
     yield (budgetMs) => methodsJob.stepBatch(budgetMs);
     const { methods } = methodsJob;
 
@@ -1263,7 +1218,7 @@ function createPlanAdviceJob(
     const petsBudget = createSearchBudget(config.searchBudgetMs);
     yield (budgetMs) => stepWithinBudget(petJob, petsBudget, budgetMs) !== "running";
 
-    session = createSkillcapeAdviceSession(snapshot, methods, config, gpResult);
+    session = createSkillcapeAdviceSession(snapshot, methods, config, gpResult, { onStage });
     const capeJob = session.summary();
     yield (budgetMs) => capeJob.stepBatch(budgetMs);
     const cape = capeJob.finalize();
@@ -1325,7 +1280,8 @@ function createPlanAdviceJob(
 /** Build completion projections and unlock recommendations before current-save advice. */
 export function createCompletionProjectionJob(
   snapshot: CompletionSnapshot,
-  config: EstimatorConfig
+  config: EstimatorConfig,
+  options?: { methods?: CurrentMethodsJob; onMethodsReady?: () => void },
 ): CompletionProjectionJob {
   const progressPercent = snapshot.currentProgress.totalPercent;
   const isComplete = progressPercent >= 100;
@@ -1343,7 +1299,6 @@ export function createCompletionProjectionJob(
       totalExpectedHours: 0,
       totalActiveHours: 0,
       totalConcurrentWallHours: 0,
-      rngRange: { expectedHours: 0, p50Hours: 0, p90Hours: 0 },
       categories: [
         { key: "skills", label: "Skills (Lv 99)", current: snapshot.currentProgress.skillLevelsCurrent, maximum: snapshot.currentProgress.skillLevelsMax, remainingActiveHours: 0, remainingWallHours: 0 },
         { key: "mastery", label: "Mastery (All 99)", current: snapshot.currentProgress.masteryCurrent, maximum: snapshot.currentProgress.masteryMax, remainingActiveHours: 0, remainingWallHours: 0 },
@@ -1369,126 +1324,20 @@ export function createCompletionProjectionJob(
     };
   }
 
-  const runStartMs = typeof performance !== "undefined" ? performance.now() : Date.now();
   const baseline = evaluateRemainingCompletion(snapshot, config, emptySimModifiers());
-  const baselineMs = Math.max(
-    0.5,
-    (typeof performance !== "undefined" ? performance.now() : Date.now()) - runStartMs
-  );
-  const fidelityMode = config.simulationFidelity ?? "auto";
-  const initialFidelityTier: "full" | "balanced" | "fast" =
-    fidelityMode === "full"
-      ? "full"
-      : fidelityMode === "fast"
-        ? "fast"
-        : baselineMs < 140
-          ? "full"
-          : baselineMs < 280
-            ? "balanced"
-            : "fast";
-  const softBudgetMs = fidelityMode === "full" ? Number.POSITIVE_INFINITY : fidelityMode === "fast" ? 250 : 800;
-  const hardCutoffMs = fidelityMode === "full" ? Number.POSITIVE_INFINITY : fidelityMode === "fast" ? 400 : 850;
   const uptimeScale = 24 / Math.max(1, Math.min(24, config.dailyUptimeHours));
-  const baselineSkillTotal =
-    (Object.values(baseline.reuseContext.baselineSkillBySkill).reduce((a, b) => a + b, 0) +
-      baseline.reuseContext.baselineCombatSkillHours) *
-    uptimeScale;
-
-  const evalCache = new Map<string, number>();
-  const evaluator = createUnlockRecommendationEvaluator({
-    snapshot,
-    config,
-    baselineTotalExpectedHours: baseline.totalExpectedHours,
-    baselineSkillActiveTotalHours: baselineSkillTotal / uptimeScale,
-    baselineSkillHoursBySkill: baseline.reuseContext.baselineSkillBySkill,
-    baselineCombatSkillHours: baseline.reuseContext.baselineCombatSkillHours,
-    baselineMonstersHours: baseline.reuseContext.monstersHours,
-    baselineMasteryPlans: new Map(baseline.masteryPlans.map((p) => [p.skillId, p])),
-    baselineMasteryResidualBySkill: baseline.reuseContext.masteryRemainingBySkill,
-    unitHours: baseline.reuseContext.unitHours,
-    longAlloc: baseline.reuseContext.allocation,
-    gpPerHour: baseline.reuseContext.gpPerHour,
-    activeGpFarmHours: baseline.reuseContext.finalGpEconomy.activeGpFarmHours,
-    slayerCoinsPerHour: baseline.reuseContext.scEconomy.slayerCoinsPerHour,
-    roadmapOrder: config.roadmapOrder ?? "roi",
-    fidelityMode,
-    initialFidelityTier,
-    runStartMs,
-    softBudgetMs,
-    hardCutoffMs,
-    evaluatePatched: (mods) => {
-      const key = serializeSimModifiers(mods);
-      if (key.length === 0) return baseline.totalExpectedHours;
-      const hit = evalCache.get(key);
-      if (hit !== undefined) return hit;
-      const val = evaluateRemainingCompletion(snapshot, config, mods, baseline.reuseContext).totalExpectedHours;
-      evalCache.set(key, val);
-      return val;
-    },
-    evaluatePatchedWithReuse: (mods, stepReuse, deltaMods) => {
-      const key = serializeSimModifiers(mods);
-      if (key.length === 0) return baseline.totalExpectedHours;
-      const hit = evalCache.get(key);
-      if (hit !== undefined) return hit;
-      const val = evaluateRemainingCompletion(
-        snapshot,
-        config,
-        mods,
-        (stepReuse as EvalReuseContext | undefined) ?? baseline.reuseContext,
-        deltaMods
-      ).totalExpectedHours;
-      evalCache.set(key, val);
-      return val;
-    },
-    buildReuseContext: (mods) => evaluateRemainingCompletion(snapshot, config, mods).reuseContext,
-    isCombatGatedArrival: (skillId, targetLevel) =>
-      snapshot.skills[skillId]?.isCombat === true &&
-      combatSkillArrival(
-        baseline.reuseContext.combatSim,
-        snapshot,
-        skillId,
-        targetLevel ?? BASE_GAME_SKILL_CAP,
-        baseline.reuseContext.monstersHours + baseline.reuseContext.combatPetsRng.expectedHours
-      ).duringCombat,
-    estimateSkillHours: (skillId, targetLevel) => {
-      const sk = snapshot.skills[skillId];
-      if (!sk) return 0;
-      if (sk.isCombat) {
-        const creditedGrindHours =
-          baseline.reuseContext.monstersHours + baseline.reuseContext.combatPetsRng.expectedHours;
-        return combatSkillArrival(
-          baseline.reuseContext.combatSim,
-          snapshot,
-          skillId,
-          targetLevel ?? BASE_GAME_SKILL_CAP,
-          creditedGrindHours
-        ).hours;
-      }
-      return estimateSingleNonCombatSkillHours(
-        snapshot,
-        sk,
-        emptySimModifiers(),
-        targetLevel,
-        config.dailyUptimeHours
-      ).activeHours;
-    },
-    estimateDungeonHours: (dungeonId) =>
-      estimateDungeonClearSeconds(snapshot, dungeonId, emptySimModifiers(), config.allowManualBossClears) / 3600,
-    estimateMonsterSeconds: (monsterId) =>
-      estimateMonsterKillSeconds(snapshot, monsterId, emptySimModifiers(), config.allowManualBossClears),
-  });
-
-  const notes: string[] = [
-    `Assumes ${config.dailyUptimeHours}h/day progression with Farming & Township running concurrently.`,
-    config.allowManualBossClears
-      ? "Gatekeeper bosses allow manual clears below Auto-Eat DR."
-      : "Requires strict Auto-Eat idle-safe DR for all bosses.",
+  const notes = [
+    `Average times assume ${config.dailyUptimeHours}h/day. Repeated combat requires a verified idle setup.`,
+    "Only fully funded routes to the same Base Game goal qualify for upgrade comparisons.",
   ];
   if (snapshot.hasExpansionsActive) {
     notes.push("Base Game scope excludes TotH/AoD/ItA completion entries.");
   }
   const assumptionsNote = notes.join(" ");
 
+  const combatSimRes = baseline.reuseContext.combatSim;
+  const combatBlocked = combatSimRes.blockers.length > 0;
+  const upkeepHours = combatBlocked ? undefined : combatSimRes.upkeepHours * uptimeScale;
   const mapLoadouts = (
     source: CombatCompletionSimulation["ownedLoadouts"],
     mode: "owned" | "milestone"
@@ -1504,45 +1353,44 @@ export function createCompletionProjectionJob(
         maxHit: l.maxHit,
         accuracyRating: l.accuracy,
         damageReductionPct: l.damageReductionPct,
-        upkeepHours: Math.round(baseline.reuseContext.combatSim.upkeepHours * uptimeScale * 10) / 10,
+        ...(upkeepHours === undefined ? {} : { upkeepHours: Math.round(upkeepHours * 10) / 10 }),
       };
     });
 
   const combatSummary: CombatEstimateSummary = {
-    ownedLoadouts: mapLoadouts(baseline.reuseContext.combatSim.ownedLoadouts, "owned"),
-    milestoneLoadouts: mapLoadouts(baseline.reuseContext.combatSim.milestoneLoadouts, "milestone"),
-    combatSkillsHours: baseline.reuseContext.baselineCombatSkillHours * uptimeScale,
-    slayerCoinsPerHour: baseline.reuseContext.combatSim.slayerCoinsPerHour,
-    upkeepHours: baseline.reuseContext.combatSim.upkeepHours * uptimeScale,
+    ownedLoadouts: mapLoadouts(combatSimRes.ownedLoadouts, "owned"),
+    milestoneLoadouts: mapLoadouts(combatSimRes.milestoneLoadouts, "milestone"),
+    slayerCoinsPerHour: combatSimRes.slayerCoinsPerHour,
+    ...(combatBlocked ? {} : {
+      combatSkillsHours: baseline.reuseContext.baselineCombatSkillHours * uptimeScale,
+      upkeepHours,
+    }),
   };
 
   const gpEco = baseline.reuseContext.finalGpEconomy;
   const scEco = baseline.reuseContext.scEconomy;
   const economySummary: EconomyEstimateSummary = {
-    ...(gpEco.townHallAdvice ? { townHallAdvice: gpEco.townHallAdvice } : {}),
+    townHallAdvice: gpEco.townHallAdvice,
     currentGp: snapshot.gp,
     totalGpNeeded: gpEco.totalGpNeeded,
     gpDeficit: gpEco.netGpToFarm,
     bestGpMethodName: gpEco.bestMethodName,
     activeGpPerHour: gpEco.activeGpPerHour,
-    passiveGpPerHour: gpEco.townshipPassiveGpPerHour,
+    ...(gpEco.townshipPassiveGpPerHour !== undefined ? { passiveGpPerHour: gpEco.townshipPassiveGpPerHour } : {}),
     gpGrindHours: gpEco.activeGpFarmHours * uptimeScale,
     currentSlayerCoins: snapshot.slayerCoins,
     slayerCoinsNeeded: scEco.totalScNeeded,
     slayerCoinsDeficit: scEco.netScToFarm,
     slayerCoinsPerHour: scEco.slayerCoinsPerHour,
     scGrindHours: scEco.activeScFarmHours * uptimeScale,
-    ...(gpEco.townHallBreakEvenHours !== undefined
-      ? { townHallBreakEvenHours: gpEco.townHallBreakEvenHours }
-      : {}),
   };
 
-  const combatSimRes = baseline.reuseContext.combatSim;
   const combatGrindCreditRes = baseline.reuseContext.combatGrindCredit;
   const combatXpDetail: NonNullable<CompletionEstimatePlan["combatXpDetail"]> = {
-    bySkillHours: { ...combatSimRes.bySkillHours },
-    remainingXpBySkill: { ...combatSimRes.remainingXpBySkill },
-    xpSegments: combatSimRes.xpSegments.map((seg) => ({ ...seg })),
+    remainingXpBySkill: combatSimRes.remainingXpBySkill,
+    bySkillHours: combatBlocked ? {} : combatSimRes.bySkillHours,
+    xpSegments: combatBlocked ? [] : combatSimRes.xpSegments,
+    ...(combatBlocked ? { blockers: combatSimRes.blockers } : {}),
   };
   const grindCreditDetail: NonNullable<CompletionEstimatePlan["grindCreditDetail"]> = {
     dungeonClearsCredited: { ...baseline.reuseContext.dungeonClearsCredited },
@@ -1554,9 +1402,26 @@ export function createCompletionProjectionJob(
       runesUsed: combatGrindCreditRes.runesUsed,
     },
   };
-  const petRows: NonNullable<CompletionEstimatePlan["petRows"]> = baseline.reuseContext.petRows.map((row) => ({
-    ...row,
-  }));
+  const pricedPets = new Map(baseline.reuseContext.petRows.map((row) => [row.petId, row]));
+  const petBlockers = new Map<string, string>();
+  for (const reason of baseline.evidence.pets) {
+    const separator = reason.indexOf(": ");
+    if (reason.startsWith("Pet ") && separator !== -1) {
+      petBlockers.set(reason.slice(4, separator), reason.slice(separator + 2));
+    }
+  }
+  const petRows: NonNullable<CompletionEstimatePlan["petRows"]> = Object.values(snapshot.pets)
+    .filter((pet) => !pet.unlocked)
+    .map((pet) => {
+      const priced = pricedPets.get(pet.id);
+      return priced ? { ...priced } : {
+        petId: pet.id,
+        petName: pet.name,
+        sourceKind: pet.sourceKind,
+        blocker: petBlockers.get(pet.id) ?? "No verified acquisition time for this pet.",
+      };
+    });
+  const caveFishDiscovery = estimateCaveFishDiscovery(snapshot);
   const itemDemandRows: NonNullable<CompletionEstimatePlan["itemDemandRows"]> = Object.values(
     snapshot.items
   )
@@ -1567,7 +1432,9 @@ export function createCompletionProjectionJob(
         itemId: item.id,
         itemName: item.name,
         source: src ? `${src.kind}:${src.sourceId}` : "unknown",
-        hours: baseline.reuseContext.unitHours.get(item.id) ?? 0,
+        ...(caveFishDiscovery && item.id === CAVE_FISH_ITEM_ID
+          ? { notes: "See Raw Cave Fish first discovery above." }
+          : { hours: baseline.reuseContext.unitHours.get(item.id) }),
       };
     });
   const monsterRows: NonNullable<CompletionEstimatePlan["monsterRows"]> = Object.values(
@@ -1582,16 +1449,14 @@ export function createCompletionProjectionJob(
     }));
 
   const baseFields = {
+    ...(caveFishDiscovery ? { caveFishDiscovery } : {}),
     gamemodeName: snapshot.gamemodeName,
     isSupportedMode: snapshot.isSupportedMode,
     unsupportedReason: snapshot.unsupportedReason,
     progressPercent,
     isComplete: false,
-    totalExpectedHours: baseline.totalExpectedHours,
-    totalActiveHours: baseline.totalActiveHours,
-    totalConcurrentWallHours: baseline.totalWallHours,
-    rngRange: baseline.rngRange,
-    categories: baseline.categories,
+    capePending: true,
+    categories: progressCategories(baseline.categories, baseline.evidence),
     combatSummary,
     economySummary,
     skillMasteryPlans: baseline.masteryPlans,
@@ -1606,6 +1471,13 @@ export function createCompletionProjectionJob(
 
   const initialPlan: CompletionEstimatePlan = {
     ...baseFields,
+    blockers: [...new Set([
+      ...snapshot.expansion?.unavailableBaselineEvidence ?? [],
+      ...snapshot.expansion?.unavailableActiveEffects ?? [],
+      ...combatSimRes.blockers,
+      ...baseFields.categories.flatMap(row => row.notes ? [row.notes] : []),
+    ])],
+    fidelityTier: config.simulationFidelity === "auto" ? "full" : config.simulationFidelity,
     computedAt: Date.now(),
     unlocksPending: true,
     advicePending: true,
@@ -1615,26 +1487,34 @@ export function createCompletionProjectionJob(
     unlockRoadmap: [],
   };
 
-  let projectedPlan: CompletionEstimatePlan | null = null;
-  const projectedAt = Math.max(Date.now(), initialPlan.computedAt + 1);
-  const assemble = (recs: UnlockRecommendationResult): CompletionEstimatePlan => ({
-    ...initialPlan,
-    computedAt: projectedAt,
-    unlocksPending: false,
-    advicePending: true,
-    bestLongTermUnlock: recs.bestLongTerm,
-    bestRoiUnlock: recs.bestRoi,
-    runnerUpUnlocks: recs.runnersUp,
-    unlockRoadmap: recs.unlockRoadmap,
-    fidelityTier: recs.fidelityTier,
-  });
+  const methods = options?.methods ?? createCurrentMethodsJob(snapshot, config);
+  let projectedPlan = initialPlan;
+  let finished = false;
+  function* projection(): Generator<CompletionEstimatePlan | undefined, CompletionEstimatePlan> {
+    while (!methods.stepBatch(0)) yield;
+    options?.onMethodsReady?.();
+    yield;
+    return yield* projectCape(initialPlan, snapshot, config, methods.methods);
+  }
+  const work = projection();
+  function stepBatch(budgetMs = 12): boolean {
+    if (finished) return true;
+    const deadline = performance.now() + budgetMs;
+    do {
+      const result = work.next();
+      if (result.value) projectedPlan = result.value;
+      if (result.done) return finished = true;
+      if (result.value && Number.isFinite(budgetMs)) break;
+    } while (performance.now() < deadline);
+    return false;
+  }
   return {
     initialPlan,
-    stepBatch: (budgetMs = 12) => evaluator.stepBatch(budgetMs),
-    get searchStopped() { return evaluator.searchStopped; },
-    snapshot: () => projectedPlan ?? assemble(evaluator.snapshot()),
-    finalize: () => {
-      projectedPlan ??= assemble(evaluator.finalize());
+    stepBatch,
+    searchStopped: false,
+    snapshot: () => projectedPlan,
+    finalize() {
+      stepBatch(Infinity);
       return projectedPlan;
     },
   };
@@ -1644,9 +1524,17 @@ export interface OverviewJob {
   initialPlan: CompletionEstimatePlan;
   /** The advertised running phase, without collecting its results. */
   readonly activePhase: keyof OverviewResult["phases"] | undefined;
+  readonly canRefine: boolean;
+  readonly methodsReady: boolean;
+  readonly suppliesReady: boolean;
+  readonly revision: number;
   stepBatch(ms: number): boolean;
+  refineBatch(ms: number): boolean;
+  prioritizeSupplies(): void;
+  takePets(): boolean;
+  returnPets(): void;
   snapshot(): OverviewResult;
-  /** Start a cooperatively sliced analysis after the overview settles with a complete method index. */
+  /** Start a cooperatively sliced analysis once its prerequisites are ready. */
   analysis(goal: AnalysisGoal): Generator<AnalysisResult | undefined, AnalysisResult>;
 }
 
@@ -1660,7 +1548,16 @@ export function createOverviewJob(
   deadline: number,
   now: () => number = () => performance.now(),
 ): OverviewJob {
-  const projection = createCompletionProjectionJob(snapshot, config);
+  const methodsJob = createCurrentMethodsJob(snapshot, config);
+  const projection = createCompletionProjectionJob(snapshot, config, {
+    methods: methodsJob,
+    onMethodsReady() {
+      if (settled.methods) return;
+      settled.methods = true;
+      phases.methods = "complete";
+      revision++;
+    },
+  });
   const initialPlan = projection.initialPlan;
   const skills = overviewSkillRows(snapshot);
   const baselineEnd = now();
@@ -1682,17 +1579,122 @@ export function createOverviewJob(
   const order = ["roadmap", "methods", "gp", "pets", "routes"] as const;
   let index = initialPlan.isComplete ? 1 : 0;
   let plan = initialPlan;
-  let methodsJob: CurrentMethodsJob | undefined;
   let gpJob: CurrentGpComparisonJob | undefined;
   let petJob: PetFarmJob | undefined;
   let gpResult: CurrentGpResult | undefined;
   let petResult: PetFarmAdvice | undefined;
   let routesSession: SkillcapeAdviceSession | undefined;
   let routesWork: Generator<void, void> | undefined;
+  let stockBudgetMs = 0;
   let terminal = false;
+  let revision = 0;
+  let refineIndex = 0;
+  let supplyPriority = false;
+  const settled = { roadmap: initialPlan.isComplete, methods: false, gp: false, pets: false, routes: false };
+  type RoundPhase = "roadmap" | "gp" | "pets";
+  interface PickRound { rounds: RecommendationRounds; stable: boolean; identity?: string }
+  const pickRounds: Record<RoundPhase, Map<string, PickRound>> = {
+    roadmap: new Map(), gp: new Map(), pets: new Map(),
+  };
+  const roundsInitialized = { roadmap: false, gp: false, pets: false };
+  const petRounds = createPetFarmRounds();
+  let petsDelegated = false;
   const started = { roadmap: false, methods: false, gp: false, pets: false, routes: false };
+  const liveGp: CurrentGpResult = { comparison: { rows: [] } };
 
-  /** Keep the completed index and frozen GP input for stock previews and later on-demand work. */
+  function updateGp(value: CurrentGpResult): void {
+    gpResult = value;
+    Object.assign(liveGp, { comparison: value.comparison, active: value.active, passive: value.passive, manual: value.manual });
+  }
+
+  /** Missing or not-yet-eligible picks stay unresolved until the shared scan exhausts. */
+  function chargeRounds(phase: RoundPhase, elapsed: number): { stable: boolean; changed: boolean } {
+    if (phase === "pets") {
+      const before = petRounds.revision;
+      const stable = petRounds.charge(elapsed, () => petJob?.snapshot() ?? {});
+      return { stable, changed: before !== petRounds.revision };
+    }
+    const slots = pickRounds[phase];
+    const add = (key: string) => {
+      if (!slots.has(key)) slots.set(key, { rounds: new RecommendationRounds(), stable: false });
+    };
+    if (!roundsInitialized[phase]) {
+      if (phase === "roadmap") {
+        // Funded upgrades have no acquisition duration, hence no independent ROI search.
+        add("longTerm");
+        add("roadmap");
+      } else {
+        const candidates = methodsJob!.methods.candidates;
+        const lanes = (["active", "passive"] as const).filter((lane) =>
+          candidates.some((method) => method.lane === lane));
+        for (const lane of lanes) add(lane);
+        if (config.allowManualBossClears) add("manual");
+        if (phase === "gp") {
+          // Any indexed skill can participate as a supplier to either earning lane.
+          const participants = new Set(candidates.flatMap((method) => [
+            ...method.leadSkillIds,
+            ...Object.keys(method.xp).filter((id) => method.xp[id]! > 0),
+          ]));
+          for (const lane of lanes) {
+            for (const skillId of participants) {
+              if (!snapshot.skills[skillId]?.unlocked) continue;
+              add(`${lane}:${skillId}:best`);
+              if (candidates.some((method) => method.lane === lane && method.leadSkillIds.includes(skillId))) {
+                add(`${lane}:${skillId}:direct`);
+              }
+              if (config.allowManualBossClears) add(`${lane}:${skillId}:manual`);
+            }
+          }
+        }
+        // An unknown or empty eligibility set must not be mistaken for exhaustion.
+        if (!lanes.length) add("unresolved");
+      }
+      roundsInitialized[phase] = true;
+    }
+
+    const values = new Map<string, unknown>();
+    if (phase === "roadmap") {
+      const projected = projection.snapshot();
+      if (projected.bestLongTermUnlock) {
+        values.set("longTerm", { pick: projected.bestLongTermUnlock, next: projected.nextStretch });
+        values.set("roadmap", { steps: projected.unlockRoadmap, next: projected.nextStretch });
+      }
+    } else if (phase === "gp") {
+      const result = gpJob?.snapshot();
+      if (result) {
+        for (const lane of ["active", "passive", "manual"] as const) {
+          const route = result[lane];
+          if (route) values.set(lane, {
+            pick: route.pick, methodId: route.method.id,
+            steps: route.supply.steps.map(({ method, batches }) => ({ methodId: method.id, batches })),
+          });
+        }
+        for (const row of result.comparison.rows) {
+          for (const field of ["best", "direct", "manual"] as const) {
+            values.set(`${row.lane}:${row.skillId}:${field}`, row[field]);
+          }
+        }
+      }
+    }
+
+    let changed = false;
+    for (const [key, slot] of slots) {
+      const current = actionableInstructions(values.get(key));
+      const identity = current === undefined ? undefined : JSON.stringify(current);
+      if (slot.stable && identity !== slot.identity) {
+        slot.rounds = new RecommendationRounds();
+        slot.stable = false;
+        changed = true;
+      }
+      const prior = slot.rounds.round;
+      if (slot.rounds.charge(elapsed, () => current)) slot.stable = true;
+      if (slot.rounds.round !== prior) changed = true;
+      slot.identity = identity;
+    }
+    return { stable: slots.size > 0 && [...slots.values()].every((slot) => slot.stable), changed };
+  }
+
+  /** Share the current GP object with stock previews and later on-demand work. */
   function overviewSession(): SkillcapeAdviceSession | undefined {
     if (phases.methods !== "complete") return undefined;
     const methods = methodsJob!.methods;
@@ -1700,9 +1702,7 @@ export function createOverviewJob(
       snapshot,
       methods,
       { ...config, routeDetours: false },
-      // Only stepBatch scans GP candidates. Finalizing an untouched job gives the session
-      // an empty ranking without publishing a GP comparison for the skipped phase.
-      gpResult ?? createGpComparisonJob(snapshot, methods, config).finalize(),
+      liveGp,
       { now },
     );
   }
@@ -1725,11 +1725,11 @@ export function createOverviewJob(
     }
     if (phases.methods === "running") phases.methods = "partial";
     if (phases.gp === "running") {
-      if (started.gp) gpResult = gpJob!.finalize();
+      if (started.gp) updateGp(gpJob!.snapshot());
       phases.gp = "partial";
     }
     if (phases.pets === "running") {
-      if (started.pets) petResult = petJob!.finalize();
+      if (started.pets) petResult = petJob!.snapshot();
       phases.pets = "partial";
     }
     if (phases.routes === "running") phases.routes = "partial";
@@ -1748,6 +1748,10 @@ export function createOverviewJob(
         return;
       }
       const next = order[index]!;
+      if (settled[next]) {
+        index++;
+        continue;
+      }
       const needsMethods = next === "gp" || next === "pets" || next === "routes";
       if ((needsMethods && phases.methods !== "complete") || time >= ends[next]) {
         phases[next] = "notRun";
@@ -1762,7 +1766,7 @@ export function createOverviewJob(
     terminal = true;
   }
 
-  function stepBatch(ms: number): boolean {
+  function stepInitial(ms: number): boolean {
     if (terminal) return true;
     const time = now();
     if (time >= deadline) {
@@ -1777,8 +1781,8 @@ export function createOverviewJob(
     if (time >= boundary) {
       if (state === "running" && started[phase]) {
         if (phase === "roadmap") plan = projection.snapshot();
-        if (phase === "gp") gpResult = gpJob!.finalize();
-        if (phase === "pets") petResult = petJob!.finalize();
+        if (phase === "gp") updateGp(gpJob!.snapshot());
+        if (phase === "pets") petResult = petJob!.snapshot();
         phases[phase] = "partial";
       } else {
         phases[phase] = "notRun";
@@ -1797,7 +1801,6 @@ export function createOverviewJob(
         done = projection.stepBatch(slice);
         break;
       case "methods":
-        methodsJob ??= createCurrentMethodsJob(snapshot, config);
         done = methodsJob.stepBatch(slice);
         break;
       case "gp":
@@ -1818,8 +1821,9 @@ export function createOverviewJob(
     }
     if (done) {
       if (phase === "roadmap") plan = projection.snapshot();
-      if (phase === "gp") gpResult = gpJob!.finalize();
-      if (phase === "pets") petResult = petJob!.finalize();
+      if (phase === "gp") updateGp(gpJob!.snapshot());
+      if (phase === "pets") petResult = petJob!.snapshot();
+      settled[phase] = true;
       phases[phase] = phase === "roadmap" && projection.searchStopped ? "partial" : "complete";
       plan = withCurrentAdvice(plan, gpResult, petResult);
       index++;
@@ -1828,20 +1832,189 @@ export function createOverviewJob(
     return terminal;
   }
 
+  function stepBatch(ms: number): boolean {
+    if (terminal) return true;
+    // A focused supply request hands off the same checkpoints immediately;
+    // otherwise the legacy initial phase boundaries remain unchanged.
+    if (supplyPriority) {
+      settleDeadline();
+      revision++;
+      return true;
+    }
+    const before = now();
+    const previousPhase = order[index];
+    // Stock previews need only the index. Alternate by active time, not call
+    // count: 64 cheap stock steps often use only a fraction of a search slice.
+    // Keep the absolute phase boundaries and never charge stock time to a pick.
+    const ranking = previousPhase === "gp" || previousPhase === "pets";
+    if (ranking && started[previousPhase] && !settled.routes && stockBudgetMs > 0 &&
+        ms > 0 && before < ends[previousPhase]) {
+      const starting = !started.routes;
+      started.routes = true;
+      phases.routes = "running";
+      if (stepRoutes(Math.min(before + Math.min(12, stockBudgetMs, ms), ends[previousPhase]))) {
+        settled.routes = true;
+        phases.routes = "complete";
+      }
+      if (starting || settled.routes) revision++;
+      const after = now();
+      // Many small batches run within one browser clock tick. Charge at least
+      // one 100 μs tick rather than forfeiting the rest of the stock turn.
+      stockBudgetMs -= Math.max(0.1, after - before);
+      if (after >= deadline) settleDeadline();
+      return terminal;
+    }
+    const previousState = previousPhase && phases[previousPhase];
+    const priorProjection = previousPhase === "roadmap" ? projection.snapshot() : undefined;
+    const gpRevision = gpJob?.revision ?? 0;
+    const petRevision = petJob?.revision ?? 0;
+    const routeRevision = routesSession?.overviewRevision ?? 0;
+    const done = stepInitial(ms);
+    if (!done && previousPhase === "gp" && gpJob && gpRevision !== gpJob.revision) {
+      updateGp(gpJob.snapshot());
+      plan = withCurrentAdvice(plan, gpResult, petResult);
+    }
+    if (!done && previousPhase === "pets" && petJob && petRevision !== petJob.revision) {
+      petResult = petJob.snapshot();
+      plan = withCurrentAdvice(plan, gpResult, petResult);
+    }
+    const elapsed = Math.max(0, now() - before);
+    // A single supplier expansion can overrun its requested slice. Account
+    // for the time it actually used, still yielding every stock batch.
+    if (ranking && !settled.routes && previousPhase === order[index] && ms > 0) {
+      stockBudgetMs = elapsed || Math.min(12, ms);
+    }
+    if (priorProjection && priorProjection !== projection.snapshot()) revision++;
+    // Indexing and the first funded baseline are prerequisites, not detour search time.
+    if ((previousPhase === "roadmap" && !priorProjection?.capePending) || previousPhase === "gp" || previousPhase === "pets") {
+      if (chargeRounds(previousPhase, elapsed).changed) revision++;
+    }
+    if (previousPhase !== order[index] || (previousPhase && phases[previousPhase] !== previousState) ||
+      gpRevision !== (gpJob?.revision ?? 0) || petRevision !== (petJob?.revision ?? 0) ||
+      routeRevision !== (routesSession?.overviewRevision ?? 0) || done) revision++;
+    return done;
+  }
+
+  function refineBatch(ms: number): boolean {
+    if (!terminal) return stepBatch(ms) && !order.some((phase) => !settled[phase]);
+    if (!(ms > 0)) return !order.some((phase) => !settled[phase]);
+    let phase: typeof order[number] | undefined;
+    if (!settled.methods) {
+      phase = "methods";
+    } else if (supplyPriority && !settled.gp) {
+      phase = "gp";
+    } else {
+      for (let n = 0; n < order.length; n++) {
+        const candidate = order[refineIndex++ % order.length]!;
+        if (!settled[candidate]) { phase = candidate; break; }
+      }
+    }
+    if (!phase) return true;
+
+    const before = now();
+    const slice = Math.min(12, ms);
+    const pricing = phase === "roadmap" && projection.snapshot().capePending;
+    let done = false;
+    let changed = phases[phase] !== "running";
+    phases[phase] = "running";
+    started[phase] = true;
+    switch (phase) {
+      case "roadmap": {
+        const prior = projection.snapshot();
+        done = projection.stepBatch(slice);
+        plan = projection.snapshot();
+        changed ||= prior !== plan;
+        break;
+      }
+      case "methods":
+        done = methodsJob.stepBatch(slice);
+        break;
+      case "gp": {
+        gpJob ??= createGpComparisonJob(snapshot, methodsJob!.methods, config);
+        const prior = gpJob.revision;
+        done = gpJob.stepBatch(slice);
+        changed ||= prior !== gpJob.revision;
+        if (changed || done) updateGp(gpJob.snapshot());
+        break;
+      }
+      case "pets": {
+        petJob ??= createPetFarmJob(snapshot, methodsJob!.methods, config);
+        const prior = petJob.revision;
+        done = petJob.stepBatch(slice);
+        changed ||= prior !== petJob.revision;
+        if (changed || done) petResult = petJob.snapshot();
+        break;
+      }
+      case "routes": {
+        const session = overviewSession()!;
+        const prior = session.overviewRevision;
+        done = stepRoutes(before + slice);
+        changed ||= prior !== session.overviewRevision;
+        break;
+      }
+    }
+    const elapsed = Math.max(0, now() - before);
+    if (!pricing && (phase === "roadmap" || phase === "gp" || phase === "pets")) {
+      const result = chargeRounds(phase, elapsed);
+      changed ||= result.changed;
+      if (result.stable && !done) {
+        settled[phase] = true;
+        phases[phase] = "partial";
+        changed = true;
+      }
+    }
+    if (done) {
+      settled[phase] = true;
+      phases[phase] = "complete";
+      changed = true;
+    }
+    if (settled.gp) supplyPriority = false;
+    plan = { ...withCurrentAdvice(plan, gpResult, petResult), unlocksPending: false, advicePending: false };
+    if (changed) revision++;
+    return !order.some((key) => !settled[key]);
+  }
+
   return {
     initialPlan,
     get activePhase() { return terminal ? undefined : order[index]; },
+    get canRefine() { return order.some((phase) => !settled[phase]); },
+    get methodsReady() { return settled.methods; },
+    get suppliesReady() { return settled.methods && settled.gp; },
+    get revision() { return revision + (routesSession?.overviewRevision ?? 0); },
+    prioritizeSupplies() { supplyPriority = true; },
+    takePets() {
+      if (started.pets || settled.pets) return false;
+      petsDelegated = true;
+      settled.pets = true;
+      phases.pets = "complete";
+      revision++;
+      if (!terminal && order[index] === "pets") {
+        index++;
+        promoteNext();
+      }
+      return true;
+    },
+    returnPets() {
+      if (!petsDelegated) return;
+      petsDelegated = false;
+      settled.pets = false;
+      phases.pets = "pending";
+      revision++;
+    },
     stepBatch,
+    refineBatch,
     snapshot() {
       const visiblePlan = phases.roadmap === "running" && started.roadmap
-        ? { ...projection.snapshot(), unlocksPending: true }
+        ? { ...withCurrentAdvice(projection.snapshot(), gpResult, petResult), unlocksPending: !terminal }
         : plan;
       return structuredClone({ plan: visiblePlan, skills: routesSession?.overviewSkills() ?? skills, phases });
     },
     analysis(goal) {
-      if (!terminal) throw new Error("Wait for the overview to finish before starting analysis.");
       const session = overviewSession();
       if (!session) throw new Error("Method indexing did not finish; analysis is unavailable.");
+      if (goal.kind === "supplies" && !settled.gp) {
+        throw new Error("GP comparison has not settled; supply analysis is unavailable.");
+      }
       return session.analysis(goal);
     },
   };
@@ -1850,9 +2023,11 @@ export function createOverviewJob(
 /** Start a fast Base Game completion baseline followed by unlocks and current-save advice. */
 export function createCompletionPlanJob(
   snapshot: CompletionSnapshot,
-  config: EstimatorConfig
+  config: EstimatorConfig,
+  options?: CreateCompletionPlanOptions,
 ): CompletionPlanJob {
-  return createPlanAdviceJob(snapshot, config, createCompletionProjectionJob(snapshot, config));
+  const methodsJob = createCurrentMethodsJob(snapshot, config);
+  return createPlanAdviceJob(snapshot, config, createCompletionProjectionJob(snapshot, config, { methods: methodsJob }), methodsJob, options?.onStage);
 }
 
 /**

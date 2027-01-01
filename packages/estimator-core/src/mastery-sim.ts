@@ -1,24 +1,32 @@
 import { simulateFarmingMastery } from "./farming-township-sim.ts";
 import { resolveSummoningSynergy, summoningSynergyUse } from "./current-summoning-synergy.ts";
 import { dragonhideInputQuantity, isDragonhideCraft, PIG_MONKEY_SYNERGY } from "./dragonhide-cost.ts";
+import { acceptsAgilityPair, activeBuiltCourse } from "./agility.ts";
+import { verifiedCoalRecipe } from "./smithing-cost.ts";
+import { alternativeRecipes, requiresAlternativeCost } from "./snapshot.ts";
 import {
   BASE_GAME_MASTERY_CAP,
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
   DEFAULT_THIEVING_PERCEPTION,
-  LEVEL_99_XP,
+  awardsToExceed,
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
-  cookingSuccessRatio,
+  cookingActionSuccessRatio,
+  COOKING_CAP_BLOCKER,
+  COOKING_GLOVE_BONUS_PCT,
+  FISHING_ROLL_BLOCKER,
   evaluateThievingCycleSeconds,
   fishingActionChances,
   fishingAreaAccessible,
   fishingAreaForAction,
   masteryFormulaCounts,
+  unlockedMasteryActions,
   masteryTokenPoolXpPerAction,
   masteryXpPerAction,
   modifyInterval,
   modifyXp,
+  perfectCookRatio,
   xpForLevel,
   xpToLevel,
 } from "./rates.ts";
@@ -202,10 +210,96 @@ export function emptySimModifiers(): SimModifiers {
 export const DEFAULT_UNIT_HOURS = 0.002;
 const GP_PER_HOUR = 4_500_000;
 const MAX_ITERATIONS = 2500;
-const LEVEL_STEP = 16;
 const POOL_SPEND_FLOOR_PCT = 95;
 const FIREMAKING_ID = "melvorD:Firemaking";
 const WOODCUTTING_ID = "melvorD:Woodcutting";
+const BASE_TREES = new Set(["Normal", "Oak", "Willow", "Teak", "Maple", "Mahogany", "Yew", "Magic", "Redwood"]
+  .map((tree) => `melvorD:${tree}`));
+const MASTERY_LEVELS = Array.from({ length: 98 }, (_, i) => i + 2);
+const POOL_TIERS = [10, 25, 50, 95];
+
+/** Single-tree controls in woodcutting-observations.md. */
+export function woodcuttingCrossings(snapshot: CompletionSnapshot, skill: SkillSnapshot, act: MasteryActionSnapshot,
+  mods: SimModifiers) {
+  if (skill.id !== WOODCUTTING_ID || !BASE_TREES.has(act.id) || snapshot.gamemodeId !== "melvorD:Standard" ||
+    snapshot.globalModifiers.halveSkillInterval || snapshot.globalModifiers.halveMasteryXp ||
+    skill.intervalModPct || skill.flatIntervalModMs || mods.globalIntervalPct || mods.skillIntervalBonusPct[skill.id] ||
+    mods.skillFlatIntervalMs[skill.id] || mods.globalMasteryXpPct || mods.skillMasteryBonusPct[skill.id] ||
+    mods.globalDoublingPct || mods.skillDoublingBonusPct[skill.id] || mods.skillDoubleItemsFlag[skill.id] ||
+    skill.masteryXpModPct !== (skill.masteryPoolXp >= skill.baseMasteryPoolCap * 0.1 ? 5 : 0) ||
+    skill.doublingPct !== (skill.masteryPoolXp >= skill.baseMasteryPoolCap * 0.25 ? 5 : 0)) return undefined;
+  return { masteryLevels: MASTERY_LEVELS, poolPcts: POOL_TIERS };
+}
+
+const RECIPE_CROSSINGS = { masteryLevels: MASTERY_LEVELS, poolPcts: POOL_TIERS };
+
+/** Captured cape inputs are already priced. Only project the ordinary cape onto a listed recipe. */
+export function smithingCostsSupported(act: MasteryActionSnapshot, mods: SimModifiers, snapshot: CompletionSnapshot): boolean {
+  if (act.smithingModifiers && !act.smithingModifiers.pricedCape) return false;
+  if (!mods.smithingCoalCostPct) return true;
+  const coal = act.inputs.find((input) => input.itemId === "melvorD:Coal_Ore");
+  return !coal || (!act.smithingModifiers && mods.smithingCoalCostPct === -50 &&
+    snapshot.gamemodeId === "melvorD:Standard" && snapshot.skills[SMITHING_ID]?.level === 99 &&
+    verifiedCoalRecipe(act.id, coal.quantity));
+}
+
+/** Ordinary Standard recipes and unclaimed tokens; see smithing-crossings.md and smithing-coal.md. */
+export function smithingCrossings(snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers, act?: MasteryActionSnapshot) {
+  if (act ? !smithingCostsSupported(act, mods, snapshot) || act.smithingModifiers?.additionalProductChancePct :
+    skill.masteryActions.some((candidate) => !smithingCostsSupported(candidate, mods, snapshot) ||
+      candidate.smithingModifiers?.additionalProductChancePct)) return undefined;
+  if (skill.id !== SMITHING_ID || skill.level < 98 || skill.level > 99 || skill.flatIntervalModMs ||
+      !ordinaryRecipeRates(snapshot, skill, mods)) return undefined;
+  const pool = skill.masteryPoolXp;
+  const cap = skill.baseMasteryPoolCap;
+  if (skill.preservationPct !== (pool >= cap * 0.5 ? 10 : pool >= cap * 0.25 ? 5 : 0) ||
+    skill.doublingPct !== (pool >= cap * 0.95 ? 10 : 0)) return undefined;
+  return RECIPE_CROSSINGS;
+}
+
+/** Only the unboosted recipe controls isolate mastery and pool changes. */
+function ordinaryRecipeRates(snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers): boolean {
+  if (snapshot.gamemodeId !== "melvorD:Standard" || snapshot.globalModifiers.halveSkillInterval ||
+    snapshot.globalModifiers.halveMasteryXp || snapshot.globalModifiers.halveSkillXp ||
+    snapshot.activePotions?.[skill.id]?.charges || snapshot.activeSummoningSynergyKey ||
+    skill.intervalModPct || skill.flatPrimaryQty || skill.primaryQtyPct ||
+    mods.globalIntervalPct || mods.skillIntervalBonusPct[skill.id] || mods.skillFlatIntervalMs[skill.id] ||
+    mods.globalMasteryXpPct || mods.skillMasteryBonusPct[skill.id] ||
+    mods.globalPreservationPct || mods.skillPreservationBonusPct[skill.id] ||
+    mods.globalDoublingPct || mods.skillDoublingBonusPct[skill.id] || mods.skillDoubleItemsFlag[skill.id] ||
+    mods.skillFlatBasePrimaryQty[skill.id] || mods.skillFlatAdditionalPrimaryQty[skill.id] ||
+    mods.skillAdditionalProductPct[skill.id] || !skill.baseMasteryPoolCap) return false;
+  return skill.masteryXpModPct === (skill.masteryPoolXp >= skill.baseMasteryPoolCap * 0.1 ? 5 : 0);
+}
+
+/** Preservation points relative to mastery 1; see fletching-crossings.md. */
+export function fletchingPreservation(level: number): number {
+  return Math.max(0, level - 1) * 0.2 + (level >= 99 ? 5 : 0);
+}
+
+/** Base Game actions in the measured Standard starts, without external boosts. */
+export function fletchingCrossings(snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers,
+  act: MasteryActionSnapshot) {
+  if (skill.id !== FLETCHING_ID || (skill.level !== 1 && skill.level !== 98 && skill.level !== 99) ||
+      !(act.id.startsWith("melvorF:") || act.id.startsWith("melvorD:")) || act.baseIntervalMs !== 2000 ||
+      skill.preservationPct || skill.doublingPct || skill.xpModPct || mods.globalSkillXpPct ||
+      mods.nonCombatSkillXpPct || mods.skillXpBonusPct[skill.id] ||
+      skill.flatIntervalModMs !== (skill.masteryPoolXp >= skill.baseMasteryPoolCap * 0.95 ? -200 : 0) ||
+      !ordinaryRecipeRates(snapshot, skill, mods)) return undefined;
+  return RECIPE_CROSSINGS;
+}
+
+/** Only the two controlled obstacles have verified tier transitions through 99 without passive penalties. */
+export function agilityCrossings(snapshot: CompletionSnapshot, skill: SkillSnapshot, act: MasteryActionSnapshot,
+  mods: SimModifiers) {
+  if (snapshot.gamemodeId !== "melvorD:Standard" ||
+      !(act.id === "melvorF:CargoNet" || act.id === "melvorF:RopeJump") ||
+      skill.intervalModPct || skill.flatIntervalModMs || mods.globalIntervalPct || mods.skillIntervalBonusPct[skill.id] ||
+      mods.skillFlatIntervalMs[skill.id] || snapshot.globalModifiers.halveSkillInterval ||
+      snapshot.globalModifiers.halveMasteryXp || mods.globalMasteryXpPct || mods.skillMasteryBonusPct[skill.id] ||
+      skill.masteryXpModPct !== (skill.masteryPoolXp >= skill.baseMasteryPoolCap * 0.1 ? 5 : 0)) return undefined;
+  return { masteryLevels: MASTERY_LEVELS, poolPcts: POOL_TIERS };
+}
 const FISHING_ID = "melvorD:Fishing";
 const COOKING_ID = "melvorD:Cooking";
 const FLETCHING_ID = "melvorD:Fletching";
@@ -250,8 +344,23 @@ export function rawActionIntervalMs(
   const level = opts.level ?? act.masteryLevel;
   const dynFlat = opts.dynamicFlatMs ?? 0;
   const pct = mods.globalIntervalPct + sumRecord(mods.skillIntervalBonusPct, skill.id) + (opts.dynamicPct ?? 0);
-  const flat = mods.skillFlatIntervalMs[skill.id] ?? 0;
-  if (act.currentIntervalMs !== undefined) {
+  const fishing = skill.id === FISHING_ID ? act.fishingInterval : undefined;
+  if (fishing !== undefined) {
+    const percent = fishing.modifierPct + pct;
+    const flat = fishing.flatMs + sumRecord(mods.skillFlatIntervalMs, skill.id) + dynFlat;
+    // Fishing samples uniformly across the tick-rounded endpoints, not a rounded mean.
+    return (modifyInterval(fishing.minMs, percent, flat, globalHalve) +
+      modifyInterval(fishing.maxMs, percent, flat, globalHalve)) / 2;
+  }
+  // The tree that earns 99 still takes its old interval. A captured interval
+  // already includes the reduction if the tree had reached 99 at capture.
+  const woodReduction = skill.id === WOODCUTTING_ID && level >= BASE_GAME_MASTERY_CAP &&
+    (act.currentIntervalMs === undefined || (act.capturedMasteryLevel ?? act.masteryLevel) < BASE_GAME_MASTERY_CAP)
+    ? 200 : 0;
+  const flat = (mods.skillFlatIntervalMs[skill.id] ?? 0) - woodReduction;
+  const agility = skill.id === "melvorD:Agility";
+  const changedTier = agility && Math.floor(level / 10) !== Math.floor((act.capturedMasteryLevel ?? act.masteryLevel) / 10);
+  if (act.currentIntervalMs !== undefined && !changedTier) {
     let ms = act.currentIntervalMs;
     if (skill.id === FIREMAKING_ID) {
       // Firemaking grants -0.1% of the base interval per mastery level.
@@ -261,10 +370,10 @@ export function rawActionIntervalMs(
     ms = Math.floor(ms / 50) * 50;
     return Math.max(250, ms);
   }
-  const fmLevelPct = skill.id === FIREMAKING_ID ? -0.1 * level : 0;
+  const levelPct = skill.id === FIREMAKING_ID ? -0.1 * level : agility ? -3 * Math.floor(level / 10) : 0;
   return modifyInterval(
     act.baseIntervalMs,
-    skill.intervalModPct + pct + fmLevelPct,
+    skill.intervalModPct + pct + levelPct,
     skill.flatIntervalModMs + flat + dynFlat,
     globalHalve
   );
@@ -395,11 +504,13 @@ export function actionDoublingMultiplier(
   const masteryDblBonus =
     skill.id === MINING_ID
       ? Math.floor(Math.min(masteryLevel, 90) / 10) + (masteryLevel >= 99 ? 6 : 0)
-      : skill.id === WOODCUTTING_ID || skill.id === FISHING_ID
-        ? (skill.id === FISHING_ID && masteryLevel >= 99 ? 0 : masteryLevel * 0.4)
-        : skill.id === SMITHING_ID
-          ? Math.floor(masteryLevel / 5) * 0.25 + (masteryLevel >= 99 ? 5 : 0)
-          : 0;
+      : skill.id === WOODCUTTING_ID
+        ? 5 * Math.floor(Math.min(masteryLevel, 90) / 10)
+        : skill.id === FISHING_ID
+          ? (masteryLevel >= 99 ? 0 : masteryLevel * 0.4)
+          : skill.id === SMITHING_ID
+            ? 5 * Math.floor((Math.min(masteryLevel, 90) + 10) / 20) + (masteryLevel >= 99 ? 10 : 0)
+            : 0;
   const dblPct =
     skill.doublingPct +
     mods.globalDoublingPct +
@@ -407,7 +518,7 @@ export function actionDoublingMultiplier(
     masteryDblBonus;
   return effectiveDoublingMultiplier(dblPct, false) *
     (skill.id === FISHING_ID && masteryLevel >= 99 ? 2 : 1) *
-    (mods.skillDoubleItemsFlag[skill.id] ? 2 : 1);
+    (mods.skillDoubleItemsFlag[skill.id] || (skill.id === FISHING_ID && skill.fishingDoubleItems) ? 2 : 1);
 }
 
 /**
@@ -418,18 +529,51 @@ export function actionOutputQuantity(
   skill: SkillSnapshot,
   act: MasteryActionSnapshot,
   mods: SimModifiers,
-  masteryLevel: number = act.masteryLevel
+  masteryLevel: number = act.masteryLevel,
+  poolXp: number = skill.masteryPoolXp
 ): number {
-  const rcMasteryExtra =
-    skill.id === "melvorD:Runecrafting" ? Math.floor(masteryLevel / 15) : 0;
+  // Category bonuses are not part of the captured skill-wide quantity.
+  const fletchingExtra = skill.id === FLETCHING_ID && skill.baseMasteryPoolCap > 0 &&
+    ((act.category === "melvorF:Javelins" && poolXp >= skill.baseMasteryPoolCap * 0.25) ||
+     (act.category === "melvorF:Bolts" && poolXp >= skill.baseMasteryPoolCap * 0.5)) ? 1 : 0;
+  const rcMasteryExtra = skill.id === "melvorD:Runecrafting"
+    ? Math.floor(Math.min(masteryLevel, 90) / 15) + (masteryLevel >= 99 ? 4 : 0)
+    : skill.id === SUMMONING_ID && masteryLevel >= 99 ? 10 : 0;
   const baseOut =
     Math.max(1, act.productQty) +
-    rcMasteryExtra +
+    rcMasteryExtra + fletchingExtra +
     skill.flatPrimaryQty +
     (mods.skillFlatBasePrimaryQty[skill.id] ?? 0);
-  const qtyScale = 1 + (skill.primaryQtyPct + (mods.skillAdditionalProductPct[skill.id] ?? 0)) / 100;
+  const extraChance = mods.skillAdditionalProductPct[skill.id] ?? 0;
+  const qtyScale = 1 + (skill.primaryQtyPct + (skill.id === FISHING_ID ? 0 : extraChance)) / 100;
   const extraFlat = mods.skillFlatAdditionalPrimaryQty[skill.id] ?? 0;
-  return Math.max(0, (baseOut * qtyScale + extraFlat) * actionDoublingMultiplier(skill, act, mods, masteryLevel));
+  const doubled = (baseOut * qtyScale + extraFlat) * actionDoublingMultiplier(skill, act, mods, masteryLevel);
+  // Fishing's additional resource is awarded after all primary-catch doubling.
+  const fishingExtra = skill.id === FISHING_ID ? ((skill.fishingAdditionalPrimaryPct ?? 0) + extraChance) / 100 : 0;
+  const extraBar = act.smithingModifiers?.pricedCape ? act.smithingModifiers.additionalProductChancePct / 100 : 0;
+  return Math.max(0, doubled + fishingExtra + extraBar);
+}
+
+function alternativeProductDependencies(snapshot: CompletionSnapshot): Set<string> {
+  const products = new Set<string>(["melvorF:Arrow_Shafts"]);
+  for (const skill of Object.values(snapshot.skills)) {
+    for (const act of skill.masteryActions) {
+      if (act.productId && requiresAlternativeCost(act)) products.add(act.productId);
+    }
+  }
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const skill of Object.values(snapshot.skills)) {
+      for (const act of skill.masteryActions) {
+        if (act.productId && !products.has(act.productId) &&
+            act.inputs.some((input) => products.has(input.itemId))) {
+          products.add(act.productId);
+          changed = true;
+        }
+      }
+    }
+  }
+  return products;
 }
 
 /**
@@ -503,6 +647,9 @@ export function computeItemUnitHours(
   setMin("melvorF:Stardust", stdPerAct > 0 ? astAvgSec / 3600 / stdPerAct : 0.0038);
   setMin("melvorF:Golden_Stardust", goldPerAct > 0 ? astAvgSec / 3600 / goldPerAct : 0.005);
 
+  // Missing prices in this dependency chain must not fall back to a guessed input price.
+  const alternativeProducts = alternativeProductDependencies(snapshot);
+
   for (let pass = 0; pass < 6; pass += 1) {
     let maxRelDelta = 0;
     for (const skill of Object.values(snapshot.skills)) {
@@ -518,8 +665,14 @@ export function computeItemUnitHours(
         effectiveDoublingMultiplier(
           skill.doublingPct + mods.globalDoublingPct + sumRecord(mods.skillDoublingBonusPct, skill.id)
         ) * (mods.skillDoubleItemsFlag[skill.id] ? 2 : 1);
-      for (const act of skill.masteryActions) {
-        if (!act.productId) continue;
+      for (const original of skill.masteryActions) {
+        if (!original.productId || original.levelReq > skill.level) continue;
+        const variants = requiresAlternativeCost(original) ? alternativeRecipes(original) : [original];
+        for (const act of variants) {
+        if (skill.id === SMITHING_ID && !smithingCostsSupported(act, mods, snapshot)) continue;
+        // Tablet recipes need one explicitly selected non-shard input and currency costs;
+        // the generic recipe-pricer below has neither.
+        if (skill.id === SUMMONING_ID) continue;
         const actIntMs = effectiveActionIntervalMs(skill, act, mods, snapshot.globalModifiers.halveSkillInterval, {
           globalMods: snapshot.globalModifiers,
         });
@@ -527,14 +680,22 @@ export function computeItemUnitHours(
         // tree selection the snapshot cannot observe, and tree capacity alone must not stretch it.
         const intervalH = actIntMs / 3_600_000;
         let inputsH = 0;
+        const actionPres = skill.id === FLETCHING_ID
+          ? preservationRatio(skill, mods, fletchingPreservation(act.masteryLevel)) : pres;
         const coalScale = skill.id === SMITHING_ID ? Math.max(0, 1 + mods.smithingCoalCostPct / 100) : 1;
         const pigMonkey = skill.id === "melvorD:Crafting" && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY && isDragonhideCraft(act)
           ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", mods)
           : undefined;
+        if (act.inputs.some((inp) => !map.has(inp.itemId) &&
+          (alternativeProducts.has(inp.itemId) ||
+            (requiresAlternativeCost(original) && !map.has(inp.itemId)) ||
+            snapshot.skills[FISHING_ID]?.masteryActions.some((fish) => fish.productId === inp.itemId) ||
+            snapshot.skills[SMITHING_ID]?.masteryActions.some((smith) =>
+              smith.productId === inp.itemId && !smithingCostsSupported(smith, mods, snapshot))))) continue;
         for (const inp of act.inputs) {
           const base = inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * coalScale : inp.quantity;
           const qty = dragonhideInputQuantity(!!pigMonkey, skill.id, act, inp.itemId, base);
-          inputsH += (map.get(inp.itemId) ?? DEFAULT_UNIT_HOURS) * qty * (1 - pres);
+          inputsH += (map.get(inp.itemId) ?? DEFAULT_UNIT_HOURS) * qty * (1 - actionPres);
         }
         if (pigMonkey) {
           const use = summoningSynergyUse(snapshot, pigMonkey, actIntMs, 2, 1, mods);
@@ -544,26 +705,47 @@ export function computeItemUnitHours(
         const flatBase = sumRecord(mods.skillFlatBasePrimaryQty, skill.id);
         const flatAdd = sumRecord(mods.skillFlatAdditionalPrimaryQty, skill.id);
         let output = Math.max(1, (act.productQty + flatBase) * dbl + addProd + flatAdd);
-        if (skill.id === MINING_ID) {
+        if (skill.id === MINING_ID || skill.id === SMITHING_ID || skill.id === FLETCHING_ID) {
           output = actionOutputQuantity(skill, act, mods);
+        } else if (skill.id === COOKING_ID) {
+          const pigMole = snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig";
+          // A recurring unit price cannot rely on a finite stack of equipped charges.
+          const success = cookingActionSuccessRatio(act, (mods.successfulCookChancePct ?? 0) -
+            (snapshot.activeCookingGloveCharges ? COOKING_GLOVE_BONUS_PCT : 0), pigMole);
+          if (success === undefined) continue;
+          if (pigMole) {
+            const synergy = resolveSummoningSynergy(snapshot, "melvorF:Mole|melvorF:Pig", "melvorF:Pig", "melvorF:Mole", mods);
+            if (!synergy) continue;
+            const use = summoningSynergyUse(snapshot, synergy, actIntMs, 2, 1, mods);
+            if (Object.keys(use.inputs).some((id) => !map.has(id))) continue;
+            for (const id in use.inputs) inputsH += map.get(id)! * use.inputs[id]!;
+          }
+          const perfect = perfectCookRatio(act, mods.perfectCookChancePct);
+          const food = actionOutputQuantity(skill, act, mods) * success;
+          if (act.perfectProductId && perfect > 0) {
+            setMin(act.perfectProductId, (intervalH + inputsH) / (food * perfect));
+          }
+          output = food * (1 - perfect);
+          if (!(output > 0)) continue;
         } else if (skill.id === FISHING_ID) {
           const area = fishingAreaForAction(snapshot, act);
-          if (area && !fishingAreaAccessible(snapshot, area)) continue;
-          const chances = area && fishingActionChances(snapshot, skill, act, area,
+          if (!area || !fishingAreaAccessible(snapshot, area)) continue;
+          const chances = fishingActionChances(snapshot, skill, act, area,
             snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
-          if (area && !chances) continue;
-          output = actionOutputQuantity(skill, act, mods) * (chances?.fish ?? 1);
+          if (!chances) continue;
+          output = actionOutputQuantity(skill, act, mods) * chances.fish;
           if (!(output > 0)) continue;
         }
         const h = (intervalH + inputsH) / output;
-        const cur = map.get(act.productId);
+        const cur = map.get(act.productId!);
         if (cur === undefined || h < cur) {
           if (cur !== undefined && cur > 0) {
             maxRelDelta = Math.max(maxRelDelta, (cur - h) / cur);
           } else {
             maxRelDelta = 1;
           }
-          map.set(act.productId, h);
+          map.set(act.productId!, h);
+        }
         }
       }
     }
@@ -597,6 +779,9 @@ export function buildBankAllocations(
   const bank = new Map<string, number>();
   for (const item of Object.values(snapshot.items)) {
     if (item.bankQty > 0) bank.set(item.id, item.bankQty);
+  }
+  for (const [id, qty] of Object.entries(snapshot.activeCookingTablets ?? {})) {
+    bank.set(id, (bank.get(id) ?? 0) + qty);
   }
   const demand = new Map<string, number>();
   for (const item of Object.values(snapshot.items)) {
@@ -646,14 +831,6 @@ export function computeDepletionPenaltyHours(
   return penalty;
 }
 
-interface ActState {
-  act: MasteryActionSnapshot;
-  xp: number;
-  level: number;
-  startLevel: number;
-  startXp: number;
-}
-
 export interface SimulateSkillParams {
   snapshot: CompletionSnapshot;
   skill: SkillSnapshot;
@@ -682,6 +859,8 @@ export interface SimulateSkillResult {
   reachedTarget: boolean;
   /** Number of actions in this skill that crossed from <99 to 99 during this simulation. */
   newlyMaxedCount?: number;
+  /** Missing evidence or unreachable action that prevents a complete mastery projection. */
+  blocker?: string;
 }
 
 function fmtK(n: number): string {
@@ -709,30 +888,27 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
       dailyUptimeHours: params.dailyUptimeHours,
     });
   }
-  const target99Xp = xpForLevel(BASE_GAME_MASTERY_CAP);
+  const poolTargetXp = xpForLevel(BASE_GAME_MASTERY_CAP) + 1;
   const halveInterval = snapshot.globalModifiers.halveSkillInterval;
   const isFiremaking = skill.id === FIREMAKING_ID;
   const baseCap = Math.max(1, skill.baseMasteryPoolCap);
   const effCap = Math.max(baseCap, skill.effectiveMasteryPoolCap);
-  // Iteration and pool logic stay on the modeled base-game action set; the formula's U/N inputs
-  // follow the same convention (rates.masteryFormulaCounts, mirrored at every other call site).
+  // Only Base Game actions are goals. The full entitled realm sets their mastery rates.
   const formula = masteryFormulaCounts(skill);
   const maxLevelsSum = formula.trueTotalActions * BASE_GAME_MASTERY_CAP;
   const currentOffItemPct = snapshot.globalModifiers.offItemChancePct;
   const simOffItemPct = currentOffItemPct + mods.offItemChancePct;
-  // The captured chance carries the game's realm-unlocked basis; scale it to the modeled
-  // action count so an expansion-inflated realm cannot over-credit base-game token rolls.
+  // Normalize the captured chance per unlocked action before applying later unlocks.
   const liveTokenChancePct =
     skill.masteryTokenChancePct > 0 && skill.realmUnlockedMasteryActions > 0
-      ? (skill.masteryTokenChancePct * formula.unlockedActions) / skill.realmUnlockedMasteryActions
+      ? skill.masteryTokenChancePct / skill.realmUnlockedMasteryActions
       : 0;
   const tokenChancePct =
     liveTokenChancePct > 0
       ? (liveTokenChancePct * (1 + simOffItemPct / 100)) / Math.max(1e-9, 1 + currentOffItemPct / 100)
       : 0;
-  // Routed through the same shared helper Farming uses, so the `1 + flatMasteryTokens`
-  // multiplier applies here too (chancePct is always supplied; the fallback fields are inert).
-  const tokenPoolPerAction = masteryTokenPoolXpPerAction({
+  // The controlled routes leave tokens unclaimed, independent of recipe order or crossing eligibility.
+  const tokenPoolPerUnlock = skill.id === SMITHING_ID || skill.id === FLETCHING_ID || skill.id === "melvorD:Agility" ? 0 : masteryTokenPoolXpPerAction({
     chancePct: tokenChancePct,
     realmUnlockedActions:
       skill.realmUnlockedMasteryActions > 0 ? skill.realmUnlockedMasteryActions : formula.unlockedActions,
@@ -741,6 +917,19 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     flatMasteryTokens: snapshot.globalModifiers.flatMasteryTokens,
   });
 
+  interface Rates {
+    intervalSec: number;
+    mxp: number;
+    poolPerAction: number;
+    mxpPerSec: number;
+    poolPerSec: number;
+    unitsPerAction: Array<{ itemId: string; units: number }>;
+    gatherHoursPerAction: number;
+    uncovered: boolean;
+    selectedAction?: MasteryActionSnapshot;
+  }
+
+  const alternativeProducts = alternativeProductDependencies(snapshot);
   const states = skill.masteryActions.map((act) => {
     const xp = Math.max(act.masteryXp, xpForLevel(act.masteryLevel));
     const level = Math.min(BASE_GAME_MASTERY_CAP, Math.max(act.masteryLevel, xpToLevel(xp)));
@@ -749,21 +938,34 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
       xp,
       level,
       startLevel: level,
-      startXp: xp,
       intervalVer: 0,
-      cachedRawMs: 0,
-      cachedIntervalMs: 0,
       cachedMxpIntMs: 0,
       unitVer: 0,
-      cachedUnits: [] as Array<{ itemId: string; units: number }>,
-      cachedGatherHours: 0,
+      // Only bank quantities change during this run, not which fish lack a verified source.
+      unpricedAlternative: act.inputs.filter((inp) => !unitHours.has(inp.itemId) && alternativeProducts.has(inp.itemId)),
+      unpricedFish: act.inputs.filter((inp) => !unitHours.has(inp.itemId) &&
+        snapshot.skills[FISHING_ID]?.masteryActions.some((fish) => fish.productId === inp.itemId)),
+      unpricedSmithing: act.inputs.filter((inp) => !unitHours.has(inp.itemId) &&
+        snapshot.skills[SMITHING_ID]?.masteryActions.some((smith) =>
+          smith.productId === inp.itemId && !smithingCostsSupported(smith, mods, snapshot))),
+      supplyScore: 0,
+      rates: {
+        intervalSec: 0, mxp: 0, poolPerAction: 0, mxpPerSec: 0, poolPerSec: 0,
+        unitsPerAction: [], gatherHoursPerAction: 0, uncovered: false,
+      } as Rates,
     };
   });
   type ActState = (typeof states)[number];
+  const agilityCourse = skill.id === "melvorD:Agility" && snapshot.agilityBuiltObstacleIds
+    ? activeBuiltCourse(snapshot).map((obstacle) => states.find((s) => s.act.id === obstacle.id))
+    : [];
+  let agilityCursor = 0;
 
   const budget = new Map<string, number>(params.bankBudget ?? []);
   const consumed = new Map<string, number>();
-  const need = (s: ActState): number => Math.max(0, target99Xp - s.xp);
+  // Buying levels lands at T(final) + 1. Training only has to cross T, and
+  // an explicit completed level needs no purchase even with synthetic XP.
+  const need = (s: ActState): number => s.level >= BASE_GAME_MASTERY_CAP ? 0 : poolTargetXp - s.xp;
   const initialRemaining = states.filter((s) => need(s) > 0);
   let pool = skill.masteryPoolXp;
   const initialPoolPct = (pool / baseCap) * 100;
@@ -834,18 +1036,36 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
       dyn.masteryPct += 3;
     });
   } else if (skill.id === SMITHING_ID) {
+    addCheckpoint(10, true, () => (dyn.masteryPct += 5));
     addCheckpoint(25, true, () => (dyn.preservationPct += 5));
     addCheckpoint(50, true, () => (dyn.preservationPct += 5));
+    addCheckpoint(95, true, () => (dyn.doublingPct += 10));
+  } else if (skill.id === FLETCHING_ID) {
+    addCheckpoint(10, true, () => (dyn.masteryPct += 5));
+    // Output quantities read the pool directly at the start of each batch.
+    addCheckpoint(25, true, () => {});
+    addCheckpoint(50, true, () => {});
+    addCheckpoint(95, true, () => (dyn.flatMs -= 200));
   } else if (skill.id === SUMMONING_ID) {
     addCheckpoint(50, true, () => (dyn.preservationPct += 10));
   }
+  if (skill.id === "melvorD:Agility" && !checkpoints.some((cp) => cp.pct === 10)) {
+    addCheckpoint(10, true, () => (dyn.masteryPct += 5));
+  }
+  const isFishing = skill.id === FISHING_ID;
+  const fishingShift = snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct;
+  if (isFishing && !checkpoints.some((cp) => cp.pct === 25)) {
+    // The roll itself reads pool XP, even when the catalog omits the scoped checkpoint.
+    addCheckpoint(25, true, () => {});
+  }
+  const verifiedJunkCheckpoint = isFishing && fishingShift === 0 &&
+    snapshot.globalModifiers.fishingSpecialShiftPct === 0 &&
+    !skill.poolBonuses?.some((bonus) => bonus.percent === 25 &&
+      bonus.modifiers.some((eff) => eff.modifierId !== "melvorD:cannotFishJunk"));
   const helpfulCps = checkpoints.filter((c) => c.helpsCompletion);
-  const poolFloorPct =
-    skill.poolBonuses && skill.poolBonuses.length > 0
-      ? helpfulCps.length > 0
-        ? Math.max(...helpfulCps.map((c) => c.pct))
-        : 0
-      : POOL_SPEND_FLOOR_PCT;
+  const poolFloorPct = helpfulCps.length > 0
+    ? Math.max(...helpfulCps.map((c) => c.pct))
+    : skill.poolBonuses && skill.poolBonuses.length > 0 ? 0 : POOL_SPEND_FLOOR_PCT;
 
   const discovered = new Set<string>();
   for (const s of states) {
@@ -855,11 +1075,8 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
   }
   const herbloreWarnings: string[] = [];
 
-  const masteryModPct = (): number =>
-    skill.masteryXpModPct +
-    mods.globalMasteryXpPct +
-    sumRecord(mods.skillMasteryBonusPct, skill.id) +
-    dyn.masteryPct;
+  const baseMasteryModPct =
+    skill.masteryXpModPct + mods.globalMasteryXpPct + sumRecord(mods.skillMasteryBonusPct, skill.id);
 
   const rawIntervalMsFor = (s: ActState): number =>
     rawActionIntervalMs(skill, s.act, mods, halveInterval, {
@@ -870,9 +1087,10 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     });
 
   const intervalMsFor = (s: ActState): number => {
+    const stealthDelta = dyn.thievingStealth + (skill.id === THIEVING_ID ? currentSkillLevel - skill.level : 0);
     const effMods =
-      dyn.thievingStealth !== 0
-        ? { ...mods, thievingStealthBonus: mods.thievingStealthBonus + dyn.thievingStealth }
+      stealthDelta !== 0
+        ? { ...mods, thievingStealthBonus: mods.thievingStealthBonus + stealthDelta }
         : mods;
     const effGlobalMods =
       dyn.miningNodeHp !== 0
@@ -886,55 +1104,53 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     });
   };
 
-  interface Rates {
-    intervalSec: number;
-    mxp: number;
-    poolPerAction: number;
-    mxpPerSec: number;
-    poolPerSec: number;
-    unitsPerAction: Array<{ itemId: string; units: number }>;
-    gatherHoursPerAction: number;
-  }
-
   const smithCoalScale = skill.id === SMITHING_ID ? Math.max(0, 1 + mods.smithingCoalCostPct / 100) : 1;
   let intervalVersion = 1;
   let unitVersion = 1;
   let cachedPres = preservationRatio(skill, mods, dyn.preservationPct);
-  const intervalDependsOnLevel = isFiremaking || skill.id === THIEVING_ID || skill.id === MINING_ID;
+  const intervalDependsOnLevel = isFiremaking || skill.id === THIEVING_ID || skill.id === MINING_ID ||
+    skill.id === WOODCUTTING_ID || skill.id === "melvorD:Agility";
   const unitsDependOnLevel =
     skill.id === SMITHING_ID ||
     skill.id === "melvorD:Crafting" ||
     skill.id === FLETCHING_ID ||
     skill.id === HERBLORE_ID ||
     skill.id === SUMMONING_ID;
-  const skillHasInputs = states.some((s) => s.act.inputs.length > 0);
+  const skillHasInputs = states.some((s) => s.act.inputs.length > 0 || requiresAlternativeCost(s.act));
 
   const actionMasteryPresDelta = (lvl: number): number => {
-    if (skill.id === SMITHING_ID) return Math.floor(lvl / 5) * 0.25 + (lvl >= 99 ? 5 : 0);
-    if (skill.id === "melvorD:Crafting" || skill.id === FLETCHING_ID || skill.id === HERBLORE_ID) {
-      return lvl * 0.2;
+    if (skill.id === SMITHING_ID) return 5 * Math.floor(Math.min(lvl, 80) / 20) + (lvl >= 99 ? 10 : 0);
+    if (skill.id === FLETCHING_ID) return fletchingPreservation(lvl);
+    if (skill.id === "melvorD:Crafting" || skill.id === HERBLORE_ID) {
+      return Math.max(0, lvl - 1) * 0.2 + (lvl >= 99 ? 5 : 0);
     }
     return 0;
   };
 
-  const getUnits = (s: ActState): { units: Array<{ itemId: string; units: number }>; gatherHours: number } => {
-    if (s.unitVer !== unitVersion) {
+  const getUnits = (s: ActState): Rates => {
+    if (s.unitVer !== unitVersion || requiresAlternativeCost(s.act)) {
       const presForAct = unitsDependOnLevel
         ? preservationRatio(skill, mods, dyn.preservationPct + actionMasteryPresDelta(s.level))
         : cachedPres;
-      const summShardDisc =
-        skill.id === SUMMONING_ID
-          ? Math.min(5, Math.floor(s.level / 20) + (s.level >= 10 ? 1 : 0)) - Math.min(0, mods.flatSummoningShardCost ?? 0)
-          : 0;
+      let selectedAction: MasteryActionSnapshot | undefined = s.act;
+      if (requiresAlternativeCost(s.act)) {
+        const candidates = alternativeRecipes(s.act).filter((act) =>
+          act.inputs.every((input) => (budget.get(input.itemId) ?? 0) >= input.quantity || unitHours.has(input.itemId)));
+        candidates.sort((a, b) => {
+          const missingCost = (act: MasteryActionSnapshot): number => act.inputs.reduce((sum, input) =>
+            sum + Math.max(0, input.quantity - (budget.get(input.itemId) ?? 0)) *
+              (unitHours.get(input.itemId) ?? 0), 0);
+          return missingCost(a) - missingCost(b) || b.productQty - a.productQty;
+        });
+        selectedAction = candidates[0];
+      }
+      s.rates.selectedAction = selectedAction;
       const pigMonkey = skill.id === "melvorD:Crafting" && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY && isDragonhideCraft(s.act)
         ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", mods)
         : undefined;
-      const units = s.act.inputs.map((inp) => {
+      const units = (selectedAction?.inputs ?? []).map((inp) => {
         let qty = inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * smithCoalScale : inp.quantity;
         qty = dragonhideInputQuantity(!!pigMonkey, skill.id, s.act, inp.itemId, qty);
-        if (summShardDisc > 0 && inp.itemId.includes("Summoning_Shard")) {
-          qty = Math.max(1, qty - summShardDisc);
-        }
         return {
           itemId: inp.itemId,
           units: qty * (1 - presForAct),
@@ -955,14 +1171,31 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
       for (const u of units) {
         gatherH += u.units * (unitHours.get(u.itemId) ?? DEFAULT_UNIT_HOURS);
       }
-      s.cachedUnits = units;
-      s.cachedGatherHours = gatherH;
+      s.rates.unitsPerAction = units;
+      s.rates.gatherHoursPerAction = gatherH;
+      s.rates.uncovered = false;
       s.unitVer = unitVersion;
     }
-    return { units: s.cachedUnits, gatherHours: s.cachedGatherHours };
+    return s.rates;
   };
 
-  let currentSkillXp = skill.xp;
+  let currentSkillXp = Math.max(skill.xp, xpForLevel(skill.level));
+  let currentSkillLevel = Math.max(skill.level, xpToLevel(currentSkillXp));
+  let eligibleStates = states.filter((s) => s.act.levelReq <= currentSkillLevel);
+  let realmUnlocked = formula.unlockedActions;
+  const nextSkillBoundary = (): number => {
+    if (skill.id === THIEVING_ID) return currentSkillLevel + 1;
+    let next = BASE_GAME_SKILL_CAP;
+    for (const level of skill.realmMasteryUnlockLevels ?? []) {
+      if (level > currentSkillLevel && level < next) next = level;
+    }
+    for (const { act } of states) {
+      if (act.levelReq > currentSkillLevel && act.levelReq < next) next = act.levelReq;
+    }
+    return next;
+  };
+  let nextSkillXp = nextSkillBoundary() <= BASE_GAME_SKILL_CAP && currentSkillLevel < BASE_GAME_SKILL_CAP
+    ? xpForLevel(nextSkillBoundary()) : Infinity;
   const skillXpModPct =
     skill.xpModPct +
     mods.globalSkillXpPct +
@@ -970,70 +1203,66 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     (mods.skillXpBonusPct[skill.id] ?? 0);
 
   const pigMole = snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig";
-  const cookingSuccess = (s: ActState): number => cookingSuccessRatio(
-    s.act.successChancePct,
-    (mods.successfulCookChancePct ?? 0) + 0.6 * (s.level - s.act.masteryLevel),
-    pigMole
+  let gloveCharges = skill.id === COOKING_ID ? snapshot.activeCookingGloveCharges ?? 0 : 0;
+  let cookBonus = mods.successfulCookChancePct ?? 0;
+  const cookingSuccess = (s: ActState): number | undefined => cookingActionSuccessRatio(
+    s.act, cookBonus, pigMole, s.level
   );
   const skillXpPerAction = (s: ActState): number => {
     const successXp = Math.max(1, modifyXp(s.act.baseXp, skillXpModPct, snapshot.globalModifiers.halveSkillXp));
+    if (skill.id === FISHING_ID) {
+      const area = fishingAreaForAction(snapshot, s.act);
+      const chances = area && fishingActionChances(snapshot, skill, s.act, area,
+        snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct, s.level, pool);
+      if (!chances) return 0;
+      return (1 - chances.junk) * successXp +
+        chances.junk * modifyXp(1, skillXpModPct, snapshot.globalModifiers.halveSkillXp);
+    }
     if (skill.id !== COOKING_ID) return successXp;
     const success = cookingSuccess(s);
+    if (success === undefined) return 0;
     return success * successXp + (1 - success) * modifyXp(1, skillXpModPct, snapshot.globalModifiers.halveSkillXp);
   };
 
-  const rates = (s: ActState, intervalOverrideMs?: number): Rates => {
-    let rawMs: number;
-    let intervalMs: number;
-    let mxpIntMs: number;
-    if (intervalOverrideMs !== undefined) {
-      rawMs = intervalOverrideMs;
-      intervalMs = intervalOverrideMs;
-      mxpIntMs = masteryXpIntervalMs(skill.id, s.act, intervalOverrideMs, skill.masteryModifiedIntervalMs);
-    } else {
-      if (s.intervalVer !== intervalVersion) {
-        s.cachedRawMs = rawIntervalMsFor(s);
-        s.cachedIntervalMs = intervalMsFor(s);
-        s.cachedMxpIntMs = masteryXpIntervalMs(skill.id, s.act, s.cachedRawMs, skill.masteryModifiedIntervalMs);
-        s.intervalVer = intervalVersion;
-      }
-      rawMs = s.cachedRawMs;
-      intervalMs = s.cachedIntervalMs;
-      mxpIntMs = s.cachedMxpIntMs;
+  // Reuse one record per action. Mastery XP depends on the entire realm's current
+  // levels, so refresh it on every comparison even when interval and inputs are unchanged.
+  const rates = (s: ActState): Rates => {
+    const r = getUnits(s);
+    if (s.intervalVer !== intervalVersion) {
+      s.cachedMxpIntMs = masteryXpIntervalMs(skill.id, s.act, rawIntervalMsFor(s),
+        skill.id === "melvorD:Agility" ? undefined : skill.masteryModifiedIntervalMs);
+      r.intervalSec = Math.max(0.25, intervalMsFor(s) / 1000);
+      s.intervalVer = intervalVersion;
     }
-    const intervalSec = Math.max(0.25, intervalMs / 1000);
     const { actionMasteryXp, poolMasteryXp } = masteryXpPerAction({
-      unlockedActions: formula.unlockedActions,
+      unlockedActions: realmUnlocked,
       totalCurrentMasteryLevels: currentLevelsSum,
       trueMaxMasteryLevels: maxLevelsSum,
       trueTotalActions: formula.trueTotalActions,
       actionMasteryLevel: s.level,
-      modifiedIntervalMs: mxpIntMs,
-      masteryXpModPct: masteryModPct(),
-      skillLevel:
-        currentSkillXp >= LEVEL_99_XP
-          ? BASE_GAME_SKILL_CAP
-          : Math.min(BASE_GAME_SKILL_CAP - 1, skill.level),
+      modifiedIntervalMs: s.cachedMxpIntMs,
+      masteryXpModPct: baseMasteryModPct + dyn.masteryPct,
+      skillLevel: currentSkillLevel,
       halveMasteryXp: snapshot.globalModifiers.halveMasteryXp,
     });
-    const unitInfo = getUnits(s);
-    const unitsPerAction = unitInfo.units;
-    const gatherHoursPerAction = unitInfo.gatherHours;
-    const poolPerAction = poolMasteryXp + tokenPoolPerAction;
-    return {
-      intervalSec,
-      mxp: actionMasteryXp,
-      poolPerAction,
-      mxpPerSec: actionMasteryXp / intervalSec,
-      poolPerSec: poolPerAction / intervalSec,
-      unitsPerAction,
-      gatherHoursPerAction,
-    };
+    r.poolPerAction = poolMasteryXp + tokenPoolPerUnlock * realmUnlocked;
+    r.mxp = actionMasteryXp;
+    r.mxpPerSec = actionMasteryXp / r.intervalSec;
+    r.poolPerSec = r.poolPerAction / r.intervalSec;
+    return r;
   };
 
-  const covered = (r: Rates): boolean =>
-    r.unitsPerAction.length === 0 ||
-    r.unitsPerAction.every((u) => (budget.get(u.itemId) ?? 0) >= Math.max(1, u.units));
+  const covered = (r: Rates): boolean => {
+    // Stock can only fall. A shortfall persists until getUnits refreshes the recipe.
+    if (r.uncovered) return false;
+    for (const u of r.unitsPerAction) {
+      if ((budget.get(u.itemId) ?? 0) < Math.max(1, u.units)) {
+        r.uncovered = true;
+        return false;
+      }
+    }
+    return true;
+  };
 
   const gatherRatio = (r: Rates): number =>
     covered(r) ? 0 : r.gatherHoursPerAction / (r.intervalSec / 3600);
@@ -1049,21 +1278,19 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
   const poolTargetsMap = new Map<string, MasteryPoolTarget>();
   let iterations = 0;
   let reachedTarget = false;
+  let blocker: string | undefined;
+  let boundaryBlocker: string | undefined;
   let lastStepKey = "";
 
-  const markHerbloreTiers = (s: ActState, fromLevel: number, toLevel: number): void => {
+  const markHerbloreTier = (s: ActState, level: number): void => {
     const ids = s.act.potionIds;
     if (!ids || skill.id !== HERBLORE_ID) return;
-    const tierOf = (lvl: number): number => (lvl >= 90 ? 3 : lvl >= 50 ? 2 : lvl >= 20 ? 1 : 0);
-    for (let k = tierOf(fromLevel); k <= tierOf(toLevel); k += 1) {
-      const id = ids[k];
-      if (id) discovered.add(id);
-    }
+    const tier = level >= 90 ? 3 : level >= 50 ? 2 : level >= 20 ? 1 : 0;
+    if (ids[tier]) discovered.add(ids[tier]);
   };
 
   const setLevelFromXp = (s: ActState): void => {
     const oldLevel = s.level;
-    s.xp = Math.min(target99Xp, s.xp);
     const newLevel = Math.min(BASE_GAME_MASTERY_CAP, Math.max(s.level, xpToLevel(s.xp)));
     currentLevelsSum += newLevel - oldLevel;
     s.level = newLevel;
@@ -1086,7 +1313,7 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     const prevStealth = dyn.thievingStealth;
     const prevNodeHp = dyn.miningNodeHp;
     for (const cp of checkpoints) {
-      if (!cp.passed && pct >= cp.pct - 1e-9) {
+      if (!cp.passed && pct >= cp.pct) {
         cp.passed = true;
         cp.apply();
       }
@@ -1105,52 +1332,55 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     }
   };
 
+  const floor = baseCap * (poolFloorPct / 100);
+  const order: ActState[] = [];
   const spendPool = (): void => {
-    const floor = baseCap * (poolFloorPct / 100);
-    const remaining = states.filter((s) => need(s) > 0);
-    if (remaining.length === 0) return;
-    const totalNeed = remaining.reduce((sum, s) => sum + need(s), 0);
-    const drain = totalNeed <= pool;
+    // Always rebuild in catalog order so a stable sort preserves the original ties.
+    order.length = 0;
+    let totalNeed = 0;
+    for (const s of states) {
+      const remaining = need(s);
+      if (remaining > 0 && (skill.id !== SMITHING_ID || smithingCostsSupported(s.act, mods, snapshot))) {
+        order.push(s);
+        totalNeed += remaining;
+      }
+    }
+    if (order.length === 0) return;
+    const drain = totalNeed <= pool && !(skill.id === HERBLORE_ID && order.some((s) =>
+      s.act.potionIds?.some((id) => !discovered.has(id))));
     let excess = drain ? pool : pool - floor;
-    if (excess <= 1) return;
-    let order: ActState[];
+    if (excess <= 0) return;
     if (!skillHasInputs) {
-      order = [...remaining].sort((a, b) => {
-        const va = a.level < 70 ? 0 : 1;
-        const vb = b.level < 70 ? 0 : 1;
-        return va !== vb ? va - vb : a.level - b.level;
-      });
+      order.sort((a, b) => a.level - b.level);
     } else {
-      const scored = remaining.map((s) => {
-        const valley = s.level < 70 ? 0 : 1;
-        if (s.act.inputs.length === 0) {
-          return { s, supplyScore: 0, valley };
-        }
+      for (const s of order) {
+        if ((!s.act.inputs.length && !requiresAlternativeCost(s.act)) ||
+            (skill.id === SMITHING_ID && !smithingCostsSupported(s.act, mods, snapshot))) continue;
         const r = rates(s);
         // Estimate whether banked inputs can actually finish this action, not just 1 action.
-        let deficitFactor = covered(r) ? 0.15 : 1;
-        if (r.unitsPerAction.length > 0 && covered(r)) {
-          const estActions = need(s) / Math.max(1, r.mxp);
-          const minCoverage = Math.min(
-            ...r.unitsPerAction.map((u) => (u.units > 0 ? (budget.get(u.itemId) ?? 0) / (u.units * estActions) : 1))
-          );
+        let deficitFactor = 1;
+        if (covered(r)) {
+          deficitFactor = 0.15;
+          const estActions = r.mxp > 0 ? awardsToExceed(s.xp, poolTargetXp - 1, r.mxp) : Infinity;
+          let minCoverage = Infinity;
+          for (const u of r.unitsPerAction) {
+            minCoverage = Math.min(minCoverage, u.units > 0 ? (budget.get(u.itemId) ?? 0) / (u.units * estActions) : 1);
+          }
           if (minCoverage < 0.8) deficitFactor = 1 - minCoverage * 0.7;
         }
-        const supplyScore = (r.gatherHoursPerAction / Math.max(1e-6, r.mxp)) * deficitFactor;
-        return { s, supplyScore, valley };
-      });
-      scored.sort((a, b) => {
+        s.supplyScore = (r.gatherHoursPerAction / Math.max(1e-6, r.mxp)) * deficitFactor;
+      }
+      order.sort((a, b) => {
         if (Math.abs(a.supplyScore - b.supplyScore) > 1e-9 && Math.max(a.supplyScore, b.supplyScore) > 1e-7) {
           return b.supplyScore - a.supplyScore;
         }
-        if (a.valley !== b.valley) return a.valley - b.valley;
-        return a.s.level - b.s.level;
+        return a.level - b.level;
       });
-      order = scored.map((x) => x.s);
     }
     for (const s of order) {
-      if (excess <= 1) break;
-      let take = Math.min(excess, need(s));
+      if (excess <= 0) break;
+      if (xpForLevel(s.level + 1) + 1 - s.xp > excess) continue;
+      let maxLevel = BASE_GAME_MASTERY_CAP;
       const ids = s.act.potionIds;
       if (skill.id === HERBLORE_ID && ids) {
         // Live `Herblore.tierMasteryLevels[i]` is the Mastery level at which potion tier i unlocks
@@ -1160,26 +1390,27 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
           const capLevel = (tierLevels[k + 1] ?? 90) - 1;
           const potionId = ids[k];
           if (s.level <= capLevel && potionId && !discovered.has(potionId)) {
-            const maxXp = xpForLevel(capLevel + 1) - 1;
-            if (s.xp >= maxXp) {
-              // Craft one batch so the tier potion is discovered before moving on.
-              const r = rates(s);
-              activeSeconds += r.intervalSec;
-              gatherHours += r.gatherHoursPerAction;
-              discovered.add(potionId);
-              herbloreWarnings.push(
-                `Craft ${s.act.name} once at Lv ${capLevel} before spending pool XP past it.`
-              );
-              continue;
+            maxLevel = capLevel;
+            if (excess >= xpForLevel(capLevel + 1) + 1 - s.xp && herbloreWarnings.length === 0) {
+              herbloreWarnings.push(`Craft ${s.act.name} once at Lv ${capLevel} before spending pool XP past it.`);
             }
-            take = Math.min(take, Math.max(0, maxXp - s.xp));
             break;
           }
         }
       }
-      if (take <= 0) continue;
+      // Only whole level purchases exist. Compare the actual cost to the
+      // available balance, without rounding a fractional shortfall away.
+      let endLevel = s.level;
+      while (endLevel < maxLevel) {
+        const mid = Math.ceil((endLevel + maxLevel) / 2);
+        if (xpForLevel(mid) + 1 - s.xp <= excess) endLevel = mid;
+        else maxLevel = mid - 1;
+      }
+      if (endLevel === s.level) continue;
       const fromLevel = s.level;
-      s.xp += take;
+      const endXp = xpForLevel(endLevel) + 1;
+      const take = endXp - s.xp;
+      s.xp = endXp;
       pool -= take;
       excess -= take;
       setLevelFromXp(s);
@@ -1195,7 +1426,7 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
           toLevel: s.level,
           poolXpSpent: take,
           reason:
-            getUnits(s).gatherHours > 0.002
+            (skill.id !== SMITHING_ID || smithingCostsSupported(s.act, mods, snapshot)) && getUnits(s).gatherHoursPerAction > 0.002
               ? "Hardest to supply, so pool XP saves the most gathering"
               : s.startLevel < 70
                 ? "Lifts a low-mastery action out of the slow early levels"
@@ -1207,157 +1438,289 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
 
   const allDone = (): boolean => states.every((s) => need(s) <= 0);
 
-  // Reference comparison for the "why" note, taken before anything changes.
-  const initialCandidates = states.map((s) => {
+  // Capture the comparison before reusable rate records or the bank can change.
+  const initialCandidates = states.filter((s) => skill.id !== SMITHING_ID || smithingCostsSupported(s.act, mods, snapshot)).map((s) => {
     const r = rates(s);
     return { s, r, score: r.poolPerSec / (1 + gatherRatio(r)) };
   });
+  const bestInitial = [...initialCandidates].sort((a, b) => b.score - a.score)[0];
+  const lowestBanked = [...initialCandidates]
+    .filter((c) => c.s.startLevel < BASE_GAME_MASTERY_CAP)
+    .filter((c) => c.r.unitsPerAction.every((u) => (params.bankBudget?.get(u.itemId) ?? 0) > 0 || c.r.unitsPerAction.length === 0))
+    .sort((a, b) => a.s.startLevel - b.s.startLevel)[0];
+  let whyNote: string | undefined;
+  if (bestInitial && lowestBanked && bestInitial.s !== lowestBanked.s) {
+    const bestHr = bestInitial.r.poolPerSec * 3600;
+    const lowHr = lowestBanked.r.poolPerSec * 3600;
+    if (lowHr > 0 && bestHr / lowHr >= 1.5) {
+      whyNote = `${shortName(bestInitial.s.act.name)} makes about ${fmtK(bestHr)} pool XP per hour right now, versus about ${fmtK(lowHr)} for ${shortName(lowestBanked.s.act.name)}.`;
+    }
+  }
 
   for (; iterations < MAX_ITERATIONS; iterations += 1) {
+    if (skill.id === "melvorD:Agility") {
+      if (boundaryBlocker) { blocker = boundaryBlocker; break; }
+      if ((params.stopAtPoolPct !== undefined && pool >= baseCap * params.stopAtPoolPct / 100) ||
+          (params.stopAtPoolPct === undefined && allDone())) {
+        reachedTarget = true;
+        break;
+      }
+      if (!agilityCourse.length || agilityCourse.some((s) => !s)) {
+        blocker = "Agility mastery: the active built course or its mastery actions are unavailable.";
+        break;
+      }
+      if (agilityCourse.some((s) => !acceptsAgilityPair(snapshot, s!.act.id)) ||
+          (snapshot.activePotions?.[skill.id]?.charges ?? 0) > 0) {
+        blocker = "Agility mastery: boosted course charge depletion is not modeled.";
+        break;
+      }
+      if (params.stopAtPoolPct === undefined) {
+        blocker = "Agility mastery: changing obstacles and spending pool XP on a course are not priced.";
+        break;
+      }
+      if (currentSkillLevel < BASE_GAME_SKILL_CAP &&
+          !agilityCourse.every((s) => s && agilityCrossings(snapshot, skill, s.act, mods))) {
+        blocker = "Agility mastery: the skill-99 pool allocation crossing is not verified for this course.";
+        break;
+      }
+    }
     applyCheckpoints();
     const poolPct = (pool / baseCap) * 100;
-    if (params.stopAtPoolPct !== undefined && poolPct >= params.stopAtPoolPct - 1e-9) {
+    if (params.stopAtPoolPct !== undefined && poolPct >= params.stopAtPoolPct) {
       reachedTarget = true;
       break;
     }
     if (params.stopAtPoolPct === undefined) spendPool();
-    if (allDone()) {
+    if (params.stopAtPoolPct === undefined && allDone()) {
       reachedTarget = true;
       break;
     }
 
-    const aboveFloor = pool >= baseCap * (poolFloorPct / 100) - 1e-6;
-    // Gate eligible actions by current skill level when below Lv 99 (falling back to all if none unlocked).
-    const curSkillLvl = currentSkillXp >= LEVEL_99_XP ? BASE_GAME_SKILL_CAP : xpToLevel(currentSkillXp);
-    const unlockedStates =
-      curSkillLvl < BASE_GAME_SKILL_CAP
-        ? states.filter((st) => st.act.levelReq <= curSkillLvl)
-        : states;
-    const eligibleStates = unlockedStates.length > 0 ? unlockedStates : states;
+    const aboveFloor = pool >= floor;
+    const usable = (s: ActState): boolean => {
+      if (requiresAlternativeCost(s.act) && !getUnits(s).selectedAction) {
+        blocker = `${skill.name}: no funded, verified alternative ingredient basket is available for ${s.act.name}.`;
+        return false;
+      }
+      if (skill.id === SMITHING_ID && !smithingCostsSupported(s.act, mods, snapshot)) {
+        blocker = "Smithing: modified recipe costs or outputs are not verified.";
+        return false;
+      }
+      if (s.unpricedAlternative.some((inp) => (budget.get(inp.itemId) ?? 0) < inp.quantity)) {
+        blocker = `${skill.name}: an alternative ingredient production cost is unavailable for ${s.act.name}.`;
+        return false;
+      }
+      if (s.unpricedSmithing.some((inp) => (budget.get(inp.itemId) ?? 0) < Math.max(1, inp.quantity))) {
+        blocker = "Smithing supply: modified ingredient production costs are not verified.";
+        return false;
+      }
+      if (s.unpricedFish.length && s.unpricedFish.some((inp) => (budget.get(inp.itemId) ?? 0) < Math.max(1, inp.quantity))) {
+        blocker = "Fishing supply: no verified raw fish production rate is available for this input.";
+        return false;
+      }
+      if (skill.id === FISHING_ID) {
+        const area = fishingAreaForAction(snapshot, s.act);
+        if (!area || !fishingAreaAccessible(snapshot, area)) return false;
+        if (!fishingActionChances(snapshot, skill, s.act, area, fishingShift, s.level, pool)) {
+          blocker = FISHING_ROLL_BLOCKER;
+          return false;
+        }
+      }
+      if (skill.id === COOKING_ID && cookingSuccess(s) === undefined) {
+        blocker = COOKING_CAP_BLOCKER;
+        return false;
+      }
+      if (skill.id === COOKING_ID && s.act.perfectProductId && s.act.perfectCookingEnabled === undefined &&
+        s.level !== (s.act.capturedMasteryLevel ?? s.act.masteryLevel)) {
+        blocker = "Cooking: the Perfect Cooking setting is unavailable after a recipe mastery change.";
+        return false;
+      }
+      if (skill.id === COOKING_ID && pigMole) {
+        const synergy = resolveSummoningSynergy(snapshot, "melvorF:Mole|melvorF:Pig", "melvorF:Pig", "melvorF:Mole", mods);
+        if (!synergy) {
+          blocker = "Cooking: active Pig + Mole tablets or synergy eligibility are missing.";
+          return false;
+        }
+        const tablets = summoningSynergyUse(snapshot, synergy, 1000, 2, 1, mods).inputs;
+        if (Object.entries(tablets).some(([id, qty]) =>
+          (budget.get(id) ?? 0) < Math.max(1, qty) && !unitHours.has(id))) {
+          blocker = "Cooking: Pig + Mole tablet stock is exhausted and verified tablet production is unavailable.";
+          return false;
+        }
+      }
+      if (skill.id === SUMMONING_ID) {
+        blocker = "Summoning mastery: changing tablet ingredient choices, discounts, and currency costs are not yet priced across mastery thresholds.";
+        return false;
+      }
+      return true;
+    };
     let best: { s: ActState; r: Rates; score: number } | undefined;
     for (const s of eligibleStates) {
+      // A full pool cannot fund an unaffordable purchase by training a maxed action.
+      if (params.stopAtPoolPct === undefined && pool >= effCap &&
+        s.level >= BASE_GAME_MASTERY_CAP && currentSkillLevel >= BASE_GAME_SKILL_CAP) continue;
+      if (!usable(s)) continue;
       const r = rates(s);
       const useful = need(s) > 0 ? r.mxpPerSec : 0;
       const gain = aboveFloor && params.stopAtPoolPct === undefined ? useful + r.poolPerSec : r.poolPerSec;
       const score = gain / (1 + gatherRatio(r));
       if (!best || score > best.score) best = { s, r, score };
     }
-    if (params.forcedOrder) {
+    if (skill.id === "melvorD:Agility") {
+      const next = agilityCourse[agilityCursor];
+      best = next && eligibleStates.includes(next) && usable(next)
+        ? { s: next, r: rates(next), score: 0 }
+        : undefined;
+    } else if (params.forcedOrder) {
       const forcedId = params.forcedOrder.find((id) => {
         const st = states.find((x) => x.act.id === id);
         return st !== undefined && need(st) > 0;
       });
       const forced = states.find((x) => x.act.id === forcedId);
-      if (forced) {
+      if (forced && eligibleStates.includes(forced) && usable(forced)) {
         const r = rates(forced);
         best = { s: forced, r, score: r.poolPerSec };
       }
     }
-    if (!best) break;
+    if (!best) {
+      blocker ??= skill.id === FISHING_ID
+        ? "Fishing: the action's area or its fish, junk and special roll chances are unavailable."
+        : `${skill.name}: no accessible, verified action can advance the remaining mastery.`;
+      break;
+    }
+    blocker = undefined;
 
     // No Woodcutting Multi-Tree pairing here: the snapshot cannot observe which trees the player
     // actually has selected (tree capacity alone is not an active setup), and forcing a partner
     // would also replace each tree's own mastery interval. Each chunk advances the single best
     // action at its own interval; the planner's leveling model covers the multi-tree strategy.
-    const targets: Array<{ s: ActState; r: Rates }> = [{ s: best.s, r: best.r }];
-
-    // Chunk length = time until the next event.
-    let t = Number.POSITIVE_INFINITY;
-    let poolPerSec = 0;
-    let usefulMxpPerSec = 0;
-    let skillXpPerSec = 0;
-    for (const tg of targets) {
-      poolPerSec += tg.r.poolPerSec;
-      if (need(tg.s) > 0) usefulMxpPerSec += tg.r.mxpPerSec;
-      skillXpPerSec += skillXpPerAction(tg.s) / tg.r.intervalSec;
+    const primary = best;
+    const { s, r } = primary;
+    const skillGain = skillXpPerAction(s);
+    let actionsCount = Infinity;
+    if (s.level < BASE_GAME_MASTERY_CAP && r.mxp > 0) {
+      actionsCount = awardsToExceed(s.xp, xpForLevel(s.level + 1), r.mxp);
     }
-    for (const tg of targets) {
-      if (tg.s.level < BASE_GAME_MASTERY_CAP && tg.r.mxpPerSec > 0) {
-        const targetLevel = Math.min(BASE_GAME_MASTERY_CAP, tg.s.level + LEVEL_STEP);
-        t = Math.min(t, (xpForLevel(targetLevel) - tg.s.xp) / tg.r.mxpPerSec + 1e-4);
-      }
+    if (Number.isFinite(nextSkillXp) && skillGain > 0) {
+      // Cooking and Fishing use expected XP across different outcomes, not
+      // a known constant award. Re-evaluate if the estimate lands exactly at T.
+      const toUnlock = isFishing || skill.id === COOKING_ID
+        ? Math.max(1, Math.ceil((nextSkillXp - currentSkillXp) / skillGain))
+        : awardsToExceed(currentSkillXp, nextSkillXp, skillGain);
+      actionsCount = Math.min(actionsCount, toUnlock);
     }
-    if (currentSkillXp < LEVEL_99_XP && skillXpPerSec > 0) {
-      t = Math.min(t, (LEVEL_99_XP - currentSkillXp) / skillXpPerSec + 1e-4);
-    }
+    // Pool checkpoints and affordability are inclusive, unlike earned levels.
     if (params.stopAtPoolPct === undefined) {
-      const totalNeedNow = states.reduce((sum, st) => sum + need(st), 0);
-      const combinedRate = usefulMxpPerSec + poolPerSec;
-      if (totalNeedNow > pool && combinedRate > 0) {
-        t = Math.min(t, (totalNeedNow - pool) / combinedRate + 1e-4);
+      const remaining = states.reduce((sum, st) => sum + need(st), 0) - pool;
+      const gain = r.poolPerAction + (need(s) > 0 ? r.mxp : 0);
+      if (remaining > 0 && gain > 0) actionsCount = Math.min(actionsCount, Math.ceil(remaining / gain));
+    }
+    if (r.poolPerAction > 0 && pool < effCap) {
+      let nextPool = effCap;
+      for (const cp of checkpoints) {
+        if (!cp.passed) nextPool = Math.min(nextPool, baseCap * cp.pct / 100);
+      }
+      if (params.stopAtPoolPct !== undefined) nextPool = Math.min(nextPool, baseCap * params.stopAtPoolPct / 100);
+      if (!aboveFloor) nextPool = Math.min(nextPool, floor);
+      actionsCount = Math.min(actionsCount, Math.max(1, Math.ceil((nextPool - pool) / r.poolPerAction)));
+    }
+    if (covered(r)) {
+      for (const u of r.unitsPerAction) {
+        if (u.units > 0) actionsCount = Math.min(actionsCount, Math.floor((budget.get(u.itemId) ?? 0) / u.units));
       }
     }
-    if (poolPerSec > 0) {
-      const nextPcts = checkpoints.filter((c) => !c.passed).map((c) => c.pct);
-      if (params.stopAtPoolPct !== undefined) nextPcts.push(params.stopAtPoolPct);
-      if (!aboveFloor && poolFloorPct > 0) nextPcts.push(poolFloorPct);
-      const upcoming = nextPcts.filter((p) => p > poolPct + 1e-9);
-      if (upcoming.length > 0) {
-        const nextPct = Math.min(...upcoming);
-        t = Math.min(t, ((nextPct / 100) * baseCap - pool) / poolPerSec);
-      }
-      if (aboveFloor) {
-        const remainingNeed = states.reduce((sum, st) => sum + need(st), 0);
-        const purePoolGen = targets.every((tg) => need(tg.s) <= 0);
-        if (purePoolGen && params.stopAtPoolPct === undefined) {
-          // Batch virtual fill-and-spend cycles cleanly while respecting bank bounds below.
-          const batchPool = Math.max(baseCap * 0.08, remainingNeed / 3);
-          t = Math.min(t, batchPool / poolPerSec);
-        } else {
-          const room = Math.max(baseCap * 0.01, (effCap - baseCap * (poolFloorPct / 100)) * 0.8);
-          t = Math.min(t, room / poolPerSec);
+    if (requiresAlternativeCost(s.act) || s.unpricedAlternative.length) {
+      for (const u of r.unitsPerAction) {
+        if (u.units > 0 && !unitHours.has(u.itemId)) {
+          // Expected preservation cannot fund another batch without a whole starting basket.
+          const startingCost = r.selectedAction?.inputs.find((input) => input.itemId === u.itemId)?.quantity ?? u.units;
+          actionsCount = Math.min(actionsCount, Math.floor((budget.get(u.itemId) ?? 0) / startingCost));
         }
       }
     }
-    for (const tg of targets) {
-      if (!covered(tg.r)) continue;
-      for (const u of tg.r.unitsPerAction) {
-        if (u.units <= 0) continue;
-        const perSec = u.units / tg.r.intervalSec;
-        t = Math.min(t, (budget.get(u.itemId) ?? 0) / perSec);
-      }
+    if (gloveCharges) actionsCount = Math.min(actionsCount, gloveCharges);
+    if (skill.id === "melvorD:Agility") actionsCount = 1;
+    if (!Number.isFinite(actionsCount) || actionsCount <= 0) {
+      blocker = `${skill.name}: no positive, finite mastery progress is available.`;
+      break;
     }
-    if (!Number.isFinite(t) || t <= 0) t = 1;
-    t = Math.max(1, t);
-
-    // Apply the chunk.
+    const t = actionsCount * r.intervalSec;
     const phaseReason = aboveFloor
       ? "Fastest way to finish the remaining actions"
       : "Builds Mastery Pool XP fastest";
-    const primary = targets[0]!;
     const stepFrom = primary.s.level;
     let chunkGatherHours = 0;
     let usedBank = false;
-    let actionsCount = 0;
     const effectiveSeconds = Math.max(0, t - Math.min(creditSeconds, t));
     const creditUsed = t - effectiveSeconds;
     creditSeconds -= creditUsed;
-    for (const tg of targets) {
-      const actions = t / tg.r.intervalSec;
-      if (tg === primary) actionsCount = Math.round(actions);
-      const cookingChance = skill.id === COOKING_ID ? cookingSuccess(tg.s) : 1;
-      currentSkillXp += actions * skillXpPerAction(tg.s);
+    {
+      const tg = primary;
+      const actions = actionsCount;
+      const cookingChance = skill.id === COOKING_ID ? cookingSuccess(tg.s)! : 1;
+      const area = skill.id === FISHING_ID ? fishingAreaForAction(snapshot, tg.s.act) : undefined;
+      const fishChance = area
+        ? fishingActionChances(snapshot, skill, tg.s.act, area,
+            snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct, tg.s.level, pool)?.fish ?? 0
+        : 1;
+      currentSkillXp += actions * skillGain;
+      if (currentSkillXp > nextSkillXp) {
+        currentSkillLevel = Math.max(currentSkillLevel, xpToLevel(currentSkillXp));
+        eligibleStates = states.filter((st) => st.act.levelReq <= currentSkillLevel);
+        realmUnlocked = unlockedMasteryActions(skill, currentSkillLevel);
+        nextSkillXp = currentSkillLevel < BASE_GAME_SKILL_CAP ? xpForLevel(nextSkillBoundary()) : Infinity;
+        if (skill.id === THIEVING_ID) intervalVersion += 1;
+      }
       const fromLevel = tg.s.level;
-      tg.s.xp = Math.min(target99Xp, tg.s.xp + tg.r.mxp * actions);
-      const maxPoolForChunk =
-        aboveFloor && params.stopAtPoolPct === undefined && targets.every((x) => need(x.s) <= 0)
-          ? Number.POSITIVE_INFINITY
-          : effCap;
-      pool = Math.min(maxPoolForChunk, pool + tg.r.poolPerAction * actions);
+      const poolBefore = pool;
+      tg.s.xp += tg.r.mxp * actions;
+      pool = Math.min(effCap, pool + tg.r.poolPerAction * actions);
+      const crossedCheckpoint = checkpoints.find((cp) =>
+        cp.helpsCompletion && poolBefore < baseCap * cp.pct / 100 && pool >= baseCap * cp.pct / 100);
+      const crossing = skill.id === WOODCUTTING_ID ? woodcuttingCrossings(snapshot, skill, tg.s.act, mods) :
+        skill.id === "melvorD:Agility" ? agilityCrossings(snapshot, skill, tg.s.act, mods) :
+        skill.id === FLETCHING_ID ? fletchingCrossings(snapshot, skill, mods, tg.s.act) :
+        skill.id === SMITHING_ID ? smithingCrossings(snapshot, skill, mods, tg.s.act) : undefined;
+      if (crossedCheckpoint && !(verifiedJunkCheckpoint && crossedCheckpoint.pct === 25) &&
+        !crossing?.poolPcts.includes(crossedCheckpoint.pct)) {
+        boundaryBlocker ??= `${skill.name}: the rate used by the action crossing the ${crossedCheckpoint.pct}% mastery pool checkpoint is not verified.`;
+      }
       setLevelFromXp(tg.s);
-      markHerbloreTiers(tg.s, fromLevel, tg.s.level);
-      const coveredNow = covered(tg.r);
+      if (tg.s.level > fromLevel) {
+        const after = tg.s.level;
+        const verifiedFishingRoll = fishingShift === 0 && snapshot.globalModifiers.fishingSpecialShiftPct === 0 &&
+          ((fromLevel === 49 && after === 50) || (fromLevel === 64 && after === 65));
+        const affectsRate =
+          (isFishing && !verifiedFishingRoll) || skill.id === COOKING_ID || skill.id === MINING_ID ||
+          skill.id === "melvorD:Crafting" || (skill.id === FLETCHING_ID && !crossing) || skill.id === HERBLORE_ID ||
+          ((skill.id === WOODCUTTING_ID || skill.id === "melvorD:Agility") &&
+            (after === 99 || Math.floor(after / 10) > Math.floor(fromLevel / 10)) &&
+            !crossing?.masteryLevels.includes(after)) ||
+          (skill.id === SMITHING_ID && (after % 10 === 0 || after === 99) && !crossing);
+        if (affectsRate) {
+          boundaryBlocker ??= `${skill.name}: the rate used by the action crossing ${tg.s.act.name} mastery ${after} is not verified.`;
+        }
+      }
+      markHerbloreTier(tg.s, fromLevel);
       if (tg.s.act.productId) {
+        const perfect = skill.id === COOKING_ID
+          ? perfectCookRatio(tg.s.act, mods.perfectCookChancePct, fromLevel)
+          : 0;
         const outUnits =
-          actions * cookingChance *
+          actions * cookingChance * fishChance *
           actionOutputQuantity(
             skill,
-            tg.s.act,
+            tg.r.selectedAction ?? tg.s.act,
             { ...mods, globalDoublingPct: mods.globalDoublingPct + dyn.doublingPct },
-            tg.s.level
+            fromLevel,
+            poolBefore
           );
-        if (outUnits > 0) {
-          produced.set(tg.s.act.productId, (produced.get(tg.s.act.productId) ?? 0) + outUnits);
+        if (outUnits > 0 && perfect < 1) {
+          produced.set(tg.s.act.productId, (produced.get(tg.s.act.productId) ?? 0) + outUnits * (1 - perfect));
+        }
+        const perfectId = tg.s.act.perfectProductId;
+        if (outUnits > 0 && perfect > 0 && perfectId) {
+          produced.set(perfectId, (produced.get(perfectId) ?? 0) + outUnits * perfect);
         }
       }
       if (skill.id === COOKING_ID && pigMole) {
@@ -1379,16 +1742,25 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
           chunkGatherHours += gH;
         }
       }
-      void coveredNow;
+    }
+    if (gloveCharges) {
+      gloveCharges -= actionsCount;
+      if (!gloveCharges) cookBonus -= COOKING_GLOVE_BONUS_PCT;
     }
     grossActiveSeconds += t;
     activeSeconds += effectiveSeconds;
     gatherHours += chunkGatherHours;
 
+    if (skill.id === "melvorD:Agility") agilityCursor = (agilityCursor + 1) % agilityCourse.length;
+
     const stepKey = primary.s.act.id;
+    const alternativeNote = requiresAlternativeCost(primary.s.act)
+      ? primary.r.selectedAction?.inputs.map((input) => `${input.quantity} ${snapshot.items[input.itemId]?.name ?? input.itemId}`).join(" + ")
+      : undefined;
+    const stepIdentity = `${stepKey}:${alternativeNote ?? ""}`;
     const stepActive = t / 3600;
     const last = steps[steps.length - 1];
-    if (last && lastStepKey === stepKey) {
+    if (last && lastStepKey === stepIdentity) {
       last.toLevel = primary.s.level;
       last.activeHours += stepActive;
       last.gatherHours += chunkGatherHours;
@@ -1404,21 +1776,15 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
         gatherHours: chunkGatherHours,
         actionsCount,
         usesBankedInputs: usedBank,
+        ...(alternativeNote ? { bankNote: `Inputs per action: ${alternativeNote}` } : {}),
         reason: phaseReason,
       });
-      lastStepKey = stepKey;
+      lastStepKey = stepIdentity;
     }
   }
 
-  // Fallback when the iteration guard trips: finish at the best remaining combined rate.
-  if (!reachedTarget && !allDone() && params.stopAtPoolPct === undefined) {
-    const remainingNeed = states.reduce((sum, s) => sum + need(s), 0);
-    let bestRate = 1;
-    for (const s of states) {
-      const r = rates(s);
-      bestRate = Math.max(bestRate, r.mxpPerSec + r.poolPerSec);
-    }
-    activeSeconds += remainingNeed / bestRate;
+  if (!reachedTarget && !allDone()) {
+    blocker ??= `${skill.name}: mastery simulation ended before the remaining actions were completed.`;
   }
 
   const finalPoolPct = Math.min(100, (pool / baseCap) * 100);
@@ -1449,7 +1815,9 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
       .map((p) => shortName(p.actionName))
       .join(", ")}`;
   } else {
-    nextActionSummary = "All base game actions are already at Mastery 99.";
+    nextActionSummary = initialRemaining.length === 0
+      ? "All base game actions are already at Mastery 99."
+      : blocker ?? "No verified mastery action is available.";
   }
 
   const spendNames = poolTargets.slice(0, 4).map((p) => shortName(p.actionName));
@@ -1461,21 +1829,6 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
         : initialPoolPct < poolFloorPct
           ? `Build the pool to ${poolFloorPct}%, then spend the excess${spendNames.length > 0 ? ` on ${spendNames.join(", ")}` : ""}.`
           : `Keep the pool above ${poolFloorPct}% and spend the excess${spendNames.length > 0 ? ` on ${spendNames.join(", ")}` : ""}.`;
-
-  let whyNote: string | undefined;
-  const bestInitial = [...initialCandidates].sort((a, b) => b.score - a.score)[0];
-  const lowestBanked = [...initialCandidates]
-    .filter((c) => need(c.s) > 0 || c.s.startXp < target99Xp)
-    .filter((c) => c.s.startXp < target99Xp)
-    .filter((c) => c.r.unitsPerAction.every((u) => (params.bankBudget?.get(u.itemId) ?? 0) > 0 || c.r.unitsPerAction.length === 0))
-    .sort((a, b) => a.s.startLevel - b.s.startLevel)[0];
-  if (bestInitial && lowestBanked && bestInitial.s !== lowestBanked.s) {
-    const bestHr = bestInitial.r.poolPerSec * 3600;
-    const lowHr = lowestBanked.r.poolPerSec * 3600;
-    if (lowHr > 0 && bestHr / lowHr >= 1.5) {
-      whyNote = `${shortName(bestInitial.s.act.name)} makes about ${fmtK(bestHr)} pool XP per hour right now, versus about ${fmtK(lowHr)} for ${shortName(lowestBanked.s.act.name)}.`;
-    }
-  }
 
   const supplyWarning =
     totalGatherHours > 0.5
@@ -1491,7 +1844,7 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     remainingActionsCount: initialRemaining.length,
     currentPoolPct: initialPoolPct,
     targetPoolPct: finalPoolPct,
-    steps: steps.map((st) => ({ ...st })),
+    steps,
     poolTargets,
     nextActionSummary,
     poolSummary,
@@ -1513,6 +1866,7 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     produced,
     finalPoolPct,
     reachedTarget,
+    ...((blocker ?? boundaryBlocker) ? { blocker: blocker ?? boundaryBlocker } : {}),
     ...(newlyMaxedCount !== undefined ? { newlyMaxedCount } : {}),
   };
 }
@@ -1552,8 +1906,8 @@ export function simulateAllMastery(params: SimulateAllParams): SimulateAllResult
   const itemConsumers = new Map<string, Set<string>>();
   for (const sk of skills) {
     for (const act of sk.masteryActions) {
-      if (Math.max(act.masteryXp, xpForLevel(act.masteryLevel)) >= target99Xp) continue;
-      for (const inp of act.inputs) {
+      if (act.masteryLevel >= BASE_GAME_MASTERY_CAP || act.masteryXp > target99Xp) continue;
+      for (const inp of [...act.inputs, ...(act.alternativeCosts ?? []).flatMap((option) => option.itemCosts)]) {
         if ((remainingBank.get(inp.itemId) ?? 0) <= 0) continue;
         let set = itemConsumers.get(inp.itemId);
         if (!set) {
@@ -1572,12 +1926,12 @@ export function simulateAllMastery(params: SimulateAllParams): SimulateAllResult
     }
     const pres = preservationRatio(sk, mods);
     const unmaxed = sk.masteryActions.filter(
-      (a) => Math.max(a.masteryXp, xpForLevel(a.masteryLevel)) < target99Xp
+      (a) => a.masteryLevel < BASE_GAME_MASTERY_CAP && a.masteryXp <= target99Xp
     );
-    const freeAltCount = unmaxed.filter((a) => a.inputs.length === 0).length;
+    const freeAltCount = unmaxed.filter((a) => a.inputs.length === 0 && !requiresAlternativeCost(a)).length;
     let bestPain = 0;
     for (const act of unmaxed) {
-      for (const inp of act.inputs) {
+      for (const inp of [...act.inputs, ...(act.alternativeCosts ?? []).flatMap((option) => option.itemCosts)]) {
         if ((itemConsumers.get(inp.itemId)?.size ?? 0) < 2) continue;
         const pain =
           ((unitHours.get(inp.itemId) ?? DEFAULT_UNIT_HOURS) * (1 - pres)) /
@@ -1623,11 +1977,8 @@ export function simulateAllMastery(params: SimulateAllParams): SimulateAllResult
     for (const [id, qty] of res.consumed) {
       remainingBank.set(id, Math.max(0, (remainingBank.get(id) ?? 0) - qty));
     }
-    if (res.produced) {
-      for (const [id, qty] of res.produced) {
-        if (qty > 0) remainingBank.set(id, (remainingBank.get(id) ?? 0) + qty);
-      }
-    }
+    // `produced` is an expectation from fractional simulated actions and random doubling.
+    // It is not guaranteed stock and must not fund another skill's inventory.
   };
 
   const fmBonusBySkill = new Map<string, number>();
@@ -1651,7 +2002,7 @@ export function simulateAllMastery(params: SimulateAllParams): SimulateAllResult
       if (prevBudget) budgets.set(skill.id, prevBudget);
     } else {
       const budget = new Map(remainingBank);
-      budgets.set(skill.id, new Map(budget));
+      budgets.set(skill.id, budget);
       const skillMods =
         appliedFmBonus > 0
           ? { ...mods, globalMasteryXpPct: mods.globalMasteryXpPct + appliedFmBonus }
@@ -1703,7 +2054,7 @@ function getDownstreamMasterySkills(snapshot: CompletionSnapshot): Map<string, S
   const directConsumers = new Map<string, Set<string>>();
   for (const sk of masterySkills) {
     for (const act of sk.masteryActions) {
-      for (const inp of act.inputs) {
+      for (const inp of [...act.inputs, ...(act.alternativeCosts ?? []).flatMap((option) => option.itemCosts)]) {
         const prods = producersOfItem.get(inp.itemId);
         if (!prods) continue;
         for (const p of prods) {
@@ -1770,9 +2121,11 @@ export function affectedMasterySkills(mods: SimModifiers, snapshot?: CompletionS
       out.add(id);
     }
   }
-  // Special catches displace fish and change Fishing's pre-99 leveling credit.
-  if (mods.fishingSpecialBonusPct !== 0 && (!snapshot || (snapshot.skills[FISHING_ID]?.level ?? 99) < 99)) {
+  // A special shift changes the supply of raw fish even at Fishing 99.
+  if (mods.fishingSpecialBonusPct !== 0) {
+    if (!snapshot) return "all";
     out.add(FISHING_ID);
+    prodChanged.add(FISHING_ID);
   }
   if (
     (mods.miningNodeRespawnIntervalPct ?? 0) !== 0 ||

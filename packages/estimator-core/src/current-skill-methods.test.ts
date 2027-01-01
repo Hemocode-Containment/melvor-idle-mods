@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { currentSkillMethods } from "./current-skill-methods.ts";
+import { agilityCourseHasGap } from "./agility.ts";
 import { emptySimModifiers } from "./mastery-sim.ts";
 import { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
 import type {
@@ -82,7 +83,7 @@ function makeSnapshot(
     shopPurchasedIds: [],
     agilityBuiltObstacleIds: [],
     astrologyPurchasedLevels: {},
-    summoningMarkCounts: {},
+    summoningMarkCounts: Object.fromEntries((skills["melvorD:Summoning"]?.masteryActions ?? []).map((action) => [action.id, 1])),
     unlockedSummoningSynergies: [],
     townshipTasksCompleted: 0,
     townshipBuildingCount: 0,
@@ -135,6 +136,22 @@ function summoningAction(
 }
 
 describe("currentSkillMethods", () => {
+  it("prices Summoning shards and non-shards at their own mastery and pool thresholds", () => {
+    const tablet = summoningAction("melvorF:Mole", {
+      masteryLevel: 50, tier: 1, nonShardOptions: [{ itemId: "melvorD:Ore", quantity: 10 }],
+      inputs: [{ itemId: "melvorF:Summoning_Shard_Green", quantity: 6 }],
+    });
+    const skill = summoningSkill([tablet], { masteryPoolXp: 3_125_000 });
+    const snapshot = makeSnapshot({ [skill.id]: skill }, {
+      items: { "melvorD:Ore": { id: "melvorD:Ore", name: "Ore", discovered: true,
+        bankQty: 0, equipped: false, sellsForGp: 100, type: "Item", category: "Ore", sources: [] } },
+    } as Partial<CompletionSnapshot>);
+    const method = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!;
+    expect(method.firstBatchInputs).toEqual({
+      "melvorF:Summoning_Shard_Green": 4, "melvorD:Ore": 8,
+    });
+    expect(method.guaranteedOutputs).toEqual({ "melvorF:Mole_Tablet": 25 });
+  });
   it("applies the equipped Pig and Monkey synergy to dragonhide costs and usage only", () => {
     const body = makeAction("melvorF:Red_Dhide_Body", "Red Body", {
       category: "melvorF:Dragonhide",
@@ -247,11 +264,16 @@ describe("currentSkillMethods", () => {
     );
     const methods = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)];
     const lep = methods.find((method) => method.id === "skill:melvorD:Summoning:melvorF:Leprechaun:none");
-    expect(lep).toBeDefined();
-    expect(lep!.inputs).toEqual({ "melvorF:Summoning_Shard_Red": 3.75 });
-    expect(lep!.firstBatchInputs).toEqual({ "melvorF:Summoning_Shard_Red": 5 });
-    expect(lep!.gpCost).toBe(750);
-    expect(lep!.outputs["melvorF:Leprechaun_Tablet"]).toBe(25);
+    expect(lep).toBeUndefined();
+    const summoning = snapshot.skills["melvorD:Summoning"]!;
+    summoning.preservationPct = 0;
+    const unpreserved = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((method) => method.id === "skill:melvorD:Summoning:melvorF:Leprechaun:none")!;
+    expect(unpreserved.inputs).toEqual({ "melvorF:Summoning_Shard_Red": 5 });
+    expect(unpreserved.firstBatchInputs).toEqual({ "melvorF:Summoning_Shard_Red": 5 });
+    expect(unpreserved.gpCost).toBe(750);
+    expect(unpreserved.outputs["melvorF:Leprechaun_Tablet"]).toBe(25);
+    summoning.preservationPct = 25;
 
     const monkey = methods
       .filter((method) => method.id.includes("melvorF:Monkey:"))
@@ -278,6 +300,12 @@ describe("currentSkillMethods", () => {
   });
 
   it("requires the corresponding Summoning mark before offering a tablet craft", () => {
+    const missing = makeSnapshot({
+      "melvorD:Summoning": summoningSkill([
+        summoningAction("melvorF:Pig", { nonShardOptions: [] }),
+      ]),
+    }, { summoningMarkCounts: {} });
+    expect([...currentSkillMethods(missing, DEFAULT_ESTIMATOR_CONFIG)]).toEqual([]);
     const id = "melvorF:Monkey";
     const snapshot = makeSnapshot({
       "melvorD:Summoning": summoningSkill([
@@ -301,6 +329,7 @@ describe("currentSkillMethods", () => {
           masteryActions: [
             makeAction("melvorD:Bread", "Bread", {
               category: "melvorD:Furnace",
+              cookingBaseSuccessPct: 70,
               baseIntervalMs: 2000,
               productId: "melvorD:Bread",
               inputs: [{ itemId: "melvorD:Dough", quantity: 1 }],
@@ -547,8 +576,9 @@ describe("currentSkillMethods", () => {
     expect(combo).toBeDefined();
     expect(combo!.hours).toBeCloseTo(6 / 3600, 9);
     expect(combo!.xp["melvorD:Woodcutting"]).toBeCloseTo(35, 9);
-    expect(combo!.outputs["melvorD:Normal_Logs"]).toBeCloseTo(1.004, 9);
-    expect(combo!.outputs["melvorD:Oak_Logs"]).toBeCloseTo(1.004, 9);
+    expect(combo!.outputs["melvorD:Normal_Logs"]).toBeCloseTo(1, 9);
+    expect(combo!.outputs["melvorD:Oak_Logs"]).toBeCloseTo(1, 9);
+    expect(combo!.guaranteedOutputs).toEqual({ "melvorD:Normal_Logs": 1, "melvorD:Oak_Logs": 1 });
     expect(combo!.masteryByAction?.["melvorD:Normal_Tree"]).toBeGreaterThan(0);
     expect(combo!.masteryByAction?.["melvorD:Oak_Tree"]).toBeGreaterThan(0);
   });
@@ -557,6 +587,7 @@ describe("currentSkillMethods", () => {
     const snapshot = makeSnapshot(
       {
         "melvorD:Agility": makeSkill("melvorD:Agility", "Agility", {
+          masteryModifiedIntervalMs: 99_000,
           masteryActions: [
             makeAction("melvorF:CargoNet", "Cargo Net", { baseIntervalMs: 4000, baseXp: 8 }),
             makeAction("melvorF:RopeSwing", "Rope Swing", { baseIntervalMs: 6000, baseXp: 12 }),
@@ -606,6 +637,26 @@ describe("currentSkillMethods", () => {
     expect(agility!.skillPetRolls).toHaveLength(2);
     expect(agility!.masteryByAction?.["melvorF:CargoNet"]).toBeGreaterThan(0);
     expect(agility!.masteryByAction?.["melvorF:RopeSwing"]).toBeGreaterThan(0);
+    const [first, second] = agility!.agilityObstacles!;
+    expect(first).toMatchObject({
+      hours: 4 / 3600, xp: { "melvorD:Agility": 8 }, gp: 4, guaranteedGp: 4,
+      masteryByAction: { "melvorF:CargoNet": agility!.masteryByAction!["melvorF:CargoNet"] },
+    });
+    expect(second).toMatchObject({
+      hours: 6 / 3600, xp: { "melvorD:Agility": 12 }, gp: 6, guaranteedGp: 6,
+      masteryByAction: { "melvorF:RopeSwing": agility!.masteryByAction!["melvorF:RopeSwing"] },
+    });
+    expect(first!.skillPetRolls).toHaveLength(1);
+    expect(second!.skillPetRolls).toHaveLength(1);
+    expect(first!.masteryByAction!["melvorF:CargoNet"]! /
+      second!.masteryByAction!["melvorF:RopeSwing"]!).toBeCloseTo(4 / 6, 9);
+
+    // Catalog iteration order must never change the course order.
+    snapshot.agilityCatalog!.obstacles.reverse();
+    const reversed = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((method) => method.id === "skill:melvorD:Agility:built-course")!;
+    expect(reversed.agilityObstacles!.map((event) => event.setup[0])).toEqual(["Cargo Net", "Rope Swing"]);
+    snapshot.agilityCatalog!.obstacles.reverse();
 
     snapshot.globalModifiers.currencyGainPct = 20;
     Object.assign(snapshot.skills["melvorD:Agility"]!.masteryActions[0]!, {
@@ -616,15 +667,75 @@ describe("currentSkillMethods", () => {
       .find((method) => method.id === "skill:melvorD:Agility:built-course")!;
     expect(boosted.gp).toBe(15); // floor(4 * 1.3) + 3 + floor(6 * 1.2)
 
+    // The pool bonus changes after the crossing; it is applied before rounding.
+    const skill = snapshot.skills["melvorD:Agility"]!;
+    for (const action of skill.masteryActions) action.capturedPoolPct = 0;
+    skill.masteryPoolXp = skill.baseMasteryPoolCap / 4;
+    snapshot.agilityCatalog!.obstacles[1]!.gpReward = 41;
+    const pool25 = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((method) => method.id === "skill:melvorD:Agility:built-course")!;
+    expect(pool25.agilityObstacles![1]!.gp).toBe(Math.floor(41 * 1.3));
+    skill.masteryPoolXp = 0;
+    snapshot.agilityCatalog!.obstacles[1]!.gpReward = 6;
+
     // A later built obstacle stays owned but is not run past an empty slot.
     snapshot.agilityCatalog!.obstacles[1]!.category = 2;
+    expect(agilityCourseHasGap(snapshot)).toBe(true);
     const gap = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
       .find((method) => method.id === "skill:melvorD:Agility:built-course")!;
     expect(gap.skillPetRolls).toHaveLength(1);
+    expect(gap.agilityObstacles).toHaveLength(1);
+    expect(gap.agilityObstacles![0]!.xp["melvorD:Agility"]).toBe(8);
     expect(gap.xp["melvorD:Agility"]).toBe(8);
+    snapshot.agilityCatalog!.obstacles[1]!.category = 1;
+    expect(agilityCourseHasGap(snapshot)).toBe(false);
+    snapshot.agilityCatalog!.pillars = [{ id: "melvorF:Pillar", name: "Pillar", level: 99,
+      liveGpCost: 0, liveItemCosts: [], modifiers: [] }];
+    snapshot.agilityBuiltPillarId = "melvorF:Pillar";
+    expect(agilityCourseHasGap(snapshot)).toBe(true);
   });
 
-  it("keeps Farming plots concurrent with passive attention and yields an hourly Township tick", () => {
+  it("reports the controlled immediate planting as a one-shot funded method", () => {
+    const farm = makeSkill("melvorD:Farming", "Farming", {
+      level: 1,
+      masteryActions: [makeAction("melvorD:Potatoes", "Potatoes", {
+        category: "melvorD:Allotment", baseIntervalMs: 7_200_000, growthMs: 7_200_000, baseXp: 8,
+        productId: "melvorD:Potatoes", seedItemId: "melvorD:Potato_Seed", seedCostQty: 3,
+        inputs: [{ itemId: "melvorD:Potato_Seed", quantity: 3 }],
+      })],
+    });
+    const item = (id: string, bankQty: number) => ({
+      id, name: id, bankQty, discovered: true, equipped: false, sellsForGp: 0, type: "", category: "", sources: [],
+    });
+    const snapshot = makeSnapshot({ [farm.id]: farm }, {
+      lockedItemIds: [],
+      standardPlantingCost: true,
+      items: {
+        "melvorD:Potato_Seed": item("melvorD:Potato_Seed", 3),
+        "melvorD:Compost": item("melvorD:Compost", 5),
+      },
+      townshipCatalog: { townHallMaxUpgrades: 0, townHallGpCost: 0, incompleteTasksCount: 0, incompleteTasks: [] },
+      farmingSavedPlots: [{ id: "melvorD:AllotmentPlot1", state: 1, compostLevel: 0, growthSeconds: 0 }],
+    });
+    const getMethod = () => [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((method) => method.id === "skill:melvorD:Farming:saved:melvorD:AllotmentPlot1");
+    expect(getMethod()).toMatchObject({
+      name: "Farming: Plant melvorD:AllotmentPlot1", hours: 0,
+      inputs: { "melvorD:Potato_Seed": 3, "melvorD:Compost": 5 },
+      xp: { "melvorD:Farming": 8 }, outputs: {},
+    });
+    snapshot.lockedItemIds = ["melvorD:Compost"];
+    expect(getMethod()).toBeUndefined();
+    snapshot.lockedItemIds = [];
+    snapshot.farmingSavedPlots![0] = { id: "melvorD:AllotmentPlot1", state: 3,
+      plantedId: "melvorD:Potatoes", compostId: "melvorD:Compost", compostLevel: 100, growthSeconds: 7200 };
+    expect(getMethod()).toMatchObject({
+      name: "Farming: Harvest melvorD:AllotmentPlot1", xp: { "melvorD:Farming": 88 },
+      inputs: { "melvorD:Potato_Seed": 3, "melvorD:Compost": 5 }, outputs: { "melvorD:Potatoes": 10 },
+    });
+  });
+
+  it("prices only the first Farming payout before mastery can change and yields an hourly Township tick", () => {
     const farm = makeSkill("melvorD:Farming", "Farming", {
       level: 75,
       masteryActions: [
@@ -650,6 +761,7 @@ describe("currentSkillMethods", () => {
       {
         farmingPlotCount: 12,
         farmingPlotsByCategory: { allotment: 12, herb: 0, tree: 0 },
+        farmingEmptyPlotsByCategory: { allotment: 12, herb: 0, tree: 0 },
         farmingCatalog: {
           plotUnlockLevels: {
             allotment: [1, 1, 1, 10, 20, 30, 40, 50, 60, 70, 80, 90],
@@ -668,6 +780,8 @@ describe("currentSkillMethods", () => {
         },
         townshipPopulation: 10_000,
         townshipGpPerHour: 500,
+        townshipCatalog: { townHallMaxUpgrades: 8, townHallGpCost: 100_000_000,
+          incompleteTasksCount: 0, educationPct: 50 },
         globalModifiers: {
           ...makeSnapshot({}).globalModifiers,
           farmingCropsCannotDiePct: 100,
@@ -680,17 +794,20 @@ describe("currentSkillMethods", () => {
     expect(farmMethod.hours).toBeCloseTo(2, 9);
     expect(farmMethod.activityHours).toBeGreaterThan(0);
     expect(farmMethod.activityHours).toBeLessThan(0.25);
-    expect(farmMethod.outputs["melvorD:Potatoes"]).toBeCloseTo(60, 9);
-    expect(farmMethod.inputs["melvorD:Potato_Seed"]).toBeGreaterThan(0);
-    expect(farmMethod.firstBatchInputs?.["melvorD:Potato_Seed"]).toBe(36);
+    expect(farmMethod.outputs["melvorD:Potatoes"]).toBe(10);
+    expect(farmMethod.inputs["melvorD:Potato_Seed"]).toBe(3);
+    expect(farmMethod.firstBatchInputs?.["melvorD:Potato_Seed"]).toBe(3);
+    expect(farmMethod.plantingXp?.["melvorD:Farming"]).toBe(8);
     expect(farmMethod.masteryByAction?.["melvorD:Potatoes"]).toBeGreaterThan(0);
+    expect(farmMethod.progressionBlocker).toContain("funded seed replacement");
 
     const tick = methods.find((method) => method.id === "skill:melvorD:Township:tick")!;
     expect(tick.lane).toBe("passive");
     expect(tick.hours).toBe(1);
-    expect(tick.gp).toBe(500);
+    expect(tick.gp).toBe(0);
     expect(tick.xp["melvorD:Township"]).toBeCloseTo(10_000, 9);
     expect(tick.activityHours).toBeCloseTo(0.0005, 9);
+    expect(tick.progressionBlocker).toContain("repairs");
 
     const onlyFarm = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, new Set([farm.id]))];
     expect(onlyFarm.every((method) => method.sourceId === "melvorD:Farming")).toBe(true);
@@ -733,14 +850,14 @@ describe("currentSkillMethods", () => {
     ]);
     const normal = methods[0]!;
     expect(normal.outputs).toEqual({ "melvorF:Arrow_Shafts": 15 });
-    expect(normal.inputs).toEqual({ "melvorD:Normal_Logs": 0.7 });
+    expect(normal.inputs["melvorD:Normal_Logs"]).toBeCloseTo(0.702);
     expect(normal.firstBatchInputs).toEqual({ "melvorD:Normal_Logs": 1 });
     expect(normal.xp["melvorD:Fletching"]).toBeCloseTo(5, 9);
     expect(normal.hours).toBeCloseTo(3000 / 3_600_000, 9);
     expect(normal.masteryByAction?.["melvorF:Arrow_Shafts"]).toBeGreaterThan(0);
     const redwood = methods[1]!;
     expect(redwood.outputs).toEqual({ "melvorF:Arrow_Shafts": 135 });
-    expect(redwood.inputs).toEqual({ "melvorD:Redwood_Logs": 0.7 });
+    expect(redwood.inputs["melvorD:Redwood_Logs"]).toBeCloseTo(0.702);
     expect(redwood.firstBatchInputs).toEqual({ "melvorD:Redwood_Logs": 1 });
     expect(redwood.xp["melvorD:Fletching"]).toBeCloseTo(5, 9);
   });
@@ -831,6 +948,124 @@ describe("currentSkillMethods", () => {
     expect(fishing.xp["melvorD:Fishing"]).toBeCloseTo(4, 9);
   });
 
+  it("separates certain Cooking XP from normal, perfect and conditional inventory", () => {
+    const act = makeAction("melvorD:Shrimp", "Shrimp", {
+      masteryLevel: 49, cookingBaseSuccessPct: 70, baseXp: 5,
+      productId: "melvorD:Shrimp", perfectProductId: "melvorD:Shrimp_Perfect",
+      perfectChancePct: 20, perfectCookingEnabled: true,
+      inputs: [{ itemId: "melvorD:Raw_Shrimp", quantity: 1 }],
+    });
+    const skill = makeSkill("melvorD:Cooking", "Cooking", { masteryActions: [act], preservationPct: 80 });
+    const snapshot = makeSnapshot({ [skill.id]: skill });
+    const method = () => [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((entry) => entry.sourceId === skill.id)!;
+    expect(method().guaranteedXp).toBeUndefined();
+    act.masteryLevel = 50;
+    expect(method().guaranteedXp).toEqual({ [skill.id]: 5 });
+    expect(method().guaranteedOutputs).toBeUndefined();
+    expect(method().firstBatchInputs).toEqual({ "melvorD:Raw_Shrimp": 1 });
+    act.perfectCookingEnabled = false;
+    expect(method().guaranteedOutputs).toEqual({ "melvorD:Shrimp": 1 });
+    act.perfectCookingEnabled = true;
+    act.perfectChancePct = 100;
+    expect(method().guaranteedOutputs).toEqual({ "melvorD:Shrimp_Perfect": 1 });
+    act.perfectChancePct = undefined;
+    expect(method().guaranteedOutputs).toBeUndefined();
+    act.perfectCookingEnabled = false;
+    skill.primaryQtyPct = -10;
+    expect(method().guaranteedOutputs).toBeUndefined();
+  });
+
+  it("provides Fishing guaranteed XP and bounded neutral Salmon mastery, not expected fish", () => {
+    const id = "melvorD:Raw_Salmon";
+    const act = makeAction(id, "Salmon", {
+      masteryLevel: 49, baseIntervalMs: 7000, baseXp: 40, productId: id,
+    });
+    const skill = makeSkill("melvorD:Fishing", "Fishing", {
+      masteryActions: [act], baseMasteryPoolCap: 20_000_000, masteryPoolXp: 4_999_999,
+      realmTotalMasteryActions: 40, realmUnlockedMasteryActions: 30, realmCurrentMasteryLevels: 1000,
+    });
+    const snapshot = makeSnapshot({ [skill.id]: skill }, {
+      skillCatalog: {
+        fishingAreas: [{ id: "melvorD:LemvorPier", name: "Pier", isSecret: false,
+          fishChance: 70, junkChance: 29, specialChance: 1, fishIds: [id] }],
+        fishingSpecialWeights: [], miningGemWeights: [], herbloreTierMasteryLevels: [], summoningMarkLevels: [],
+      },
+    });
+    const method = () => [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((entry) => entry.sourceId === skill.id)!;
+    expect(method().guaranteedXp).toBeUndefined();
+    expect(method().verifiedCrossing).toEqual({ masteryLevels: [50, 65], poolPcts: [25] });
+    expect(method().masteryPerActionRange!.max / method().masteryPerActionRange!.min).toBeCloseTo(2.5);
+    skill.masteryPoolXp = 5_000_000;
+    expect(method().guaranteedXp).toEqual({ [skill.id]: 40 });
+    expect(method().guaranteedOutputs).toBeUndefined();
+    skill.masteryPoolXp = 0;
+    act.masteryLevel = 65;
+    expect(method().guaranteedXp).toEqual({ [skill.id]: 40 });
+    skill.intervalModPct = -5;
+    expect(method().masteryPerActionRange).toBeUndefined();
+    expect(method().verifiedCrossing).toBeUndefined();
+  });
+
+  it("adds the active Net's separate Trench roll even for a level-locked fish", () => {
+    const cave = "melvorD:Raw_Cave_Fish";
+    const angler = "melvorD:Raw_Anglerfish";
+    const blowfish = "melvorD:Raw_Blowfish";
+    const poison = "melvorD:Raw_Poison_Fish";
+    const skill = makeSkill("melvorD:Fishing", "Fishing", {
+      level: 72,
+      masteryActions: [
+        makeAction(angler, "Anglerfish", { levelReq: 50, productId: angler, productQty: 2 }),
+        makeAction(cave, "Cave Fish", { levelReq: 75, productId: cave }),
+      ],
+    });
+    const trench = { id: "melvorD:TrenchOfDespair", name: "Trench of Despair", isSecret: false,
+      fishChance: 70, junkChance: 28, specialChance: 2, fishIds: [blowfish, poison, angler, cave] };
+    const net = { id: "melvorAoD:Fishing_Net", name: "Fishing Net", discovered: true,
+      bankQty: 1, equipped: true, inactiveSetOnly: false, sellsForGp: 0, type: "Equipment", category: "",
+      sources: [] };
+    const snapshot = makeSnapshot({ [skill.id]: skill }, {
+      items: { [net.id]: net },
+      skillCatalog: {
+        fishingAreas: [trench], fishingSpecialWeights: [], miningGemWeights: [],
+        herbloreTierMasteryLevels: [], summoningMarkLevels: [],
+      },
+    });
+    for (const [gamemodeId, isHardcore] of [["melvorD:Standard", false], ["melvorF:Hardcore", true]] as const) {
+      const methods = [...currentSkillMethods({ ...snapshot, gamemodeId, isHardcore }, DEFAULT_ESTIMATOR_CONFIG)];
+      expect(methods.map((method) => method.id)).toEqual([`skill:${skill.id}:${angler}`]);
+      expect(methods[0]!.outputs).toEqual({
+        [angler]: expect.closeTo(1.4306, 10), [blowfish]: 0.025, [poison]: 0.025, [cave]: 0.025,
+      });
+      expect(methods[0]!.guaranteedOutputs).toBeUndefined();
+    }
+
+    skill.level = 75;
+    const caveMethod = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((method) => method.id === `skill:${skill.id}:${cave}`)!;
+    expect(caveMethod.outputs[cave]).toBeCloseTo(0.7278, 10);
+    expect(caveMethod.guaranteedOutputs).toBeUndefined();
+
+    for (const [equipped, inactiveSetOnly] of [[false, false], [true, true]] as const) {
+      net.equipped = equipped;
+      net.inactiveSetOnly = inactiveSetOnly;
+      expect([...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!.outputs)
+        .toEqual({ [angler]: expect.closeTo(1.4056, 10) });
+    }
+
+    net.inactiveSetOnly = false;
+    trench.id = "melvorD:DeepSea";
+    expect([...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!.outputs)
+      .toEqual({ [angler]: expect.closeTo(1.4056, 10) });
+
+    trench.id = "melvorD:TrenchOfDespair";
+    snapshot.gamemodeId = "melvorF:Adventure";
+    snapshot.isSupportedMode = false;
+    expect([...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!.outputs)
+      .toEqual({ [angler]: expect.closeTo(1.4056, 10) });
+  });
+
   it("uses the selected fish mastery and Melvor pool for junk and special XP", () => {
     const fishId = "melvorD:Raw_Salmon";
     const skill = makeSkill("melvorD:Fishing", "Fishing", {
@@ -852,16 +1087,46 @@ describe("currentSkillMethods", () => {
     skill.masteryPoolXp = 5_000_000;
     expect(method()?.xp[skill.id]).toBeCloseTo(40);
     expect(method()?.outputs[fishId]).toBeCloseTo(0.99 * 1.004);
+    // Raw Salmon controls, v1.3.1: 40 XP for fish and specials, 1 for junk.
+    for (const [level, belowXp, belowFish, atFish] of [
+      [49, 28.69, 0.70, 0.99],
+      [50, 29.86, 0.70, 0.96],
+      [64, 29.86, 0.70, 0.96],
+      [65, 40, 0.96, 0.96],
+    ] as const) {
+      skill.masteryActions[0]!.masteryLevel = level;
+      skill.masteryPoolXp = 4_999_999;
+      const below = method();
+      expect(below?.xp[skill.id]).toBeCloseTo(belowXp, 9);
+      expect(below?.outputs[fishId]).toBeCloseTo(belowFish * (1 + level * 0.004), 9);
+      skill.masteryPoolXp = 5_000_000;
+      const at = method();
+      expect(at?.xp[skill.id]).toBeCloseTo(40, 9);
+      expect(at?.outputs[fishId]).toBeCloseTo(atFish * (1 + level * 0.004), 9);
+    }
     skill.masteryPoolXp = 0;
-    skill.masteryActions[0]!.masteryLevel = 64;
-    expect(method()).toBeUndefined();
-    skill.masteryActions[0]!.masteryLevel = 65;
-    expect(method()?.xp[skill.id]).toBeCloseTo(40);
-    expect(method()?.outputs[fishId]).toBeCloseTo(0.96 * 1.26);
     skill.masteryActions[0]!.masteryLevel = 99;
     expect(method()?.outputs[fishId]).toBeCloseTo(0.96 * 2);
     skill.doublingPct = 20;
     expect(method()?.outputs[fishId]).toBeCloseTo(0.96 * 2 * 1.2);
+
+    const area = snapshot.skillCatalog!.fishingAreas[0]!;
+    skill.masteryActions[0]!.masteryLevel = 50;
+    snapshot.globalModifiers.fishingSpecialShiftPct = 5;
+    expect(method()?.xp[skill.id]).toBeCloseTo(29.86);
+    expect(method()?.outputs[fishId]).toBeCloseTo(0.65 * 1.4);
+    const cancellingShift = emptySimModifiers();
+    cancellingShift.fishingSpecialBonusPct = -5;
+    expect([...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, undefined, cancellingShift)]
+      .find((entry) => entry.id === `skill:${skill.id}:${fishId}`)).toBeUndefined();
+    snapshot.globalModifiers.fishingSpecialShiftPct = 0;
+    area.fishChance = 97;
+    area.junkChance = 2;
+    expect(method()).toBeUndefined();
+    area.fishChance = 99;
+    area.junkChance = 0;
+    expect(method()?.xp[skill.id]).toBeCloseTo(40, 9);
+    expect(method()?.outputs[fishId]).toBeCloseTo(0.96 * 1.4, 9);
   });
 
   it("shifts raw fish and both Barbarian Fishing XP rates using live and simulated special chance", () => {

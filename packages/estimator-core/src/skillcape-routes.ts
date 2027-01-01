@@ -1,19 +1,24 @@
+import { acceptsAgilityPair } from "./agility.ts";
 import { BASE_SKILLS } from "./base-skills.ts";
 import type { CurrentGpResult, CurrentGpRoute } from "./current-gp-comparison.ts";
 import {
   addQuantities,
   batchCashRequired,
   batchInputRequired,
+  isBaseId,
   stockCanRun,
   SUPPLY_EPSILON,
   type CurrentMethod,
   type CurrentSupplyOptions,
   type CurrentSupplyPlan,
   type Quantities,
+  type SupplyFrontierStats,
 } from "./current-method-model.ts";
-import type { CurrentMethods } from "./current-methods.ts";
+import { directStackSaleGp, hasWoodcuttingSaleBonus, indexCurrentMethods, type CurrentMethods } from "./current-methods.ts";
 import { emptySimModifiers, type SimModifiers } from "./mastery-sim.ts";
-import { xpForLevel } from "./rates.ts";
+import { awardsToExceed, xpForLevel } from "./rates.ts";
+import { passiveStretch, FARMING_PROJECTION_BLOCKER, TOWNSHIP_PROJECTION_BLOCKER } from "./farming-township-sim.ts";
+import type { CollectionProgress } from "./items-sim.ts";
 import { createSearchBudget, runSearchBudget, SearchBudgetExceeded, type SearchBudget } from "./search-budget.ts";
 import {
   advanceClock,
@@ -21,6 +26,7 @@ import {
   appendStep,
   BoundedWorkingSet,
   capeLevel,
+  COMBAT_SKILL_IDS,
   copyLedger,
   createCapeLedger,
   FARMING,
@@ -29,6 +35,8 @@ import {
   passiveGroup,
   routeResult,
   runActive,
+  runFreeObstacle,
+  schedulePassiveStretch,
   SLAYER_COINS,
   setTownshipClock,
   spendStock,
@@ -45,6 +53,7 @@ import type {
   AnalysisResult,
   CapeRoute,
   CapeStep,
+  CapeStretch,
   CapeTarget,
   CompletionSnapshot,
   EstimatorConfig,
@@ -86,6 +95,8 @@ export interface SkillcapeAdviceOptions {
   includeRoutedUnlocks?: boolean;
   /** Test seam for deterministic search cutoffs and resume checks. */
   onStage?: (stage: string, detail?: string | number) => void;
+  /** Optional collector for supply work inside dedicated Max continuation forecasts. */
+  maxForecastFrontierStats?: SupplyFrontierStats;
   /** Test / embedding seam for search work-time accounting; defaults to performance.now. */
   now?: () => number;
 }
@@ -146,6 +157,24 @@ interface MaxRouteRef {
   state: CapeLedger;
 }
 
+type MaxTimingRegion = "acquisition" | "refresh" | "forecast";
+type MaxTimingStage = (stage: "max-timing-start" | "max-timing-end", region: MaxTimingRegion) => void;
+
+/** Keep the original generator untouched unless diagnostic timing is requested. */
+function timeMaxWork<T>(onStage: MaxTimingStage | undefined, region: MaxTimingRegion, work: Generator<void, T>): Generator<void, T> {
+  return onStage ? emitMaxTiming(onStage, region, work) : work;
+}
+
+/** Close a timed region on completion or generator cancellation. */
+function* emitMaxTiming<T>(onStage: MaxTimingStage, region: MaxTimingRegion, work: Generator<void, T>): Generator<void, T> {
+  onStage("max-timing-start", region);
+  try {
+    return yield* work;
+  } finally {
+    onStage("max-timing-end", region);
+  }
+}
+
 interface AdviceContext {
   snapshot: CompletionSnapshot;
   config: EstimatorConfig;
@@ -161,7 +190,9 @@ interface AdviceContext {
   methodRateCache: BoundedWorkingSet<string, number>;
   probeCache: BoundedWorkingSet<string, boolean>;
   onStage?: (stage: string, detail?: string | number) => void;
-  cashFirstForecast?: boolean;
+  maxTimingStage?: MaxTimingStage;
+  maxForecastFrontierStats?: SupplyFrontierStats;
+  frontierStats?: SupplyFrontierStats;
   now: () => number;
 }
 
@@ -186,6 +217,7 @@ interface ExecuteOptions {
   reason: string;
   supplyReason?: string;
   awaitPassiveFinal?: boolean;
+  onActiveStep?: (method: CurrentMethod, batches: number) => void;
 }
 
 interface ExecuteResult {
@@ -346,7 +378,7 @@ function* solvePlans(
   if (options.stock && options.discrete && !options.goals && !options.reserve && !options.economy &&
     stockCanRun(method, state.stock, batches)) {
     const xp: Record<string, number> = {};
-    addQuantities(xp, method.xp, batches);
+    if (!method.xpTransitionBlocker) addQuantities(xp, method.xp, batches);
     const active = method.lane === "active" ? method.hours : (method.activityHours ?? 0);
     const gpCost = method.gpCost * batches;
     const startingGp = method.gpCost * Math.min(1, batches) +
@@ -400,9 +432,9 @@ function* solvePlans(
     }
     snapshotOptions = { ...options, stock: relevant };
   }
-  if (ctx.cashFirstForecast) {
+  if (ctx.frontierStats) {
     if (snapshotOptions === options) snapshotOptions = { ...options };
-    snapshotOptions.cashFirstForecast = true;
+    snapshotOptions.frontierStats = ctx.frontierStats;
   }
   const search = state.rate.methods.solve(method, snapshotOptions);
   for (;;) {
@@ -455,9 +487,7 @@ function batchesBeforeBoundary(
     const current = state.xp[id] ?? 0;
     const next = ctx.factory.nextBoundary(id, current);
     if (!Number.isFinite(next)) continue;
-    const gap = next - current;
-    if (gap <= EPS) continue;
-    cap = Math.min(cap, Math.max(1, Math.ceil(gap / per - EPS)));
+    cap = Math.min(cap, awardsToExceed(current, next, per));
   }
   return cap;
 }
@@ -477,14 +507,14 @@ function maxBatchesToStop(
     const current = state.xp[id] ?? 0;
     const next = ctx.factory.nextBoundary(id, current);
     const stopXp = id === targetSkill ? Math.min(targetXp, next) : next;
-    if (!Number.isFinite(stopXp) || stopXp <= current + EPS) continue;
-    cap = Math.min(cap, Math.max(1, Math.ceil((stopXp - current) / per - EPS)));
+    if (!Number.isFinite(stopXp) || stopXp < current) continue;
+    cap = Math.min(cap, awardsToExceed(current, stopXp, per));
   }
   if (method.lane === "passive" && method.leadSkillIds.includes(FARMING)) cap = Math.min(cap, 1);
   if (!Number.isFinite(cap)) {
     const per = method.xp[targetSkill] ?? 0;
     const current = state.xp[targetSkill] ?? 0;
-    cap = per > 0 ? Math.max(1, Math.ceil((targetXp - current) / per - EPS)) : 1;
+    cap = per > 0 ? awardsToExceed(current, targetXp, per) : 1;
   }
   return Math.max(1, cap);
 }
@@ -502,7 +532,7 @@ function trainingCandidates(state: CapeLedger, skillId: string, allowManual: boo
   const result: CurrentMethod[] = [];
   const seen = new Set<string>();
   for (const method of state.rate.methods.forSkill(skillId)) {
-    if (isTrainingCandidate(state, method, skillId, allowManual, seen)) result.push(method);
+    if (!method.xpTransitionBlocker && isTrainingCandidate(state, method, skillId, allowManual, seen)) result.push(method);
   }
   return result;
 }
@@ -567,7 +597,7 @@ function gpRouteWallRate(ctx: AdviceContext, route: CurrentGpRoute): number {
 function currentDirectGpSources(ctx: AdviceContext, state: CapeLedger, allowManual: boolean): ResolvedGpSource[] {
   const sources: ResolvedGpSource[] = [];
   for (const method of state.rate.methods.candidates) {
-    if (!method.idleSafe && !allowManual) continue;
+    if (method.progressionBlocker || (!method.idleSafe && !allowManual)) continue;
     if (!(method.gp > method.gpCost + EPS) || !(method.hours > 0)) continue;
     if (!stockCanRun(method, state.stock) || state.gp + EPS < method.gpCost) continue;
     const wallRate = (method.gp - method.gpCost) / (method.hours * ctx.activeScale);
@@ -582,11 +612,13 @@ function resolvedGpSources(ctx: AdviceContext, state: CapeLedger, allowManual: b
   for (const route of [ctx.gpResult.active, allowManual ? ctx.gpResult.manual : undefined]) {
     if (!route || !(route.pick.gpPerHour > EPS)) continue;
     const method = state.rate.methods.candidates.find((candidate) => candidate.id === route.method.id);
-    if (!method) continue;
+    if (!method || method.progressionBlocker) continue;
     if (!method.idleSafe && !allowManual) continue;
     if (!(method.hours > 0)) continue;
-    const sale = Object.keys(method.outputs).length > 0 ? state.rate.methods.saleValue(method.outputs) : 0;
+    const sale = Object.keys(method.outputs).length > 0 ? state.rate.methods.saleValue(method.outputs, "recurring") : 0;
     if (!(method.gp + sale > method.gpCost + EPS)) continue;
+    if (method.gp <= method.gpCost && Object.keys(method.outputs).every((id) =>
+      hasWoodcuttingSaleBonus(state.rate.snapshot, id) && !(method.guaranteedOutputs?.[id]! > 0))) continue;
     sources.set(method.id, { method, wallRate: gpRouteWallRate(ctx, route), route });
   }
   for (const source of currentDirectGpSources(ctx, state, allowManual)) {
@@ -748,13 +780,15 @@ function* chooseTrainingPlan(
     ctx,
     state,
     skillId,
-    allForSkill.filter((method) => (method.idleSafe || allowManual) && minimumLevelsMet(state, method)),
+    allForSkill.filter((method) => !method.xpTransitionBlocker && (method.idleSafe || allowManual) && minimumLevelsMet(state, method)),
     goals
   );
   if (eligible.length === 0) {
     if (allForSkill.length === 0) {
       return { blocker: `No modeled ${name} training method at Level ${levelNow}.` };
     }
+    const unresolved = allForSkill.find((method) => method.xpTransitionBlocker);
+    if (unresolved) return { blocker: unresolved.xpTransitionBlocker };
     return { blocker: `Only manual ${name} methods are available; manual play is disabled.` };
   }
 
@@ -795,6 +829,7 @@ function* chooseTrainingPlan(
       manual: allowManual,
       batches: desired,
     });
+    ctx.onStage?.("choose-solved", `${skillId}:${method.id}`);
     return plans;
   }
 
@@ -826,6 +861,7 @@ function* chooseTrainingPlan(
         if (candidate.bound > tieBoundary) break;
       }
       yield;
+      ctx.onStage?.("choose-method", `${skillId}:${candidate.method.id}`);
       const plans = yield* solveCandidate(candidate.method, candidate.desired);
       candidate.plans = plans;
       for (const plan of plans) {
@@ -842,6 +878,7 @@ function* chooseTrainingPlan(
   for (const method of ordered) {
     if (!bounded) {
       yield;
+      ctx.onStage?.("choose-method", `${skillId}:${method.id}`);
     }
     const rate = cachedMethodRate(ctx, state, method, skillId);
     if (byTrainingRate && bestChoice && rate < bestPrimary - EPS) break;
@@ -926,10 +963,10 @@ function* chooseTrainingPlan(
 }
 
 function* realizeEarnedGp(
-  ctx: AdviceContext,
   state: CapeLedger,
   neededGp: number,
-  stockBefore: Quantities
+  stockBefore: Quantities,
+  assuredLogs: Quantities
 ): Generator<void, void> {
   if (!(neededGp > EPS)) return;
   let remaining = neededGp;
@@ -938,15 +975,19 @@ function* realizeEarnedGp(
   for (const id of saleIds) {
     if (remaining <= EPS) break;
     const delta = (state.stock[id] ?? 0) - (stockBefore[id] ?? 0);
-    const price = state.rate.methods.saleValue({ [id]: 1 });
+    const boosted = hasWoodcuttingSaleBonus(state.rate.snapshot, id);
+    const price = state.rate.methods.saleValue({ [id]: 1 }, boosted ? "recurring" : undefined);
     if (!(price > 0)) continue;
-    const sell = Math.min(delta, remaining / price);
+    const sell = boosted
+      ? Math.min(Math.floor(delta), assuredLogs[id] ?? 0, Math.ceil(Math.ceil(remaining) / price))
+      : Math.min(delta, remaining / price);
     if (!(sell > EPS)) continue;
+    const proceeds = boosted ? directStackSaleGp(state.rate.snapshot, id, sell) : sell * price;
     addQuantities(state.stock, { [id]: sell }, -1);
     addQuantities(state.earned, { [id]: sell }, -1);
     state.stockVersion += 1;
-    state.gp += sell * price;
-    remaining -= sell * price;
+    state.gp += proceeds;
+    remaining -= proceeds;
   }
   yield;
 }
@@ -995,15 +1036,26 @@ function* ensureGp(
       const plan = affordable[0]!;
       const gpBefore = state.gp;
       const stockBefore = { ...state.stock };
+      const assuredLogs: Record<string, number> = {};
       const beforeStep = ledgerFingerprint(state);
       const run = yield* executePlan(ctx, state, plan, {
         kind: "supply",
         reason: state.forecastOnly ? "" : `Earn GP for ${purpose} via ${method.name}.`,
         supplyReason: state.forecastOnly ? undefined : `Earn GP for ${purpose}.`,
         awaitPassiveFinal: true,
+        onActiveStep(step, count) {
+          for (const [id, amount] of Object.entries(step.inputs)) {
+            if (assuredLogs[id]) assuredLogs[id] = Math.max(0, assuredLogs[id]! - Math.ceil(amount * count));
+          }
+          for (const [id, amount] of Object.entries(step.guaranteedOutputs ?? {})) {
+            if (hasWoodcuttingSaleBonus(state.rate.snapshot, id)) {
+              assuredLogs[id] = (assuredLogs[id] ?? 0) + Math.floor(amount * count);
+            }
+          }
+        },
       });
       if (run.blockedBy) return { ok: false, raised, blockedBy: run.blockedBy };
-      yield* realizeEarnedGp(ctx, state, targetGp - state.gp, stockBefore);
+      yield* realizeEarnedGp(state, targetGp - state.gp, stockBefore, assuredLogs);
       if (state.gp > gpBefore + EPS) {
         raised = true;
         acted = true;
@@ -1045,6 +1097,7 @@ function* executePlan(
     yield;
     const step = plan.steps[i]!;
     const method = step.method;
+    if (method.progressionBlocker) return { completed: false, changed: false, blockedBy: method.progressionBlocker };
     const remaining = step.batches;
     if (!(remaining > 0)) continue;
     const isFinal = i === plan.steps.length - 1;
@@ -1081,6 +1134,12 @@ function* executePlan(
     }
 
     let take = remaining;
+    const progressionCap = state.progression ? progressionBoundary(ctx, state, method) : Infinity;
+    if (state.progression) {
+      take = Math.min(take, progressionCap);
+      if (take < 1) return { completed: false, changed: false,
+        blockedBy: `${method.name}: mastery or pool checkpoint crossing-action ordering is not verified.` };
+    }
     const boundaryFocus = methodRateSkills(ctx, method, isTargetStep ? options.targetSkill : undefined);
     const boundaryCap = batchesBeforeBoundary(state, method, ctx, boundaryFocus);
     if (Number.isFinite(boundaryCap) && take > boundaryCap) take = Math.max(1, Math.floor(boundaryCap + EPS));
@@ -1107,6 +1166,8 @@ function* executePlan(
     const reachedBoundary = Number.isFinite(boundaryCap) && take >= boundaryCap - EPS;
     const ran = runActive(state, method, take, stepKind, stepSkill, reason, ctx.activeScale);
     if (!ran) return { completed: false, changed: false, blockedBy: unavailableReason(ctx, state, method, true) };
+    options.onActiveStep?.(method, take);
+    if (take >= progressionCap) return { completed: false, changed: true };
     if (harvestEvent || (Number.isFinite(nextH) && nextH <= state.elapsed + EPS)) {
       return { completed: false, changed: true };
     }
@@ -1146,7 +1207,7 @@ function attributeRequirement(state: CapeLedger, requirement: RoutedUnlockRequir
       const action = state.rate.snapshot.skills[requirement.skillId]?.masteryActions.find((entry) => entry.id === requirement.actionId);
       if (!action) return false;
       const xp = Math.max(action.masteryXp, xpForLevel(action.masteryLevel)) + (state.mastery[requirement.actionId] ?? 0);
-      return xp + EPS >= xpForLevel(requirement.level);
+      return action.masteryLevel >= requirement.level || xp > xpForLevel(requirement.level);
     }
     case "mark":
       return (state.rate.snapshot.summoningMarkCounts?.[requirement.familiarId] ?? 0) + EPS >= requirement.count;
@@ -1346,7 +1407,7 @@ function* acquireMastery(
   const targetXp = xpForLevel(requirement.level);
   const current = () => Math.max(action.masteryXp, xpForLevel(action.masteryLevel)) + (state.mastery[requirement.actionId] ?? 0);
   let lastKey = "";
-  while (current() + EPS < targetXp) {
+  while (current() <= targetXp) {
     const before = ledgerFingerprint(state);
     if (before === lastKey) {
       return { ok: false, reason: `Mastery progress for ${requirement.actionId} can no longer improve.` };
@@ -1364,7 +1425,7 @@ function* acquireMastery(
       yield;
       if (method.lane === "passive" && state.harvests.has(passiveGroup(state, method))) continue;
       const per = method.masteryByAction?.[requirement.actionId] ?? 0;
-      const batches = method.lane === "passive" ? 1 : Math.max(1, Math.ceil((targetXp - current()) / per - EPS));
+      const batches = method.lane === "passive" ? 1 : awardsToExceed(current(), targetXp, per);
       const plans = yield* solvePlans(ctx, state, method, { stock: state.stock, discrete: true, manual: allowManual, batches });
       if (!plans.length) continue;
       const affordable = plans.filter((plan) => plan.startingGp <= state.gp + EPS);
@@ -1414,6 +1475,10 @@ function replaceLedger(target: CapeLedger, source: CapeLedger): void {
   target.kills = source.kills;
   target.clears = source.clears;
   target.mastery = source.mastery;
+  target.masteryPossible = source.masteryPossible;
+  target.pool = source.pool;
+  target.poolPossible = source.poolPossible;
+  target.discovered = source.discovered;
   target.upgradedMastery = source.upgradedMastery;
   target.upgrades = source.upgrades;
   target.harvests = source.harvests;
@@ -1566,6 +1631,14 @@ function conflictingUpgrades(state: CapeLedger, unlock: RoutedUnlock): { replace
 function applyUnlockUpgrade(state: CapeLedger, unlock: RoutedUnlock): boolean {
   const conflicts = conflictingUpgrades(state, unlock);
   if (!conflicts.replaceable) return false;
+  const mods = emptySimModifiers();
+  for (const upgrade of state.upgrades) {
+    if (!conflicts.removeIds.includes(upgrade.id)) upgrade.applyModifiers(mods);
+  }
+  unlock.applyModifiers(mods);
+  const fishingExtra = (state.rate.snapshot.skills["melvorD:Fishing"]?.fishingAdditionalPrimaryPct ?? 0) +
+    (mods.skillAdditionalProductPct["melvorD:Fishing"] ?? 0);
+  if (fishingExtra < 0 || fishingExtra > 100) return false;
   if (conflicts.removeIds.length) {
     state.upgrades = state.upgrades.filter((upgrade) => !conflicts.removeIds.includes(upgrade.id));
   }
@@ -1620,17 +1693,6 @@ function unlockAlreadySatisfied(ctx: AdviceContext, state: CapeLedger, unlock: R
   }
   return false;
 }
-
-const COMBAT_SKILL_IDS: Record<string, true> = {
-  "melvorD:Attack": true,
-  "melvorD:Strength": true,
-  "melvorD:Defence": true,
-  "melvorD:Hitpoints": true,
-  "melvorD:Ranged": true,
-  "melvorD:Magic": true,
-  "melvorD:Prayer": true,
-  "melvorD:Slayer": true,
-};
 
 const COMBAT_ONLY_MODIFIERS: Record<string, true> = {
   combatDpsBoostPct: true,
@@ -1907,7 +1969,7 @@ function* advanceTownshipGoal(
   targetXp: number,
   asTraining: boolean
 ): Generator<void, string | undefined> {
-  while ((state.xp[TOWNSHIP] ?? 0) + EPS < targetXp) {
+  while ((state.xp[TOWNSHIP] ?? 0) <= targetXp) {
     const before = ledgerFingerprint(state);
     yield;
     yield* ctx.factory.refresh(state);
@@ -1916,11 +1978,12 @@ function* advanceTownshipGoal(
       return "Missing snapshot.townshipPopulation (cannot model Township hourly XP).";
     }
     const tick = state.township?.method ?? townshipTickMethod(state);
-    if (!tick) return "Missing Township hourly tick method (skill:melvorD:Township:tick).";
+    if (!tick) return state.rate.methods.candidates.find((method) => method.id === TOWNSHIP_TICK_ID)?.progressionBlocker ??
+      "Missing Township hourly tick method (skill:melvorD:Township:tick).";
     if (!state.township || state.township.asTraining !== asTraining) setTownshipClock(state, tick, asTraining);
     const per = tick.xp[TOWNSHIP] ?? 0;
     if (!(per > 0)) return "snapshot.townshipPopulation yields zero Township XP per hourly tick.";
-    const ticks = Math.max(1, Math.ceil((targetXp - (state.xp[TOWNSHIP] ?? 0)) / per - EPS));
+    const ticks = awardsToExceed(state.xp[TOWNSHIP] ?? 0, targetXp, per);
     advanceClock(state, ticks * tick.hours);
     if (ledgerFingerprint(state) === before) {
       return `Township ticks can no longer improve ${skillName(ctx, TOWNSHIP)} XP.`;
@@ -1939,7 +2002,7 @@ function* runSkillGoal(
   const skill = ctx.snapshot.skills[skillId];
   if (!skill?.unlocked) return `${name} is locked in this save.`;
   if (skillId === TOWNSHIP) {
-    if ((state.xp[skillId] ?? 0) + EPS < targetXp) {
+    if ((state.xp[skillId] ?? 0) <= targetXp) {
       return yield* advanceTownshipGoal(ctx, state, targetXp, !prepOnly);
     }
     return undefined;
@@ -1947,7 +2010,7 @@ function* runSkillGoal(
 
   const allowCombatRefresh = Boolean(skill.isCombat || COMBAT_SKILL_IDS[skillId]);
   let lastKey = "";
-  while ((state.xp[skillId] ?? 0) + EPS < targetXp) {
+  while ((state.xp[skillId] ?? 0) <= targetXp) {
     const before = ledgerFingerprint(state);
     if (before === lastKey) {
       return `No further ${name} progress is possible from the current ledger state.`;
@@ -1957,7 +2020,7 @@ function* runSkillGoal(
     yield* ctx.factory.refresh(state, undefined, allowCombatRefresh);
     syncTownshipClock(state);
     if (skillId !== TOWNSHIP && !state.township) ensureBackgroundTownship(ctx, state, false);
-    if ((state.xp[skillId] ?? 0) + EPS >= targetXp) break;
+    if ((state.xp[skillId] ?? 0) > targetXp) break;
 
     const search = yield* chooseTrainingPlan(ctx, state, skillId, targetXp, policy, reason);
     if (!search.choice) {
@@ -1985,6 +2048,7 @@ function* runSkillGoal(
       awaitPassiveFinal: false,
     });
     if (executed.blockedBy) return executed.blockedBy;
+    if (!prepOnly) ctx.onStage?.("progress-segment-done");
   }
   return undefined;
 }
@@ -2001,14 +2065,14 @@ function* buildSkillGoalRoute(
   const name = skillName(ctx, skillId);
   if (!skill?.unlocked) return routeResult(state, `${name} is locked in this save.`);
   const targetXp = xpForLevel(targetLevel);
-  if ((state.xp[skillId] ?? 0) + EPS >= targetXp) return routeResult(state);
+  if ((state.xp[skillId] ?? 0) > targetXp) return routeResult(state);
   if (skillId !== TOWNSHIP) ensureBackgroundTownship(ctx, state, false);
   const options: SkillGoalOptions = {
     skillId, targetXp, policy, prepOnly: false, reason: roleForPolicy(policy, targetLevel),
   };
 
   if (allowDetours && ctx.unlocks.length > 0) {
-    while ((state.xp[skillId] ?? 0) + EPS < targetXp) {
+    while ((state.xp[skillId] ?? 0) <= targetXp) {
       let baseline: { state: CapeLedger; blockedBy?: string } | undefined;
       let baselineElapsed = Infinity;
       let bestTrial: DetourTrial | undefined;
@@ -2022,8 +2086,9 @@ function* buildSkillGoalRoute(
           !attributeRequirement(state, requirement) && !isSupportedUnmetRequirement(requirement)
         );
       }));
-      for (let i = 0; i < relevantUnlocks.length; i += 1) {
+      for (let i = 0; i < relevantUnlocks.length; i += 1, ctx.onStage?.("progress-unlock-done")) {
         yield;
+        ctx.onStage?.("progress-unlock-start");
         const unlock = relevantUnlocks[i]!;
         const probeSkills = unlock.skillIds && unlock.skillIds.length > 0
           ? [...new Set([skillId, ...unlock.skillIds])]
@@ -2039,14 +2104,17 @@ function* buildSkillGoalRoute(
         ]);
         let improves = ctx.probeCache.get(probeKey);
         if (improves === undefined) {
+          ctx.onStage?.("detour-pass", unlock.id);
           const probe = copyLedger(state, "forecast");
           if (!applyUnlockUpgrade(probe, unlock)) continue;
           yield* ctx.factory.refresh(probe, new Set(probeSkills));
           syncTownshipClock(probe);
           improves = upgradeImprovesTargets(ctx, state, probe, probeSkills);
           ctx.probeCache.set(probeKey, improves, 1);
+          ctx.onStage?.("detour-probe", unlock.id);
         }
         if (!improves) continue;
+        ctx.onStage?.("detour-rate-improves", unlock.id);
         if (!baseline) {
           const continuation = copyLedger(state);
           const blockedBy = yield* runSkillGoal(ctx, continuation, options);
@@ -2072,6 +2140,7 @@ function* buildSkillGoalRoute(
         const replay = copyLedger(trial, "forecast");
         const outcome = yield* continueBeforeElapsed(replay, cutoff, runSkillGoal(ctx, replay, options));
         if (outcome === ELAPSED_CUTOFF) continue;
+        ctx.onStage?.("detour-eval", unlock.id);
         if (!outcome) bestTrial = { state: trial, unlock, finishElapsed: replay.elapsed };
       }
       if (!bestTrial) {
@@ -2080,6 +2149,7 @@ function* buildSkillGoalRoute(
       }
       state = recordDetour(bestTrial, state.elapsed, baselineElapsed, `${name} Level ${targetLevel}`);
     }
+    ctx.onStage?.(policy === "highestXp" ? "highest-xp" : policy, `${skillId}:${targetLevel}`);
   }
   const blockedBy = yield* runSkillGoal(ctx, state, options);
   return routeResult(state, blockedBy);
@@ -2093,7 +2163,8 @@ function currentStockCandidateDiagnosis(
   const name = skillName(ctx, skillId);
   const candidates = trainingCandidates(state, skillId, false);
   if (candidates.length === 0) {
-    return `No modeled ${name} training method at Level ${capeLevel(state.xp[skillId] ?? 0)}.`;
+    const unresolved = state.rate.methods.forSkill(skillId).find((method) => method.xpTransitionBlocker);
+    return unresolved?.xpTransitionBlocker ?? `No modeled ${name} training method at Level ${capeLevel(state.xp[skillId] ?? 0)}.`;
   }
   candidates.sort((a, b) =>
     cachedMethodRate(ctx, state, b, skillId) - cachedMethodRate(ctx, state, a, skillId) || a.id.localeCompare(b.id)
@@ -2119,9 +2190,9 @@ function* buildCurrentStockRoute(
   ctx: AdviceContext,
   skillId: string,
   targetXp: number,
-  onStop?: (state: CapeLedger) => void
+  onStop?: (state: CapeLedger) => void,
+  state = ctx.factory.initial()
 ): Generator<void, CapeRoute> {
-  const state = ctx.factory.initial();
   const finish = (blockedBy?: string): CapeRoute => {
     onStop?.(state);
     return routeResult(state, blockedBy);
@@ -2130,7 +2201,7 @@ function* buildCurrentStockRoute(
   const name = skillName(ctx, skillId);
   if (!skill?.unlocked) return finish(`${name} is locked in this save.`);
   if (skillId === TOWNSHIP) {
-    if ((state.xp[skillId] ?? 0) + EPS < targetXp) {
+    if ((state.xp[skillId] ?? 0) <= targetXp) {
       const stopped = yield* advanceTownshipGoal(ctx, state, targetXp, true);
       if (stopped) return finish(stopped);
     }
@@ -2139,7 +2210,7 @@ function* buildCurrentStockRoute(
 
   const allowCombatRefresh = Boolean(skill.isCombat || COMBAT_SKILL_IDS[skillId]);
   let lastKey = "";
-  while ((state.xp[skillId] ?? 0) + EPS < targetXp) {
+  while ((state.xp[skillId] ?? 0) <= targetXp) {
     const before = ledgerFingerprint(state);
     if (before === lastKey) {
       return finish(currentStockCandidateDiagnosis(ctx, state, skillId));
@@ -2199,13 +2270,13 @@ function maxCapeOwned(snapshot: CompletionSnapshot): boolean {
 function maxSkillsRemaining(ctx: AdviceContext, state: CapeLedger): string[] {
   const remaining: string[] = [];
   for (const [id] of BASE_SKILLS) {
-    if ((state.xp[id] ?? 0) + EPS < xpForLevel(99)) remaining.push(id);
+    if ((state.xp[id] ?? 0) <= xpForLevel(99)) remaining.push(id);
   }
   return remaining;
 }
 
 function* scheduleFreeFarmingHarvest(ctx: AdviceContext, state: CapeLedger): Generator<void, boolean> {
-  if ((state.xp[FARMING] ?? 0) + EPS >= xpForLevel(99)) return false;
+  if ((state.xp[FARMING] ?? 0) > xpForLevel(99)) return false;
   const candidates = trainingCandidates(state, FARMING, false)
     .filter((method) => !state.harvests.has(passiveGroup(state, method)) && affordableBatches(state, method, 1) >= 1)
     .sort((a, b) =>
@@ -2269,7 +2340,7 @@ function maxContinuationKey(state: CapeLedger, allowManual: boolean): string {
   return JSON.stringify([
     allowManual ? 1 : 0,
     state.rate.key,
-    BASE_SKILLS.map(([id]) => rounded(Math.min(targetXp, state.xp[id] ?? 0))),
+    BASE_SKILLS.map(([id]) => (state.xp[id] ?? 0) > targetXp ? null : state.xp[id] ?? 0),
     rounded(state.gp),
     fingerprintRecord(state.stock),
     fingerprintRecord(state.clears),
@@ -2485,7 +2556,7 @@ function* baselineMaxContinuation(
     if (!state.township) ensureBackgroundTownship(ctx, state, true);
     const remaining = maxSkillsRemaining(ctx, state);
     if (deferred.size > 0 && waveRemaining &&
-      [...waveRemaining].some((id) => (state.xp[id] ?? 0) + EPS >= xpForLevel(99))) {
+      [...waveRemaining].some((id) => (state.xp[id] ?? 0) > xpForLevel(99))) {
       deferred.clear();
       waveRemaining = undefined;
       reconsidered = false;
@@ -2617,10 +2688,9 @@ function* projectMaxContinuation(
   ctx.onStage?.("max-continuation", 1);
   const startElapsed = state.elapsed;
   const visited: MaxContinuationBoundary[] = [];
-  const forecastContext: AdviceContext = {
-    ...ctx,
-    cashFirstForecast: true,
-  };
+  const forecastContext = ctx.maxForecastFrontierStats
+    ? { ...ctx, frontierStats: ctx.maxForecastFrontierStats }
+    : ctx;
   const outcome = yield* continueBeforeElapsed(
     state, elapsedCutoff, baselineMaxContinuation(forecastContext, state, allowManual, visited)
   );
@@ -2728,7 +2798,9 @@ function* runMaxGoal(
       // A sole candidate also needs no projection because there is no ordering choice.
       if (hasLockedGoal || enumeration.candidates.length === 1) break;
       const cutoff = bestCompleted === undefined ? undefined : bestCompleted.elapsed - TIME_EPS;
-      const projection = yield* projectMaxContinuation(ctx, trial, allowManual, cutoff);
+      const projection = yield* timeMaxWork(
+        ctx.maxTimingStage, "forecast", projectMaxContinuation(ctx, trial, allowManual, cutoff)
+      );
       if (projection !== ELAPSED_CUTOFF &&
         !projection.blockedBy && (cutoff === undefined || projection.elapsed < cutoff)) {
         bestCompleted = { candidate, elapsed: projection.elapsed };
@@ -2737,12 +2809,14 @@ function* runMaxGoal(
 
     if (bestCompleted) {
       const applied = yield* applyMaxCandidate(ctx, state, bestCompleted.candidate, allowManual);
+      if (applied.changed) ctx.onStage?.("progress-max-applied");
       if (!applied.ok) return routeResult(state, applied.blockedBy ?? "Max route selected segment could not run.");
       continue;
     }
     if (fallback) {
       const applied = yield* applyMaxCandidate(ctx, state, fallback.candidate, allowManual);
       if (!applied.changed) return routeResult(state, applied.blockedBy ?? fallback.blockedBy ?? "Max route progress stalled.");
+      ctx.onStage?.("progress-max-applied");
       continue;
     }
     return routeResult(state, enumeration.blockers[0] ?? "No available Max Skillcape training route.");
@@ -2784,8 +2858,9 @@ function* buildMaxRouteWork(
           !attributeRequirement(ref.state, requirement) && !isSupportedUnmetRequirement(requirement)
         );
       }));
-      for (let i = 0; i < relevantUnlocks.length; i += 1) {
+      for (let i = 0; i < relevantUnlocks.length; i += 1, ctx.onStage?.("progress-unlock-done")) {
         yield;
+        ctx.onStage?.("progress-unlock-start");
         const unlock = relevantUnlocks[i]!;
         const probeSkills = unlock.skillIds && unlock.skillIds.length > 0
           ? [...new Set([...remainingSkills, ...unlock.skillIds])]
@@ -2801,22 +2876,25 @@ function* buildMaxRouteWork(
         ]);
         let improves = ctx.probeCache.get(probeKey);
         if (improves === undefined) {
+          ctx.onStage?.("detour-pass", unlock.id);
           const probe = copyLedger(ref.state, "forecast");
           if (!applyUnlockUpgrade(probe, unlock)) continue;
           yield* ctx.factory.refresh(probe, new Set(probeSkills));
           syncTownshipClock(probe);
           improves = upgradeImprovesTargets(ctx, ref.state, probe, probeSkills);
           ctx.probeCache.set(probeKey, improves, 1);
+          ctx.onStage?.("detour-probe", unlock.id);
         }
         if (!improves) continue;
+        ctx.onStage?.("detour-rate-improves", unlock.id);
         const trial = copyLedger(ref.state);
         const prep: PrepContext = {
           policy: allowManual ? "manual" : "fastest", prepReason: "Prepare prerequisites for a training detour.",
         };
         const acquisitionCutoff = (bestTrial?.finishElapsed ?? baselineElapsed) - TIME_EPS;
-        const acquired = yield* continueBeforeElapsed(
+        const acquired = yield* timeMaxWork(ctx.maxTimingStage, "acquisition", continueBeforeElapsed(
           trial, acquisitionCutoff, acquirePrerequisites(ctx, trial, unlock, prep, prerequisitePrefixCache)
-        );
+        ));
         if (acquired === ELAPSED_CUTOFF || !acquired.ok) continue;
         const beforeEffect = copyLedger(trial, "forecast");
         yield* ctx.factory.refresh(beforeEffect);
@@ -2828,11 +2906,16 @@ function* buildMaxRouteWork(
         // The selected detour is followed by the reranking scheduler, not a second
         // nested lookahead for every unlock candidate.
         if (!baseline) {
-          baseline = yield* projectMaxContinuation(ctx, copyLedger(ref.state, "forecast"), allowManual);
+          baseline = yield* timeMaxWork(
+            ctx.maxTimingStage, "forecast", projectMaxContinuation(ctx, copyLedger(ref.state, "forecast"), allowManual)
+          );
           if (!baseline.blockedBy) baselineElapsed = baseline.elapsed;
         }
         const cutoff = (bestTrial?.finishElapsed ?? baselineElapsed) - TIME_EPS;
-        const projection = yield* projectMaxContinuation(ctx, copyLedger(trial, "forecast"), allowManual, cutoff);
+        const projection = yield* timeMaxWork(
+          ctx.maxTimingStage, "forecast", projectMaxContinuation(ctx, copyLedger(trial, "forecast"), allowManual, cutoff)
+        );
+        if (projection !== ELAPSED_CUTOFF) ctx.onStage?.("detour-eval", unlock.id);
         if (projection !== ELAPSED_CUTOFF && !projection.blockedBy) {
           bestTrial = { state: trial, unlock, finishElapsed: projection.elapsed };
         }
@@ -2885,7 +2968,7 @@ const CAPE_TARGET_LEVELS = [99, 120] as const;
 
 /** Resolve targets that need no stock simulation, preferring actual XP to lock status. */
 function knownStockTarget(xp: number, unlocked: boolean, name: string, level: CapeTarget["level"]): CapeTarget | undefined {
-  if (xp + EPS >= xpForLevel(level)) return { level, reached: true };
+  if (xp > xpForLevel(level)) return { level, reached: true };
   if (!unlocked) return {
     level,
     reached: false,
@@ -2922,9 +3005,11 @@ function* computeStockTarget(
   ctx: AdviceContext,
   skillId: string,
   level: CapeTarget["level"],
-  onStop?: (state: CapeLedger) => void
+  onStop?: (state: CapeLedger) => void,
+  start?: CapeLedger
 ): Generator<void, CapeTarget> {
-  const currentStock = yield* buildCurrentStockRoute(ctx, skillId, xpForLevel(level), onStop);
+  ctx.onStage?.("current-stock", `${skillId}:${level}`);
+  const currentStock = yield* buildCurrentStockRoute(ctx, skillId, xpForLevel(level), onStop, start);
   return { level, reached: false, currentStock };
 }
 
@@ -2962,6 +3047,7 @@ interface TrainingRecipe {
 }
 
 interface OverviewStockWork {
+  revision: number;
   rows: SkillcapeSkillAdvice[];
   pending: Map<string, StockPreview>;
   stoppedLedgers: Map<string, CapeLedger>;
@@ -2975,17 +3061,26 @@ function createOverviewStockWork(ctx: AdviceContext): OverviewStockWork {
   const rows = overviewSkillRows(ctx.snapshot);
   const pending = new Map<string, StockPreview>();
   const stoppedLedgers = new Map<string, CapeLedger>();
-  for (const level of CAPE_TARGET_LEVELS) {
-    for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
-      const { skillId, targets, summaryStopped } = rows[rowIndex]!;
-      if (!summaryStopped || targets.some((target) => target.level === level)) continue;
-      const key = `${skillId}:${level}`;
-      const work = computeStockTarget(ctx, skillId, level, (state) => {
-        // A later comparison must fork this terminal handoff before mutating it.
-        if ((state.xp[skillId] ?? 0) + EPS < xpForLevel(level)) stoppedLedgers.set(key, state);
-      });
-      pending.set(key, { rowIndex, work });
-    }
+  function enqueue(rowIndex: number, level: CapeTarget["level"], start?: CapeLedger): void {
+    const { skillId } = rows[rowIndex]!;
+    const key = `${skillId}:${level}`;
+    const work = computeStockTarget(ctx, skillId, level, (state) => {
+      const stopped = (state.xp[skillId] ?? 0) <= xpForLevel(level);
+      if (stopped) stoppedLedgers.set(key, state);
+      // Stock selection is target-independent up to the mandatory 99 boundary.
+      // A completed route is materialized before 120 resumes this exact ledger.
+      // Never mutate a stopped handoff used by focused supply comparisons.
+      if (level === 99 && skillId !== TOWNSHIP) enqueue(rowIndex, 120, stopped ? undefined : state);
+    }, start);
+    pending.set(key, { rowIndex, work });
+  }
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const { skillId, targets, summaryStopped } = rows[rowIndex]!;
+    if (!summaryStopped) continue;
+    const needs99 = !targets.some((target) => target.level === 99);
+    if (needs99) enqueue(rowIndex, 99);
+    // Township advances directly to its target rather than stopping at level boundaries.
+    if (!needs99 || skillId === TOWNSHIP) enqueue(rowIndex, 120);
   }
 
   function advance(key: string, preview: StockPreview): void {
@@ -2997,6 +3092,7 @@ function createOverviewStockWork(ctx: AdviceContext): OverviewStockWork {
     const updated = { ...row, targets };
     if (targets.length === CAPE_TARGET_LEVELS.length) delete updated.summaryStopped;
     rows[preview.rowIndex] = updated;
+    stock.revision++;
   }
 
   function* routes(): Generator<void, void> {
@@ -3009,7 +3105,8 @@ function createOverviewStockWork(ctx: AdviceContext): OverviewStockWork {
     }
   }
 
-  return { rows, pending, stoppedLedgers, trainingRecipes: new Map(), advance, routes };
+  const stock = { revision: 0, rows, pending, stoppedLedgers, trainingRecipes: new Map<string, TrainingRecipe>(), advance, routes };
+  return stock;
 }
 
 interface TrainingRate {
@@ -3092,7 +3189,9 @@ function* compareTrainingStretches(
   for (const rate of [safeElapsed, safeRaw === safeElapsed ? undefined : safeRaw, manual]) {
     if (!rate) continue;
     const { method } = rate;
-    const batches = maxBatchesToStop(ctx, ledger, method, skillId, xpForLevel(stock.level));
+    // An encounter rate is still useful, but its expected XP cannot price a level.
+    const batches = method.xpTransitionBlocker ? 1 : maxBatchesToStop(ctx, ledger, method, skillId, xpForLevel(stock.level));
+    if (method.xpTransitionBlocker) target.reason ??= method.xpTransitionBlocker;
     const recipe = { method, batches, ledger };
     overview.trainingRecipes.set(`${key}:${method.id}`, recipe);
     target.stretches.push(describeTrainingStretch(recipe, rate.rawXp, ctx.activeScale));
@@ -3270,17 +3369,20 @@ function* computeDeepTargets(
   for (const targetLevel of CAPE_TARGET_LEVELS) {
     ctx.onStage?.("target", `${skillId}:${targetLevel}`);
     const targetXp = xpForLevel(targetLevel);
-    if (xp + EPS >= targetXp) {
+    if (xp > targetXp) {
       onTarget({ level: targetLevel, reached: true });
       continue;
     }
     let currentStock = summary?.find((target) => target.level === targetLevel)?.currentStock;
     if (!currentStock) {
+      ctx.onStage?.("current-stock", `${skillId}:${targetLevel}`);
       currentStock = yield* buildCurrentStockRoute(ctx, skillId, targetXp);
       yield;
     }
+    ctx.onStage?.("fastest", `${skillId}:${targetLevel}`);
     const fastest = yield* buildSkillGoalRoute(ctx, skillId, targetLevel, "fastest");
     yield;
+    ctx.onStage?.("highest-xp", `${skillId}:${targetLevel}`);
     const trainingOnly = yield* buildSkillGoalRoute(ctx, skillId, targetLevel, "highestXp", false);
     yield;
     const highestXp = routeBeats(trainingOnly, fastest)
@@ -3289,6 +3391,7 @@ function* computeDeepTargets(
     yield;
     let manual: CapeRoute | undefined;
     if (ctx.config.allowManualBossClears) {
+      ctx.onStage?.("manual", `${skillId}:${targetLevel}`);
       const manualRoute = yield* buildSkillGoalRoute(ctx, skillId, targetLevel, "manual");
       if (shouldIncludeManual(fastest, manualRoute)) manual = manualRoute;
     }
@@ -3382,7 +3485,7 @@ function* searchSuppliesAdvice(
       }
     }
     const xp = ctx.snapshot.skills[skillId]?.xp ?? 0;
-    const reachedAll = CAPE_TARGET_LEVELS.every((level) => xp + EPS >= xpForLevel(level));
+    const reachedAll = CAPE_TARGET_LEVELS.every((level) => xp > xpForLevel(level));
     rows.set(skillId, {
       skillId,
       skillName: skillName(ctx, skillId),
@@ -3427,17 +3530,24 @@ function createDeepSearchJob(
   });
   let status: DeepSearchStatus = "running";
   let budget = createSearchBudget(ctx.config.searchBudgetMs, ctx.now);
+  let chargedMs = 0;
+  let chunkStarted: number | undefined;
+  const chunkMs = () => chunkStarted === undefined ? 0 : Math.max(0, ctx.now() - chunkStarted);
   return {
+    get chargedMs(): number { return chargedMs + chunkMs(); },
     stepBatch(budgetMs: number): DeepSearchStatus {
       if (status !== "running") return status;
       const end = ctx.now() + Math.max(0, budgetMs);
       for (;;) {
-        const started = ctx.now();
+        chunkStarted = ctx.now();
         let next: IteratorResult<void, void>;
         try {
           next = work.next();
         } finally {
-          budget.spentMs += Math.max(0, ctx.now() - started);
+          const elapsed = chunkMs();
+          chunkStarted = undefined;
+          chargedMs += elapsed;
+          budget.spentMs += elapsed;
         }
         if (next.done) return (status = "done");
         if (budget.spentMs >= budget.limitMs) return (status = "paused");
@@ -3472,6 +3582,8 @@ function createDeepSearchJob(
 export type DeepSearchStatus = "running" | "paused" | "done";
 
 export interface SkillcapeDeepSearchJob {
+  /** Cumulative active work across presses, including the current chunk during a stage hook. */
+  readonly chargedMs: number;
   /** Advances one skill's deep routes; one search budget per press, paused work resumes with `resume`. */
   stepBatch(budgetMs: number): DeepSearchStatus;
   /** Pauses a running search without discarding its generator; `resume` starts a fresh budget. */
@@ -3481,12 +3593,393 @@ export interface SkillcapeDeepSearchJob {
   finalize(): SkillcapeSkillAdvice;
 }
 
-/** One unlock load and one cache set shared by stock previews and full searches of a save. */
+/** Conservative inventory view: expected preservation and drops cannot finance later actions. */
+function progressionMethod(method: CurrentMethod, snapshot: CompletionSnapshot): CurrentMethod | string {
+  if (method.xpTransitionBlocker) return method.xpTransitionBlocker;
+  if (method.progressionBlocker) return method.progressionBlocker;
+  if (!method.idleSafe) return `${method.name}: idle safety is not verified.`;
+  if (method.sourceKind === "monster" || method.sourceKind === "dungeon" || method.sourceKind === "stronghold" ||
+      method.sourceKind === "special") {
+    return `${method.name}: worst-case combat supplies and transition evidence are not available.`;
+  }
+  for (const id of method.leadSkillIds) {
+    if ((snapshot.activePotions?.[id]?.charges ?? 0) > 0) {
+      return `${method.name}: active potion exhaustion and auto-reuse are not captured.`;
+    }
+  }
+  if (method.sourceId === "melvorD:Thieving") {
+    return `${method.name}: outcome-dependent XP and the threshold-crossing event are not verified.`;
+  }
+  let xp = method.xp;
+  if (method.sourceId === "melvorD:Fishing" || method.sourceId === "melvorD:Cooking") {
+    if (!method.guaranteedXp || !(method.guaranteedXp[method.sourceId]! > 0)) {
+      return `${method.name}: junk or failed actions change the XP award.`;
+    }
+    if (method.sourceId === "melvorD:Fishing" && !method.masteryPerActionRange) {
+      return `${method.name}: the modified Fishing interval range is not verified for this setup.`;
+    }
+    xp = method.guaranteedXp;
+  }
+  if (method.sourceKind === "skill" && snapshot.activeSummoningSynergyKey) {
+    const obstacles = method.sourceId === "melvorD:Agility" && method.masteryByAction && Object.keys(method.masteryByAction);
+    if (!obstacles || obstacles.length !== 1 || !acceptsAgilityPair(snapshot, obstacles[0]!)) {
+      return `${method.name}: equipped Summoning charges and post-depletion modifiers are not captured.`;
+    }
+  }
+  const inputs: Record<string, number> = {};
+  for (const id of new Set([...Object.keys(method.inputs), ...Object.keys(method.firstBatchInputs ?? {})])) {
+    const amount = Math.max(method.inputs[id] ?? 0, method.firstBatchInputs?.[id] ?? 0);
+    if (amount > 0) inputs[id] = Math.ceil(amount - EPS);
+  }
+  const outputs: Record<string, number> = {};
+  for (const [id, amount] of Object.entries(method.guaranteedOutputs ?? {})) {
+    if (amount > 0 && Number.isInteger(amount)) outputs[id] = amount;
+  }
+  return {
+    ...method,
+    xp,
+    inputs,
+    firstBatchInputs: inputs,
+    outputs,
+    gp: method.guaranteedGp ?? 0,
+  };
+}
+
+interface ProgressionIndex {
+  methods: CurrentMethods;
+  blockers: Map<string, string>;
+}
+
+/** Project a single training skill, or the complete assured supplier graph when sourcing is needed. */
+function progressionIndex(rate: CapeLedger["rate"], courseIndex: number, skill?: string): ProgressionIndex {
+  const raw = rate.methods;
+  const entries = new Map<string, CurrentMethod>();
+  const blockers = new Map<string, string>();
+  const queue = new Set<string>();
+  const add = (candidate: CurrentMethod) => {
+    const method = candidate.agilityObstacles ? candidate.agilityObstacles[courseIndex] : candidate;
+    if (!method) return;
+    if (entries.has(method.id) || blockers.has(candidate.id)) return;
+    const checked = progressionMethod(method, rate.snapshot);
+    if (typeof checked === "string") { blockers.set(candidate.id, checked); return; }
+    entries.set(method.id, checked);
+    if (!skill) for (const id of Object.keys(checked.inputs)) queue.add(id);
+  };
+  for (const method of skill ? raw.forSkill(skill) : raw.candidates) add(method);
+  for (const id of queue) for (const method of raw.producing(id)) add(method);
+  return { methods: indexCurrentMethods(rate.snapshot, entries.values(), { includeTransformations: false }), blockers };
+}
+
+/**
+ * A forced, supply-free course has no choice to reconsider until a rate changes.
+ * Keep every payout in order (including floating-point additions), yielding within long runs.
+ */
+function* advanceFreeCourse(ctx: AdviceContext, state: CapeLedger, course: readonly CurrentMethod[],
+  cursor: number): Generator<void, number | undefined> {
+  const id = "melvorD:Agility";
+  const skill = state.rate.snapshot.skills[id]!;
+  const saved = ctx.snapshot.skills[id]!;
+  const skillStop = Math.min(xpForLevel(99), ctx.factory.nextBoundary(id, state.xp[id]!));
+  const poolPct = [10, 25, 50, 95].find(p => state.pool[id]! < skill.baseMasteryPoolCap * p / 100);
+  const poolStop = poolPct === undefined ? Infinity : skill.baseMasteryPoolCap * poolPct / 100;
+  const events = [];
+  for (const obstacle of course) {
+    const method = progressionMethod(obstacle, state.rate.snapshot);
+    if (typeof method === "string" || !method.verifiedCrossing || method.sourceId !== id ||
+        method.lane !== "active" || method.gpCost || Object.keys(method.inputs).length || Object.keys(method.outputs).length ||
+        !(method.hours > 0) || !(method.xp[id]! > EPS) || Object.keys(method.xp).length !== 1 ||
+        !minimumLevelsMet(state, method) || method.masteryPerActionRange) return;
+    const keys = Object.keys(method.masteryByAction ?? {});
+    if (keys.length !== 1) return;
+    const key = keys[0]!;
+    const initial = saved.masteryActions.find(a => a.id === key);
+    const current = skill.masteryActions.find(a => a.id === key);
+    if (!initial || !current || (current.masteryLevel < 99 &&
+        !method.verifiedCrossing.masteryLevels.includes(current.masteryLevel + 1)) ||
+        (poolPct !== undefined && !method.verifiedCrossing.poolPcts.includes(poolPct))) return;
+    events.push({ method, key, start: initial.masteryXp,
+      stop: current.masteryLevel < 99 ? xpForLevel(current.masteryLevel + 1) : Infinity });
+  }
+  for (let count = 1; ; count++) {
+    const event = events[cursor]!;
+    runFreeObstacle(state, event.method, ctx.activeScale);
+    cursor = (cursor + 1) % events.length;
+    if (state.xp[id]! > skillStop || state.pool[id]! >= poolStop ||
+        event.start + state.mastery[event.key]! > event.stop) return cursor;
+    if (count % 256 === 0) yield;
+  }
+}
+
+/** Split at the earliest possible rate change. Never use a mean interval to infer a level. */
+function progressionBoundary(ctx: AdviceContext, state: CapeLedger, method: CurrentMethod): number {
+  // An obstacle can never repeat in place of the next one in course order.
+  let cap = method.sourceId === "melvorD:Agility" ? 1 : Infinity;
+  for (const [id, amount] of Object.entries(method.masteryByAction ?? {})) {
+    const per = method.masteryPerActionRange?.max ?? amount;
+    if (!(per > 0)) continue;
+    const ownerId = ctx.factory.actionOwners.get(id);
+    const owner = ownerId && ctx.snapshot.skills[ownerId];
+    if (!owner) return 0;
+    const action = owner.masteryActions.find((a) => a.id === id)!;
+    const low = action.masteryXp + (state.mastery[id] ?? 0);
+    const high = action.masteryXp + (state.masteryPossible[id] ?? 0);
+    const level = Math.max(action.masteryLevel, capeLevel(low, 99));
+    if (level < 99) {
+      const threshold = xpForLevel(level + 1);
+      if (high > threshold) return 0;
+      const verified = method.verifiedCrossing?.masteryLevels.includes(level + 1);
+      cap = Math.min(cap, awardsToExceed(high, threshold, per) - (verified ? 0 : 1));
+    }
+    const pool = state.pool[owner.id] ?? owner.masteryPoolXp;
+    const possible = state.poolPossible[owner.id] ?? pool;
+    const factor = (state.xp[owner.id] ?? 0) > xpForLevel(99) ? 0.5 : 0.25;
+    for (const pct of [10, 25, 50, 95]) {
+      const target = owner.baseMasteryPoolCap * pct / 100;
+      if (pool >= target) continue;
+      if (possible >= target) return 0;
+      const crossing = Math.ceil((target - possible) / (per * factor));
+      cap = Math.min(cap, crossing - (method.verifiedCrossing?.poolPcts.includes(pct) ? 0 : 1));
+      break;
+    }
+  }
+  return cap;
+}
+
+function firstStretch(state: CapeLedger, method: CurrentMethod, quantity: number): CapeStretch {
+  const inputs = Object.keys(method.inputs).map((id) =>
+    `${Math.ceil(batchInputRequired(method, id, quantity) - EPS).toLocaleString("en-US")} × ${itemName(state, id)}`
+  );
+  const setup = [...method.setup];
+  if (method.masteryByAction) setup.push("Leave Mastery Tokens unclaimed during this stretch.");
+  return {
+    action: method.name, quantity, setup, inputs,
+    stop: `Stop after ${quantity.toLocaleString("en-US")} ${quantity === 1 ? "action" : "actions"} or at a level, checkpoint or supply change. Recheck the next method.`,
+    upfrontGp: batchCashRequired(method, quantity),
+  };
+}
+
+/** Spend only after training: no later rate may depend on a checkpoint lost here. */
+function finishMastery(snapshot: CompletionSnapshot, state: CapeLedger): Pick<CapeProgress, "masteryHours" | "masteryBlocker" | "next"> {
+  const missing = snapshot.currentProgress.masteryMax - snapshot.currentProgress.masteryCurrent;
+  if (missing === 0) return { masteryHours: 0 };
+  let accounted = 0;
+  let next: CapeStretch | undefined;
+  for (const skill of Object.values(snapshot.skills)) {
+    let pool = state.pool[skill.id] ?? skill.masteryPoolXp;
+    for (const action of skill.masteryActions) {
+      if (!isBaseId(action.id) || action.hasMastery === false || action.masteryLevel >= 99) continue;
+      accounted += 99 - action.masteryLevel;
+      const xp = action.masteryXp + (state.mastery[action.id] ?? 0);
+      if (xp > xpForLevel(99)) continue;
+      const cost = xpForLevel(99) + 1 - xp;
+      if (!skill.unlocked || cost > pool) {
+        return { masteryBlocker: `${skill.name}: ${action.name} still needs funded mastery training; the available pool cannot finish it.` };
+      }
+      pool -= cost;
+      next ??= {
+        action: `Spend ${skill.name} mastery pool XP on ${action.name}`, quantity: 1, setup: [],
+        inputs: [`${cost.toLocaleString("en-US", { maximumFractionDigits: 12 })} pool XP`], upfrontGp: 0,
+        stop: "Stop at mastery 99. Check remaining pool bonuses before training again.",
+      };
+    }
+  }
+  if (accounted !== missing) return { masteryBlocker: "The mastery log does not identify all remaining Base Game levels." };
+  return { masteryHours: 0, next };
+}
+
+function* capeProgressWork(base: AdviceContext, upgrade?: RoutedUnlock): Generator<void, CapeProgress> {
+  const state = base.factory.initial({ progression: true, skipCompletedCombat: true });
+  const ctx: AdviceContext = { ...base, solves: new BoundedWorkingSet(512, 4096), closureCache: new BoundedWorkingSet(512, 1024) };
+  for (const id of base.snapshot.lockedItemIds ?? []) delete state.stock[id];
+  for (const task of base.snapshot.townshipCatalog?.incompleteTasks ?? []) {
+    for (const goal of task.itemGoals) {
+      const available = state.stock[goal.itemId] ?? 0;
+      if (available > 0) state.stock[goal.itemId] = Math.max(0, available - goal.quantity);
+    }
+  }
+  if (upgrade) {
+    if (upgrade.recurring || upgrade.effects?.some((effect) =>
+      effect.kind === "agilityObstacle" || effect.kind === "agilityPillar")) {
+      return { blocker: `${upgrade.name}: recurring or course-replacement costs are not fully priced.` };
+    }
+    for (const requirement of upgrade.prerequisites) {
+      yield;
+      if (!attributeRequirement(state, requirement)) return { blocker: `${upgrade.name}: prerequisite ${requirementSignature(requirement)} is not funded or satisfied.` };
+      if (requirement.kind === "gp") spendGp(state, requirement.quantity);
+      else if (requirement.kind === "slayerCoins") spendStock(state, SLAYER_COINS, requirement.quantity);
+      else if (requirement.kind === "item" && requirement.consume !== false) spendStock(state, requirement.itemId, requirement.quantity);
+    }
+    if (!applyUnlockUpgrade(state, upgrade)) return { blocker: `${upgrade.name}: conflicting upgrade effects or unverified Fishing extra-resource stacking.` };
+    yield* ctx.factory.refresh(state);
+  }
+  let next: CapeStretch | undefined;
+  let pending: CapeStretch | undefined;
+  const passiveTargets = new Set<string>();
+  let passiveBlocker: string | undefined;
+  for (const id of [FARMING, TOWNSHIP]) {
+    const skill = state.rate.snapshot.skills[id];
+    if (!skill || !skill.unlocked || skill.level >= 99) continue;
+    // An imported clock or planting cost is not evidence for a changed town or loadout.
+    const changedSetup = upgrade && (id === TOWNSHIP || !upgrade.skillIds || upgrade.skillIds.includes(id));
+    const tasks = base.snapshot.townshipCatalog;
+    const stock = tasks?.incompleteTasks && tasks.incompleteTasks.length === tasks.incompleteTasksCount ? state.stock : undefined;
+    const stretch = changedSetup ? undefined : passiveStretch(state.rate.snapshot, skill, state.rate.mods, stock);
+    const event = stretch?.events[0];
+    if (stretch && event) {
+      schedulePassiveStretch(state, stretch);
+      const inputs = Object.entries(event.inputs ?? {}).map(([itemId, quantity]) =>
+        `${quantity} × ${itemName(state, itemId)}`);
+      const prompt: CapeStretch = {
+        action: event.instruction, quantity: 1, setup: [], inputs, upfrontGp: 0,
+        stop: "Recheck the updated save before another harvest or town update.",
+      };
+      if (event.kind === "harvest" || event.kind === "plant") next = prompt;
+      else pending ??= prompt;
+      if (stretch.reachedTarget) {
+        passiveTargets.add(id);
+        continue;
+      }
+    }
+    passiveBlocker ??= stretch?.blocker ?? (id === TOWNSHIP ? TOWNSHIP_PROJECTION_BLOCKER : FARMING_PROJECTION_BLOCKER);
+  }
+  let previous = "";
+  let courseIndex = 0;
+  let indexedRate: CapeLedger["rate"] | undefined;
+  const byCursor = new Map<number, ProgressionIndex>();
+  for (;;) {
+    yield;
+    const remaining = maxSkillsRemaining(ctx, state).filter(id => !passiveTargets.has(id));
+    if (remaining.length === 0) {
+      const finish = state.scheduled?.at(-1)?.at;
+      if (finish !== undefined) advanceClock(state, finish - state.elapsed);
+      const mastery = finishMastery(ctx.snapshot, state);
+      const monsterKills: Record<string, number> = {};
+      const dungeonClears: Record<string, number> = {};
+      for (const [id, count] of Object.entries(state.kills)) {
+        const kills = count - (ctx.snapshot.monsters[id]?.killCount ?? 0);
+        if (kills > 0) monsterKills[id] = kills;
+      }
+      for (const [id, count] of Object.entries(state.clears)) {
+        const clears = count - (ctx.snapshot.dungeons[id]?.completions ?? 0);
+        if (clears > 0) dungeonClears[id] = clears;
+      }
+      return {
+        ...mastery, next: next ?? pending ?? mastery.next,
+        skillsHours: state.trainingHours + state.prepHours,
+        skillsWallHours: state.elapsed,
+        concurrentHours: state.concurrentHours,
+        remainingGp: state.gp, remainingStock: state.stock, discovered: state.discovered,
+        monsterKills, dungeonClears,
+      };
+    }
+    const locked = remaining.find((id) => !ctx.snapshot.skills[id]?.unlocked);
+    const hardBlocker = passiveBlocker ?? (locked ? `${skillName(ctx, locked)} is locked; its unlock transition is not modeled.` : undefined);
+    if (hardBlocker && next) return { next, blocker: hardBlocker };
+    const fingerprint = ledgerFingerprint(state);
+    if (fingerprint === previous) return { ...(next ? { next } : {}), blocker: "No verified carried skill transition can advance the remaining levels." };
+    previous = fingerprint;
+    yield* ctx.factory.refresh(state);
+    const rate = state.rate;
+    if (!hardBlocker && remaining[0] === "melvorD:Agility" && !state.scheduled?.length) {
+      const candidates = rate.methods.forSkill(remaining[0]);
+      const course = candidates.length === 1 ? candidates[0]!.agilityObstacles : undefined;
+      if (course?.[courseIndex]) {
+        const cursor = yield* advanceFreeCourse(ctx, state, course, courseIndex);
+        if (cursor !== undefined) {
+          next ??= firstStretch(state, course[courseIndex]!, 1);
+          courseIndex = cursor;
+          continue;
+        }
+      }
+    }
+    if (indexedRate !== rate) {
+      byCursor.clear();
+      indexedRate = rate;
+    }
+    let indexed = byCursor.get(courseIndex);
+    let selected: { plan: Pick<CurrentSupplyPlan, "steps">; skill: string } | undefined;
+    let blocker: string | undefined;
+    for (const skill of remaining) {
+      const original = rate.methods.forSkill(skill);
+      if (!base.snapshot.skills[skill]?.unlocked) {
+        blocker ??= `${skillName(ctx, skill)} is locked; its unlock transition is not modeled.`;
+        continue;
+      }
+      if (skill === TOWNSHIP || skill === FARMING) continue;
+      const training = indexed ?? progressionIndex(rate, courseIndex, skill);
+      const candidates = training.methods.forSkill(skill).filter((method) => (method.xp[skill] ?? 0) > EPS && method.hours > 0 && minimumLevelsMet(state, method))
+        .sort((a, b) => methodEffectiveXp(b, skill, ctx.activeScale) - methodEffectiveXp(a, skill, ctx.activeScale) || a.id.localeCompare(b.id));
+      if (!candidates.length) {
+        blocker ??= original.map((method) => training.blockers.get(method.id)).find(Boolean) ??
+          `No verified current method for ${skillName(ctx, skill)}; unlock or supply transition is not modeled.`;
+        continue;
+      }
+      for (const method of candidates) {
+        yield;
+        const boundary = progressionBoundary(ctx, state, method);
+        if (boundary < 1) {
+          blocker ??= `${method.name}: mastery or pool checkpoint crossing-action ordering is not verified.`;
+          continue;
+        }
+        const desired = Math.min(maxBatchesToStop(ctx, state, method, skill, xpForLevel(99)), boundary);
+        const batches = affordableBatches(state, method, desired) || (hardBlocker ? 1 : desired);
+        // The direct plan needs only its steps. Don't rebuild unrelated suppliers at every mastery level.
+        if (stockCanRun(method, state.stock, batches)) {
+          if (batchCashRequired(method, batches) <= state.gp + EPS) {
+            selected = { plan: { steps: [{ method, batches }] }, skill };
+            break;
+          }
+          blocker ??= unavailableReason(ctx, state, method, false);
+          continue;
+        }
+        if (!indexed) {
+          indexed = progressionIndex(rate, courseIndex);
+          byCursor.set(courseIndex, indexed);
+        }
+        if (state.rate === rate) {
+          state.rate = { ...rate, methods: indexed.methods, key: `${rate.key}|cape-progress:${courseIndex}` };
+        }
+        const plans = yield* solvePlans(ctx, state, method, { stock: state.stock, discrete: true, batches });
+        const plan = plans.filter((candidate) => candidate.startingGp <= state.gp + EPS)
+          .sort((a, b) => comparePlans(a, b, ctx.activeScale))[0];
+        if (plan) { selected = { plan, skill }; break; }
+        blocker ??= unavailableReason(ctx, state, method, false);
+      }
+      if (selected) break;
+    }
+    if (!selected) return { next: next ?? pending, blocker: hardBlocker ?? blocker ?? "No verified training route is available." };
+    const result = yield* executePlan(ctx, state, selected.plan, {
+      kind: "train", targetSkill: selected.skill, reason: "Advance the carried Cape ledger.", awaitPassiveFinal: true,
+      onActiveStep(method, batches) {
+        next ??= firstStretch(state, method, batches);
+        const course = method.sourceId === "melvorD:Agility"
+          ? rate.methods.forSkill(method.sourceId).find((candidate) => candidate.agilityObstacles)?.agilityObstacles
+          : undefined;
+        courseIndex = course ? (courseIndex + 1) % course.length : 0;
+      },
+    });
+    state.rate = rate;
+    if (result.blockedBy) return { next: next ?? pending, blocker: result.blockedBy };
+  }
+}
+
+export interface CapeProgress extends CollectionProgress {
+  next?: CapeStretch;
+  concurrentHours?: number;
+  masteryBlocker?: string;
+  blocker?: string;
+}
+
 export interface SkillcapeAdviceSession {
+  /** Settled stock previews committed by background or focused work on this session. */
+  readonly overviewRevision: number;
+  capeProgress(upgrade?: RoutedUnlock): Generator<void, CapeProgress>;
   overviewRoutes(): Generator<void, void>;
   overviewSkills(): SkillcapeSkillAdvice[];
   analysis(goal: AnalysisGoal): Generator<AnalysisResult | undefined, AnalysisResult>;
   summary(options?: SkillcapeAdviceOptions): SkillcapeAdviceJob;
+  /** Run only the current-supplies summary phase. */
+  searchRoutes(limitMs?: number): AdviceJob<SuppliesAdviceResult>;
   searchMax(limitMs?: number): AdviceJob<MaxAdviceResult>;
   deepSearch(skillId: string, options?: SkillcapeAdviceOptions): SkillcapeDeepSearchJob;
 }
@@ -3526,6 +4019,8 @@ export function createSkillcapeAdviceSession(
     now: call?.now ?? ctx.now,
   });
   return {
+    get overviewRevision() { return stockOverview?.revision ?? 0; },
+    capeProgress: (upgrade) => capeProgressWork(ctx, upgrade),
     overviewRoutes: () => overview().routes(),
     overviewSkills: () => overview().rows.slice(),
     analysis: (goal) => goal.kind === "skill"
@@ -3534,8 +4029,25 @@ export function createSkillcapeAdviceSession(
     summary(call?: SkillcapeAdviceOptions): SkillcapeAdviceJob {
       return createAdviceJob(summaryWork(callContext(call), summaries));
     },
+    searchRoutes(limitMs = config.searchBudgetMs): AdviceJob<SuppliesAdviceResult> {
+      return createAdviceJob(searchSuppliesAdvice(ctx, summaries, limitMs));
+    },
     searchMax(limitMs = config.searchBudgetMs): AdviceJob<MaxAdviceResult> {
-      return createAdviceJob(searchMaxAdvice(ctx, limitMs));
+      const { onStage, factory } = ctx;
+      const maxForecastFrontierStats = options?.maxForecastFrontierStats;
+      if (!onStage && !maxForecastFrontierStats) return createAdviceJob(searchMaxAdvice(ctx, limitMs));
+      const maxContext: AdviceContext = {
+        ...ctx,
+        maxForecastFrontierStats,
+        maxTimingStage: onStage,
+        factory: onStage ? {
+          ...factory,
+          refresh(state, scope, allowCombat) {
+            return timeMaxWork(onStage, "refresh", factory.refresh(state, scope, allowCombat));
+          },
+        } : factory,
+      };
+      return createAdviceJob(searchMaxAdvice(maxContext, limitMs));
     },
     deepSearch(skillId: string, call?: SkillcapeAdviceOptions): SkillcapeDeepSearchJob {
       return createDeepSearchJob(callContext(call), skillId, summaries.get(skillId)?.targets);

@@ -6,25 +6,36 @@ import {
   masteryXpIntervalMs,
   preservationRatio,
   rawActionIntervalMs,
+  agilityCrossings,
+  fletchingCrossings,
+  fletchingPreservation,
+  smithingCrossings,
+  smithingCostsSupported,
+  woodcuttingCrossings,
   type SimModifiers,
 } from "./mastery-sim.ts";
-import { currentFarmingCropBatch, currentTownshipTick } from "./farming-township-sim.ts";
+import { currentFarmingCropBatch, currentTownshipTick, passiveStretch, FARMING_PROJECTION_BLOCKER } from "./farming-township-sim.ts";
 import {
   BASE_GAME_MASTERY_CAP,
   BASE_PRESERVATION_CAP_PCT,
-  LEVEL_99_XP,
   bestMultiTreeSelection,
-  cookingSuccessRatio,
+  cookingActionSuccessRatio,
+  COOKING_GLOVE_CHARGE,
+  FISHING_BASE_INTERVALS,
+  perfectCookRatio,
+  miningGemChancePct,
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
   fishingAreaAccessible,
   fishingAreaForAction,
   fishingActionChances,
+  fishingNetEquipped,
+  trenchNetFishChance,
   masteryFormulaCounts,
   masteryXpPerAction,
   modifyXp,
 } from "./rates.ts";
-import { activeBuiltCourseIds, agilityObstacleGp } from "./agility.ts";
+import { activeBuiltCourse, agilityObstacleGp } from "./agility.ts";
 import { resolveSummoningSynergy, summoningSynergyUse } from "./current-summoning-synergy.ts";
 import { dragonhideInputQuantity, isDragonhideCraft, PIG_MONKEY_SYNERGY } from "./dragonhide-cost.ts";
 import { isBaseId, type CurrentMethod, type Quantities } from "./current-method-model.ts";
@@ -64,9 +75,21 @@ export interface SkillingActionBatch {
   gp: number;
   gpCost: number;
   fishChance?: number;
+  guaranteedXp?: Quantities;
+  guaranteedOutputs?: Quantities;
 }
 
 const miningGemCache = new WeakMap<CompletionSnapshot, Quantities>();
+const woodcuttingDropCache = new WeakMap<CompletionSnapshot, Quantities | undefined>();
+
+/** Only a ledger refresh guarantees that a retained item table has not been edited in place. */
+export function reuseSkillDropTables(previous: CompletionSnapshot, updated: CompletionSnapshot): void {
+  const sameItems = previous.items === updated.items;
+  // Register only ledger-owned snapshots, not mutable inputs to standalone method generation.
+  woodcuttingDropCache.set(updated, sameItems ? woodcuttingDropCache.get(previous) : undefined);
+  const gems = sameItems && miningGemCache.get(previous);
+  if (gems) miningGemCache.set(updated, gems);
+}
 
 function addQuantity(target: Record<string, number>, itemId: string, quantity: number): void {
   if (!(quantity > 0) || !Number.isFinite(quantity)) return;
@@ -106,9 +129,10 @@ function actionXp(
 
 /** Mastery-level preservation points granted directly by Smithing, Crafting, Fletching and Herblore. */
 function actionMasteryPreservationDelta(skillId: string, masteryLevel: number): number {
-  if (skillId === SMITHING_ID) return Math.floor(masteryLevel / 5) * 0.25 + (masteryLevel >= 99 ? 5 : 0);
-  if (skillId === CRAFTING_ID || skillId === FLETCHING_ID || skillId === HERBLORE_ID) {
-    return masteryLevel * 0.2;
+  if (skillId === SMITHING_ID) return 5 * Math.floor(Math.min(masteryLevel, 80) / 20) + (masteryLevel >= 99 ? 10 : 0);
+  if (skillId === FLETCHING_ID) return fletchingPreservation(masteryLevel);
+  if (skillId === CRAFTING_ID || skillId === HERBLORE_ID) {
+    return Math.max(0, masteryLevel - 1) * 0.2 + (masteryLevel >= 99 ? 5 : 0);
   }
   return 0;
 }
@@ -176,7 +200,7 @@ function actionMasteryXp(
     skill.id,
     act,
     rawMs,
-    skill.masteryModifiedIntervalMs
+    skill.id === AGILITY_ID ? undefined : skill.masteryModifiedIntervalMs
   );
   return masteryXpPerAction({
     unlockedActions: counts.unlockedActions,
@@ -189,12 +213,25 @@ function actionMasteryXp(
       skill.masteryXpModPct +
       mods.globalMasteryXpPct +
       (mods.skillMasteryBonusPct[skill.id] ?? 0),
-    skillLevel:
-      skill.xp >= LEVEL_99_XP
-        ? BASE_GAME_MASTERY_CAP
-        : Math.min(BASE_GAME_MASTERY_CAP - 1, skill.level),
+    skillLevel: skill.level,
     halveMasteryXp: snapshot.globalModifiers.halveMasteryXp,
   }).actionMasteryXp;
+}
+
+/** Remove the temporary equipped Gem Gloves effect from reusable uncharged methods. */
+export function unchargedMiningGemBonus(snapshot: CompletionSnapshot): number | undefined {
+  const bonus = snapshot.globalModifiers.miningGemChanceBonusPct;
+  if (bonus === undefined) return undefined;
+  return bonus - (snapshot.items["melvorD:Gem_Gloves"]?.equipped &&
+    (snapshot.gemGloveCharges ?? 0) > 0 ? 100 : 0);
+}
+
+/** Gem rewards use skill-wide doubling, not the selected rock's mastery bonus. */
+export function miningGemDoublingMultiplier(skill: SkillSnapshot, mods: SimModifiers): number {
+  return effectiveDoublingMultiplier(
+    skill.doublingPct + mods.globalDoublingPct + (mods.skillDoublingBonusPct[skill.id] ?? 0),
+    false,
+  );
 }
 
 /** Expected gem drops per Mining action from the live-weighted snapshot gem sources. */
@@ -255,6 +292,8 @@ function firemakingByproducts(snapshot: CompletionSnapshot, act: MasteryActionSn
 
 /** Expected Woodcutting random-product drops per action cycle. */
 function woodcuttingRandomOutputs(snapshot: CompletionSnapshot): Quantities {
+  const cached = woodcuttingDropCache.get(snapshot);
+  if (cached) return cached;
   const result: Record<string, number> = {};
   for (const item of Object.values(snapshot.items)) {
     for (const source of item.sources) {
@@ -267,6 +306,7 @@ function woodcuttingRandomOutputs(snapshot: CompletionSnapshot): Quantities {
       }
     }
   }
+  if (woodcuttingDropCache.has(snapshot)) woodcuttingDropCache.set(snapshot, result);
   return result;
 }
 
@@ -287,8 +327,17 @@ export function miningActionBatch(
   }
   if (act.giveGems) {
     const gems = miningGemOutputs(snapshot);
-    const doubling = actionDoublingMultiplier(skill, act, mods);
-    for (const id in gems) addQuantity(outputs, id, gems[id]! * doubling);
+    const doubling = miningGemDoublingMultiplier(skill, mods);
+    const capturedBonus = unchargedMiningGemBonus(snapshot);
+    const changedChance = capturedBonus === undefined ? undefined
+      : miningGemChancePct(capturedBonus + mods.miningGemChanceBonusPct,
+          snapshot.globalModifiers.offItemChancePct + mods.offItemChancePct);
+    if (changedChance !== undefined) {
+      const table = miningGemDropTable(snapshot);
+      for (const id in table) addQuantity(outputs, id, table[id]! * changedChance / 100 * doubling);
+    } else {
+      for (const id in gems) addQuantity(outputs, id, gems[id]! * doubling);
+    }
   }
   return {
     intervalMs,
@@ -312,20 +361,19 @@ export function fishingActionBatch(
 ): SkillingActionBatch | undefined {
   if (skill.id !== FISHING_ID || act.levelReq > skill.level) return undefined;
   const area = fishingAreaForAction(snapshot, act);
-  let fishChance = 1;
-  let junkChance = 0;
-  if (area) {
-    if (!fishingAreaAccessible(snapshot, area)) return undefined;
-    const chances = fishingActionChances(snapshot, skill, act, area,
-      snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
-    if (!chances) return undefined;
-    fishChance = chances.fish;
-    junkChance = chances.junk;
-  }
+  if (!area || !fishingAreaAccessible(snapshot, area)) return undefined;
+  const chances = fishingActionChances(snapshot, skill, act, area,
+    snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+  if (!chances) return undefined;
+  const { fish: fishChance, junk: junkChance, special: specialChance } = chances;
   const intervalMs = actionIntervalMs(snapshot, skill, act, mods);
   const outputs: Record<string, number> = {};
   if (act.productId) {
     addQuantity(outputs, act.productId, actionOutputQuantity(skill, act, mods) * fishChance);
+  }
+  const netChance = trenchNetFishChance(snapshot, area);
+  if (netChance > 0) {
+    for (const id of area.fishIds) addQuantity(outputs, id, netChance);
   }
   const xp: Record<string, number> = {
     [skill.id]: actionXp(snapshot, skill, act, mods, 0, 1 - junkChance) +
@@ -350,6 +398,52 @@ export function fishingActionBatch(
     gp: 0,
     gpCost: 0,
     fishChance,
+    ...(junkChance === 0 ? { guaranteedXp: { [skill.id]: actionXp(snapshot, skill, act, mods) } } : {}),
+    ...(fishChance === 1 && specialChance === 0 && act.productId &&
+      skill.flatPrimaryQty === 0 && skill.primaryQtyPct === 0 &&
+      !(mods.skillFlatBasePrimaryQty[skill.id] ?? 0) &&
+      !(mods.skillFlatAdditionalPrimaryQty[skill.id] ?? 0) &&
+      !(mods.skillAdditionalProductPct[skill.id] ?? 0)
+      ? { guaranteedOutputs: { [act.productId]: Math.floor(act.productQty) } } : {}),
+  };
+}
+
+/** Only the neutral setup has verified order for Fishing progression crossings. */
+function neutralFishingSetup(snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers): boolean {
+  const allowedGear: Readonly<Record<string, true>> = {
+    "melvorF:Elder_Crown": true, "melvorD:Sunset_Rapier": true, "melvorD:Fishing_Skillcape": true,
+  };
+  return snapshot.gamemodeId === "melvorD:Standard" && !fishingNetEquipped(snapshot) &&
+    !snapshot.activeSummoningSynergyKey && !(snapshot.activePotions?.[skill.id]?.charges ?? 0) &&
+    skill.intervalModPct === 0 && skill.flatIntervalModMs === 0 &&
+    mods.globalIntervalPct === 0 && !(mods.skillIntervalBonusPct[skill.id] ?? 0) &&
+    !(mods.skillFlatIntervalMs[skill.id] ?? 0) && !snapshot.globalModifiers.halveSkillInterval &&
+    !Object.values(snapshot.items).some((item) => item.equipped && !item.inactiveSetOnly && !allowedGear[item.id]);
+}
+
+function fishingProgressionEvidence(
+  snapshot: CompletionSnapshot,
+  skill: SkillSnapshot,
+  act: MasteryActionSnapshot,
+  mods: SimModifiers
+): Pick<CurrentMethod, "masteryPerActionRange" | "verifiedCrossing"> {
+  const interval = FISHING_BASE_INTERVALS[act.id];
+  if (!interval || act.baseIntervalMs !== (interval[0] + interval[1]) / 2 ||
+      (act.currentIntervalMs !== undefined && act.currentIntervalMs !== act.baseIntervalMs)) return {};
+  const min = actionMasteryXp(snapshot, skill, act, mods, interval[0]);
+  const max = actionMasteryXp(snapshot, skill, act, mods, interval[1]);
+  if (!(min > 0) || !Number.isFinite(max) || max < min) return {};
+  const area = fishingAreaForAction(snapshot, act);
+  const verifiedRoll = snapshot.globalModifiers.fishingSpecialShiftPct === 0 && mods.fishingSpecialBonusPct === 0 && (
+    (act.id === "melvorD:Raw_Salmon" && area?.id === "melvorD:LemvorPier") ||
+    (act.id === "melvorD:Raw_Cave_Fish" && area?.id === "melvorD:TrenchOfDespair" &&
+      area.fishChance === 70 && area.junkChance === 28 && area.specialChance === 2)
+  );
+  const simplePool = !skill.poolBonuses?.some((bonus) => bonus.percent === 25 &&
+    bonus.modifiers.some((effect) => effect.modifierId !== "melvorD:cannotFishJunk"));
+  return {
+    masteryPerActionRange: { min, max },
+    ...(verifiedRoll ? { verifiedCrossing: { masteryLevels: [50, 65], poolPcts: simplePool ? [25] : [] } } : {}),
   };
 }
 
@@ -415,7 +509,7 @@ function cookingCategoryUnlocked(snapshot: CompletionSnapshot, act: MasteryActio
   return entries.some((entry) => purchased.has(entry.id));
 }
 
-/** Current Cooking action batch: success split, perfect food, known burnt output, XP and ingredients. */
+/** Active attempts consume glove charges and tablets even when the recipe fails. */
 function cookingActionBatch(
   snapshot: CompletionSnapshot,
   skill: SkillSnapshot,
@@ -429,10 +523,16 @@ function cookingActionBatch(
   const preservation = preservationRatio(skill, mods, 0);
   const inputs: Record<string, number> = { ...preservedInputs(rawInputs, preservation) };
   const firstBatchInputs: Record<string, number> = { ...rawInputs };
+  if (snapshot.activeCookingGloveCharges) {
+    inputs[COOKING_GLOVE_CHARGE] = 1;
+    firstBatchInputs[COOKING_GLOVE_CHARGE] = 1;
+  }
   const pigMole = snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig";
-  const success = cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct ?? 0, pigMole);
-  const perfectPct = Math.max(0, Math.min(100, (act.perfectChancePct ?? 0) + (mods.perfectCookChancePct ?? 0)));
-  const perfect = perfectPct / 100;
+  const success = cookingActionSuccessRatio(act, mods.successfulCookChancePct ?? 0, pigMole);
+  if (success === undefined) return undefined;
+  if (act.perfectProductId && act.perfectCookingEnabled === undefined &&
+    act.capturedMasteryLevel !== undefined && act.capturedMasteryLevel !== act.masteryLevel) return undefined;
+  const perfect = perfectCookRatio(act, mods.perfectCookChancePct ?? 0);
   const outputQty = actionOutputQuantity(skill, act, mods);
   const outputs: Record<string, number> = {};
   addQuantity(outputs, act.productId, outputQty * success * (1 - perfect));
@@ -460,6 +560,17 @@ function cookingActionBatch(
     ...(Object.keys(firstBatchInputs).length > 0 ? { firstBatchInputs } : {}),
     gp: 0,
     gpCost: 0,
+    ...(success === 1 && !pigMole ? {
+      guaranteedXp: { [skill.id]: actionXp(snapshot, skill, act, mods) },
+      ...(skill.flatPrimaryQty === 0 && skill.primaryQtyPct === 0 &&
+        !(mods.skillFlatBasePrimaryQty[skill.id] ?? 0) &&
+        !(mods.skillFlatAdditionalPrimaryQty[skill.id] ?? 0) &&
+        !(mods.skillAdditionalProductPct[skill.id] ?? 0) &&
+        (act.perfectCookingEnabled === false || act.perfectChancePct !== undefined) &&
+        (perfect === 0 || perfect === 1)
+        ? { guaranteedOutputs: { [perfect === 1 ? act.perfectProductId! : act.productId]: Math.floor(act.productQty) } }
+        : {}),
+    } : {}),
   };
 }
 
@@ -469,7 +580,7 @@ function fallbackSummoningCostPct(masteryLevel: number): number {
 }
 
 /** Summoning use-time discounts; captured live modifiers win over the bare synthetic mastery fallback. */
-function summoningCostState(act: MasteryActionSnapshot): {
+function summoningCostState(act: MasteryActionSnapshot, skill: SkillSnapshot, mods: SimModifiers): {
   shardPct: number;
   nonShardPct: number;
   flatShardCost: number;
@@ -477,20 +588,28 @@ function summoningCostState(act: MasteryActionSnapshot): {
   captured: boolean;
 } {
   const live = act.summoningCostModifiers;
+  const oldLevel = act.capturedMasteryLevel ?? act.masteryLevel;
+  const oldPool = act.capturedPoolPct ?? (skill.baseMasteryPoolCap > 0 ? 100 * skill.masteryPoolXp / skill.baseMasteryPoolCap : 0);
+  const newPool = skill.baseMasteryPoolCap > 0 ? 100 * skill.masteryPoolXp / skill.baseMasteryPoolCap : 0;
+  const poolShard = (pct: number): number =>
+    act.tier === 1 || act.tier === 2 ? Number(pct >= 25) : act.tier === 3 ? Number(pct >= 95) : 0;
+  const masteryShards = (level: number): number => Number(level >= 50) + Number(level >= 99);
   if (live) {
     return {
       shardPct: live.shardCostReductionPct ?? 0,
-      nonShardPct: live.nonShardCostReductionPct ?? 0,
-      flatShardCost: live.flatShardCost ?? 0,
+      nonShardPct: (live.nonShardCostReductionPct ?? 0) +
+        fallbackSummoningCostPct(act.masteryLevel) - fallbackSummoningCostPct(oldLevel),
+      flatShardCost: (live.flatShardCost ?? 0) - masteryShards(act.masteryLevel) + masteryShards(oldLevel) -
+        poolShard(newPool) + poolShard(oldPool) + (mods.flatSummoningShardCost ?? 0),
       disableNonShardItemReduction: Boolean(live.disableNonShardItemReduction),
       captured: true,
     };
   }
   const pct = fallbackSummoningCostPct(act.masteryLevel);
   return {
-    shardPct: pct,
+    shardPct: 0,
     nonShardPct: pct,
-    flatShardCost: -(Number(act.masteryLevel >= 50) + Number(act.masteryLevel >= 99)),
+    flatShardCost: -masteryShards(act.masteryLevel) - poolShard(newPool) + (mods.flatSummoningShardCost ?? 0),
     disableNonShardItemReduction: false,
     captured: false,
   };
@@ -512,13 +631,20 @@ export function* currentSummoningMethods(
   if (!skill.unlocked || act.levelReq > skill.level || !act.productId) return;
   const count = snapshot.summoningMarks?.find((mark) => mark.id === act.id)?.count ??
     snapshot.summoningMarkCounts[act.id];
-  if (count !== undefined && count < 1) return;
+  if (count === undefined || count < 1) return;
   // Absent metadata means the ingredient alternatives are unknown; do not turn it into a free recipe.
   if (act.nonShardOptions === undefined) return;
-  const cost = summoningCostState(act);
+  const cost = summoningCostState(act, skill, mods);
   const intervalMs = actionIntervalMs(snapshot, skill, act, mods);
   const preservation = preservationRatio(skill, mods, 0);
-  const outputQty = actionOutputQuantity(skill, act, mods);
+  // The preservation roll's effect on fixed GP/Slayer Coin costs is not established.
+  if (preservation > 0 && (act.currencyCosts?.length ?? 0) > 0) return;
+  const oldPool = act.capturedPoolPct ?? (skill.baseMasteryPoolCap > 0 ? 100 * skill.masteryPoolXp / skill.baseMasteryPoolCap : 0);
+  const newPool = skill.baseMasteryPoolCap > 0 ? 100 * skill.masteryPoolXp / skill.baseMasteryPoolCap : 0;
+  const poolQtyDelta = 10 * (Number(newPool >= 95) - Number(oldPool >= 95));
+  const outputQty = actionOutputQuantity(
+    { ...skill, flatPrimaryQty: skill.flatPrimaryQty + poolQtyDelta }, act, mods
+  );
   const xp = { [skill.id]: actionXp(snapshot, skill, act, mods) };
   const masteryByAction = { [act.id]: actionMasteryXp(snapshot, skill, act, mods) };
 
@@ -553,7 +679,8 @@ export function* currentSummoningMethods(
       let quantity = option.quantity;
       const pct = cost.disableNonShardItemReduction ? 0 : cost.nonShardPct;
       if (pct !== 0) {
-        const salePrice = Math.max(20, item?.sellsForGp ?? 0);
+        if (item?.sellsForGp === undefined) continue;
+        const salePrice = Math.max(20, item.sellsForGp);
         const rawQuantity = 1000 / salePrice;
         quantity = Math.max(1, Math.ceil(rawQuantity * (1 - Math.min(80, Math.max(0, pct)) / 100)));
       } else if (!cost.captured && pct === 0) {
@@ -578,6 +705,7 @@ export function* currentSummoningMethods(
       lane: "active",
       xp,
       outputs: { [act.productId]: outputQty },
+      guaranteedOutputs: { [act.productId]: Math.floor(outputQty / actionDoublingMultiplier(skill, act, mods)) },
       inputs,
       ...(Object.keys(rawCosts).length > 0 || Object.keys(fixedCurrencyItems).length > 0
         ? { firstBatchInputs: { ...rawCosts, ...fixedCurrencyItems } }
@@ -594,57 +722,65 @@ export function* currentSummoningMethods(
   }
 }
 
-/** Current built Agility course: all built obstacles run as one sequential cycle. */
+/** Current course rates and its ordered, separately awarded obstacle completions. */
 function* agilityMethods(
   snapshot: CompletionSnapshot,
   skill: SkillSnapshot,
   mods: SimModifiers
 ): Generator<CurrentMethod> {
-  const built = activeBuiltCourseIds(snapshot);
-  const obstacles = (snapshot.agilityCatalog?.obstacles ?? []).filter((obstacle) => built.has(obstacle.id));
+  const obstacles = activeBuiltCourse(snapshot);
   if (obstacles.length === 0) return;
-  let totalMs = 0;
-  let totalXp = 0;
-  let totalGp = 0;
-  let maxLevel = 1;
-  const names: string[] = [];
-  const rolls: NonNullable<CurrentMethod["skillPetRolls"]> = [];
-  const masteryByAction: Record<string, number> = {};
+  const events: CurrentMethod[] = [];
   for (const obstacle of obstacles) {
     const act = skill.masteryActions.find((candidate) => candidate.id === obstacle.id);
     if (!act || obstacle.level > skill.level) return;
     const intervalMs = actionIntervalMs(snapshot, skill, act, mods);
-    masteryByAction[act.id] = actionMasteryXp(snapshot, skill, act, mods);
-    totalMs += intervalMs;
-    totalXp += modifyXp(
-      obstacle.baseXp,
-      skillXpPct(skill, mods),
-      snapshot.globalModifiers.halveSkillXp
-    );
-    totalGp += agilityObstacleGp(snapshot, obstacle, mods);
-    maxLevel = Math.max(maxLevel, obstacle.level);
-    names.push(obstacle.name);
-    rolls.push(...skillPetRoll(skill, obstacle.id, intervalMs));
+    const gp = agilityObstacleGp(snapshot, obstacle, mods);
+    events.push({
+      id: `skill:${skill.id}:built-course:${obstacle.id}`,
+      name: `${skill.name}: ${obstacle.name}`,
+      setup: [obstacle.name],
+      leadSkillIds: [skill.id],
+      hours: intervalMs / 3_600_000,
+      lane: "active",
+      xp: { [skill.id]: modifyXp(obstacle.baseXp, skillXpPct(skill, mods), snapshot.globalModifiers.halveSkillXp) },
+      outputs: {},
+      inputs: {},
+      gp,
+      guaranteedGp: gp,
+      gpCost: 0,
+      idleSafe: true,
+      masteryByAction: { [act.id]: actionMasteryXp(snapshot, skill, act, mods, intervalMs) },
+      verifiedCrossing: agilityCrossings(snapshot, skill, act, mods),
+      skillPetRolls: skillPetRoll(skill, obstacle.id, intervalMs),
+      sourceKind: "skill",
+      sourceId: skill.id,
+      minimumLevels: { [skill.id]: obstacle.level },
+    });
   }
-  if (!(totalMs > 0)) return;
+  const masteryByAction: Record<string, number> = {};
+  for (const event of events) Object.assign(masteryByAction, event.masteryByAction);
+  const gp = events.reduce((sum, event) => sum + event.gp, 0);
   yield {
     id: `skill:${skill.id}:built-course`,
     name: `${skill.name}: Built obstacle course`,
-    setup: names,
+    setup: obstacles.map((obstacle) => obstacle.name),
     leadSkillIds: [skill.id],
-    hours: totalMs / 3_600_000,
+    hours: events.reduce((sum, event) => sum + event.hours, 0),
     lane: "active",
-    xp: { [skill.id]: totalXp },
+    xp: { [skill.id]: events.reduce((sum, event) => sum + (event.xp[skill.id] ?? 0), 0) },
     outputs: {},
     inputs: {},
-    gp: totalGp,
+    gp,
+    guaranteedGp: gp,
     gpCost: 0,
     idleSafe: true,
     masteryByAction,
-    skillPetRolls: rolls,
+    skillPetRolls: events.flatMap((event) => event.skillPetRolls ?? []),
     sourceKind: "skill",
     sourceId: skill.id,
-    minimumLevels: { [skill.id]: maxLevel },
+    minimumLevels: { [skill.id]: Math.max(...obstacles.map((obstacle) => obstacle.level)) },
+    agilityObstacles: events,
   };
 }
 
@@ -705,10 +841,15 @@ function* woodcuttingMethods(
   for (const [key, choice] of selected) {
     const intervalMs = Math.max(...choice.map((tree) => tree.intervalMs));
     const outputs: Record<string, number> = cloneQuantities(randomOutputs);
+    const guaranteedOutputs: Record<string, number> = {};
     const masteryByAction: Record<string, number> = {};
     let xp = 0;
     for (const tree of choice) {
-      if (tree.act.productId) addQuantity(outputs, tree.act.productId, tree.outputQty);
+      if (tree.act.productId) {
+        addQuantity(outputs, tree.act.productId, tree.outputQty);
+        addQuantity(guaranteedOutputs, tree.act.productId,
+          Math.floor(tree.outputQty / actionDoublingMultiplier(skill, tree.act, mods)));
+      }
       xp += tree.xpPerAct;
       masteryByAction[tree.act.id] = tree.masteryXp;
     }
@@ -722,11 +863,13 @@ function* woodcuttingMethods(
       lane: "active",
       xp: { [skill.id]: xp },
       outputs,
+      guaranteedOutputs,
       inputs: {},
       gp: 0,
       gpCost: 0,
       idleSafe: true,
       masteryByAction,
+      verifiedCrossing: choice.length === 1 ? woodcuttingCrossings(snapshot, skill, choice[0]!.act, mods) : undefined,
       skillPetRolls: choice.flatMap((tree) => skillPetRoll(skill, tree.act.id, intervalMs)),
       sourceKind: "skill",
       sourceId: skill.id,
@@ -737,49 +880,61 @@ function* woodcuttingMethods(
   }
 }
 
-/** Current Farming crop batches with all available category plots running concurrently. */
+/** Growth can overlap, but harvests update mastery and pool sequentially. Quote the first plot only. */
 function* farmingMethods(
   snapshot: CompletionSnapshot,
   skill: SkillSnapshot,
   mods: SimModifiers,
   config: EstimatorConfig
 ): Generator<CurrentMethod> {
+  const pending = passiveStretch(snapshot, skill, mods).events[0];
+  if (pending) {
+    yield {
+      id: `skill:${skill.id}:saved:${pending.plotId}`,
+      name: `${skill.name}: ${pending.kind === "harvest" ? "Harvest" : pending.kind === "plant" ? "Plant" : "Check"} ${pending.plotId}`,
+      setup: [pending.instruction], leadSkillIds: [skill.id], hours: pending.wallHours, lane: "passive",
+      xp: pending.xp === undefined ? {} : { [skill.id]: pending.xp },
+      outputs: pending.productId && pending.quantity !== undefined ? { [pending.productId]: pending.quantity } : {},
+      inputs: pending.inputs ?? {}, gp: 0, gpCost: 0, idleSafe: true, sourceKind: "skill", sourceId: skill.id,
+      progressionBlocker: FARMING_PROJECTION_BLOCKER,
+    };
+  }
   for (const act of skill.masteryActions) {
     if (act.levelReq > skill.level) continue;
     const batch = currentFarmingCropBatch(snapshot, skill, act, mods, config.dailyUptimeHours);
     if (!batch) continue;
     const outputs: Record<string, number> = {};
-    if (act.productId) addQuantity(outputs, act.productId, batch.harvestQty * batch.plots);
+    if (act.productId) addQuantity(outputs, act.productId, batch.harvestQty);
     const inputs: Record<string, number> = {};
     if (batch.seedItemId) {
-      addQuantity(inputs, batch.seedItemId, batch.netSeedsPerHarvest * batch.plots);
+      addQuantity(inputs, batch.seedItemId, batch.netSeedsPerHarvest);
     }
     const firstBatchInputs: Record<string, number> = {};
     if (batch.seedItemId) {
-      addQuantity(firstBatchInputs, batch.seedItemId, batch.seedCostQty * batch.plots);
+      addQuantity(firstBatchInputs, batch.seedItemId, batch.seedCostQty);
     }
     yield {
       id: `skill:${skill.id}:${act.id}`,
-      name: `${skill.name}: ${act.name} (${batch.plots} ${batch.plots === 1 ? "plot" : "plots"})`,
-      setup: [`${batch.plots} parallel ${act.category?.replace("melvorD:", "") ?? "Farming"} plots`],
+      name: `${skill.name}: ${act.name} (1 plot)`,
+      setup: [
+        `Use one of ${batch.plots} empty ${act.category?.replace("melvorD:", "") ?? "Farming"} plots; recheck mastery and pool after harvest.`,
+        `Planting requires ${batch.seedCostQty} ${batch.seedItemId}; repeating requires separately funded seeds.`,
+      ],
       leadSkillIds: [skill.id],
       hours: batch.growthHours,
       lane: "passive",
-      xp: { [skill.id]: batch.xpPerHarvest * batch.plots },
+      xp: { [skill.id]: batch.xpPerHarvest },
+      plantingXp: { [skill.id]: batch.plantingXp },
+      progressionBlocker: batch.blocker,
       outputs,
       inputs,
       ...(Object.keys(firstBatchInputs).length > 0 ? { firstBatchInputs } : {}),
       gp: 0,
       gpCost: 0,
       idleSafe: true,
-      masteryByAction: { [act.id]: batch.actionMxpPerHarvest * batch.plots },
+      masteryByAction: { [act.id]: batch.actionMxpPerHarvest },
       activityHours: Math.min(0.25, batch.growthHours * 0.008),
-      skillPetRolls: skillPetRoll(
-        skill,
-        act.id,
-        batch.baseGrowthHours * 3_600_000,
-        batch.plots
-      ),
+      skillPetRolls: skillPetRoll(skill, act.id, batch.baseGrowthHours * 3_600_000),
       sourceKind: "skill",
       sourceId: skill.id,
       minimumLevels: { [skill.id]: act.levelReq },
@@ -807,10 +962,11 @@ function* skillMethods(
       leadSkillIds: [skill.id],
       hours: 1,
       lane: "passive",
-      xp: { [skill.id]: tick.xp },
+      xp: tick.xp === undefined ? {} : { [skill.id]: tick.xp },
+      progressionBlocker: tick.blocker,
       outputs: {},
       inputs: {},
-      gp: tick.gp,
+      gp: 0,
       gpCost: 0,
       idleSafe: true,
       activityHours: tick.activityHours,
@@ -829,14 +985,17 @@ function* skillMethods(
   }
   if (skill.id === THIEVING_ID) return;
 
+  let neutralFishing: boolean | undefined;
   for (const act of skill.masteryActions) {
     if (act.levelReq > skill.level) continue;
+    if (skill.id === SMITHING_ID && !smithingCostsSupported(act, mods, snapshot)) continue;
     const masteryByAction = skill.hasMastery
       ? { [act.id]: actionMasteryXp(snapshot, skill, act, mods) }
       : undefined;
     if (skill.id === FISHING_ID) {
       const batch = fishingActionBatch(snapshot, skill, act, mods);
       if (!batch) continue;
+      neutralFishing ??= neutralFishingSetup(snapshot, skill, mods);
       yield {
         id: `skill:${skill.id}:${act.id}`,
         name: `${skill.name}: ${act.name}`,
@@ -846,6 +1005,9 @@ function* skillMethods(
         lane: "active",
         xp: batch.xp,
         outputs: batch.outputs,
+        guaranteedXp: batch.guaranteedXp,
+        guaranteedOutputs: batch.guaranteedOutputs,
+        ...(neutralFishing ? fishingProgressionEvidence(snapshot, skill, act, mods) : {}),
         inputs: batch.inputs,
         gp: batch.gp,
         gpCost: batch.gpCost,
@@ -870,6 +1032,9 @@ function* skillMethods(
         lane: "active",
         xp: batch.xp,
         outputs: batch.outputs,
+        guaranteedOutputs: act.productId
+          ? { [act.productId]: Math.floor(actionOutputQuantity(skill, act, mods) / actionDoublingMultiplier(skill, act, mods)) }
+          : {},
         inputs: batch.inputs,
         gp: batch.gp,
         gpCost: batch.gpCost,
@@ -898,6 +1063,8 @@ function* skillMethods(
         lane: "active",
         xp: batch.xp,
         outputs: batch.outputs,
+        guaranteedXp: batch.guaranteedXp,
+        guaranteedOutputs: batch.guaranteedOutputs,
         inputs: batch.inputs,
         ...(batch.firstBatchInputs ? { firstBatchInputs: batch.firstBatchInputs } : {}),
         gp: batch.gp,
@@ -980,6 +1147,8 @@ function* skillMethods(
       continue;
     }
     const productId = skill.id === HERBLORE_ID ? herbloreProductId(snapshot, act) : act.productId;
+    const verifiedCrossing = skill.id === FLETCHING_ID ? fletchingCrossings(snapshot, skill, mods, act) :
+      skill.id === SMITHING_ID ? smithingCrossings(snapshot, skill, mods, act) : undefined;
     if (act.alternativeCosts && act.alternativeCosts.length > 0) {
       for (const alternative of act.alternativeCosts) {
         const alternativeAct: MasteryActionSnapshot = {
@@ -1003,12 +1172,16 @@ function* skillMethods(
           lane: "active",
           xp: batch.xp,
           outputs: batch.outputs,
+          guaranteedOutputs: productId
+            ? { [productId]: Math.floor(actionOutputQuantity(skill, alternativeAct, mods) / actionDoublingMultiplier(skill, alternativeAct, mods)) }
+            : {},
           inputs: batch.inputs,
           ...(batch.firstBatchInputs ? { firstBatchInputs: batch.firstBatchInputs } : {}),
           gp: 0,
           gpCost: 0,
           idleSafe: true,
           ...(masteryByAction ? { masteryByAction } : {}),
+          ...(verifiedCrossing ? { verifiedCrossing } : {}),
           skillPetRolls: skillPetRoll(skill, act.id, batch.intervalMs),
           sourceKind: "skill",
           sourceId: skill.id,
@@ -1030,12 +1203,16 @@ function* skillMethods(
       lane: "active",
       xp: batch.xp,
       outputs: batch.outputs,
+      guaranteedOutputs: productId
+        ? { [productId]: Math.floor(actionOutputQuantity(skill, act, mods) / actionDoublingMultiplier(skill, act, mods)) }
+        : {},
       inputs: batch.inputs,
       ...(batch.firstBatchInputs ? { firstBatchInputs: batch.firstBatchInputs } : {}),
       gp: 0,
       gpCost: 0,
       idleSafe: true,
       ...(masteryByAction ? { masteryByAction } : {}),
+      ...(verifiedCrossing ? { verifiedCrossing } : {}),
       skillPetRolls: skillPetRoll(skill, act.id, batch.intervalMs),
       sourceKind: "skill",
       sourceId: skill.id,

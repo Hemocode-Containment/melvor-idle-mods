@@ -1,784 +1,508 @@
 import type { SimModifiers, SimulateSkillResult } from "./mastery-sim.ts";
 import {
-  BASE_GAME_MASTERY_CAP,
-  BASE_GAME_SKILL_CAP,
-  effectiveDoublingMultiplier,
-  masteryFormulaCounts,
-  masteryTokenPoolXpPerAction,
-  masteryXpPerAction,
-  modifyInterval,
-  modifyXp,
-  TOWNSHIP_PASSIVE_TICK_SECONDS,
-  xpForLevel,
-  xpRemaining,
-  xpToLevel,
+  BASE_GAME_MASTERY_CAP, BASE_GAME_SKILL_CAP, effectiveDoublingMultiplier,
+  masteryFormulaCounts, masteryXpPerAction, modifyInterval, modifyXp, unlockedMasteryActions, xpForLevel, xpToLevel,
 } from "./rates.ts";
-import type {
-  CompletionSnapshot,
-  MasteryActionSnapshot,
-  MasteryActionStep,
-  MasteryPoolTarget,
-  SkillMasteryPlan,
-  SkillSnapshot,
-} from "./types.ts";
+import type { CompletionSnapshot, MasteryActionSnapshot, SkillSnapshot } from "./types.ts";
 
-const FARMING_ID = "melvorD:Farming";
-const TOWNSHIP_ID = "melvorD:Township";
-const POOL_FLOOR_PCT = 95;
+const FARMING = "melvorD:Farming";
+const TOWNSHIP = "melvorD:Township";
+export const FARMING_PROJECTION_BLOCKER = "Further Farming projection needs an unchanged setup and funded seed replacement; recheck after any gear, pet, pool-spending or plot change.";
+export const TOWNSHIP_PROJECTION_BLOCKER = "After the next Township update, recheck population, health, building efficiencies, season, and timer before estimating another payment; deterioration and repairs can change it.";
+const TOWNSHIP_CURRENT_BLOCKER = "The next Township payment needs a valid active timer, known population, supported season, worship, and XP modifiers; do not assume a payout or funded repairs.";
 
-type FarmCategory = "melvorD:Allotment" | "melvorD:Herb" | "melvorD:Tree";
+type PassiveProjection = { activeHours: number; wallHours: number; blocker?: undefined } |
+  { blocker: string; activeHours?: undefined; wallHours?: undefined };
 
-const PLOT_UNLOCK_LEVELS: Record<FarmCategory, readonly number[]> = {
-  "melvorD:Allotment": [1, 1, 1, 10, 20, 30, 40, 50, 60, 70, 80, 90],
-  "melvorD:Herb": [5, 5, 15, 35, 45, 55, 65, 75, 85],
-  "melvorD:Tree": [15, 30, 60, 80],
-};
-
-function inferFarmCategory(act: MasteryActionSnapshot): FarmCategory {
-  if (act.category === "melvorD:Herb") return "melvorD:Herb";
-  if (act.category === "melvorD:Tree") return "melvorD:Tree";
-  if (act.category === "melvorD:Allotment") return "melvorD:Allotment";
-  const lower = act.id.toLowerCase();
-  if (lower.includes("herb")) return "melvorD:Herb";
-  if (lower.includes("logs") || lower.includes("apple") || lower.includes("tree")) return "melvorD:Tree";
-  return "melvorD:Allotment";
+/** One import-time event; never replay after advancing or changing the snapshot. */
+export interface PassiveEvent {
+  kind: "township" | "harvest" | "growth" | "plant";
+  skillId: string;
+  wallHours: number;
+  instruction: string;
+  xp?: number;
+  reaches99: boolean;
+  actionId?: string;
+  plotId?: string;
+  productId?: string;
+  quantity?: number;
+  actionMasteryXp?: number;
+  poolMasteryXp?: number;
+  /** Full upfront planting budget, debited once; unverified preservation is not credited. */
+  inputs?: Readonly<Record<string, number>>;
 }
 
-function plotsAvailableForCategory(
-  snapshot: CompletionSnapshot,
-  cat: FarmCategory,
-  level: number
-): number {
-  const catLevels =
-    cat === "melvorD:Allotment"
-      ? snapshot.farmingCatalog?.plotUnlockLevels?.allotment
-      : cat === "melvorD:Herb"
-        ? snapshot.farmingCatalog?.plotUnlockLevels?.herb
-        : snapshot.farmingCatalog?.plotUnlockLevels?.tree;
-  const levels = catLevels && catLevels.length > 0 ? catLevels : PLOT_UNLOCK_LEVELS[cat];
-  const byLevel = levels.filter((req) => req <= level).length;
-  const snapPlots = snapshot.farmingPlotsByCategory;
-  if (snapPlots) {
-    const live =
-      cat === "melvorD:Allotment"
-        ? snapPlots.allotment
-        : cat === "melvorD:Herb"
-          ? snapPlots.herb
-          : snapPlots.tree;
-    if (live > 0) return Math.max(live, byLevel);
-  }
-  const fallbackScale = Math.max(0.25, Math.min(1, snapshot.farmingPlotCount / 25));
-  return Math.max(1, Math.round(byLevel * fallbackScale));
+const POTATO_SEED = "melvorD:Potato_Seed";
+const COMPOST = "melvorD:Compost";
+const FIRST_ALLOTMENT = "melvorD:AllotmentPlot1";
+const SEEDS_ONLY = { [POTATO_SEED]: 3 } as const;
+const WITH_COMPOST = { ...SEEDS_ONLY, [COMPOST]: 5 } as const;
+const POTATO_REPEAT_BLOCKER = `Repeating Potatoes needs consistent skill and mastery XP, pool capacity and all realm unlocks. ${FARMING_PROJECTION_BLOCKER}`;
+
+// farming-crossings.md: mastery contributes a fractional flat base. Round once,
+// after percentage bonuses but before the category multiplier.
+function harvestQuantity(mastery: number, bonus: number, multiplier: number): number {
+  const pct = bonus + (mastery === 99 ? 20 : 0);
+  return Math.floor((5 + 0.4 * mastery) * (1 + pct / 100)) * multiplier;
 }
 
-function farmingOfflineLagHours(dailyUptimeHours = 24): number {
-  const clamped = Math.max(1, Math.min(24, dailyUptimeHours));
-  const offlineGap = 24 - clamped;
-  if (offlineGap <= 0) return 0;
-  // Renewal-theory expected wait: probability harvest finishes offline = offlineGap/24, avg wait = offlineGap/2.
-  return (offlineGap * offlineGap) / 48;
+function poolAt(skill: SkillSnapshot, pool: number, fraction: number): boolean {
+  return skill.baseMasteryPoolCap > 0 && pool >= skill.baseMasteryPoolCap * fraction;
 }
 
-function harvestMetricsForCrop(params: {
-  snapshot: CompletionSnapshot;
-  skill: SkillSnapshot;
-  act: MasteryActionSnapshot;
-  cat: FarmCategory;
-  mods: SimModifiers;
-  masteryLevel: number;
-  poolXp: number;
-  effectiveSkillLevel?: number;
-  totalCurrentMasteryLevels?: number;
-  dailyUptimeHours?: number;
-}): {
-  growthHours: number;
-  baseGrowthHours: number;
-  harvestQty: number;
-  xpPerHarvest: number;
-  actionMxpPerHarvest: number;
-  poolMxpPerHarvest: number;
-} {
-  const { snapshot, skill, act, cat, mods, masteryLevel, effectiveSkillLevel, totalCurrentMasteryLevels, dailyUptimeHours = 24 } = params;
-  const intPct =
-    skill.intervalModPct +
-    mods.globalIntervalPct +
-    (mods.skillIntervalBonusPct[FARMING_ID] ?? 0);
-  const flatMs = skill.flatIntervalModMs + (mods.skillFlatIntervalMs[FARMING_ID] ?? 0);
-  const rawGrowth = act.growthMs ?? act.baseIntervalMs ?? 7_200_000;
-  const growthMs = Math.max(
-    60_000,
-    modifyInterval(rawGrowth, intPct, flatMs, snapshot.globalModifiers.halveSkillInterval)
-  );
+function protectedCrop(skill: SkillSnapshot, mastery: number, pool: number): boolean {
+  return mastery >= 50 || poolAt(skill, pool, 0.25);
+}
 
-  // Weird Gloop (+20% harvest) is standard cheap upkeep once affordable; its 100% survival needs no
-  // special case — compost value 100 already yields 50 + 100/2 = 100 below.
-  const gloopDef = snapshot.farmingCatalog?.composts?.find((c) => c.id === "melvorD:Weird_Gloop");
-  const gloopCost =
-    snapshot.shopCatalog?.find((p) => p.containsItemIds.includes("melvorD:Weird_Gloop"))?.gpCost ?? 750;
-  const hasGloop = (snapshot.items["melvorD:Weird_Gloop"]?.bankQty ?? 0) > 0 || snapshot.gp >= gloopCost * 20;
-  const gloopYieldPct = hasGloop ? (gloopDef?.harvestBonus ?? 20) : 0;
-  const gloopCompostVal = hasGloop ? (gloopDef?.compostValue ?? 100) : 0;
-  // Live game source (crop survival): chance = 50 + compostLevel / 2, forced to 100% by the
-  // `farmingCropsCannotDie` modifier. No mastery/pool immunities exist in the game.
-  const cantDie = (snapshot.globalModifiers.farmingCropsCannotDiePct ?? 0) > 0;
-  const survival = cantDie ? 1 : (50 + gloopCompostVal / 2) / 100;
-  const doubling = effectiveDoublingMultiplier(
-    skill.doublingPct +
-      mods.globalDoublingPct +
-      (mods.skillDoublingBonusPct[FARMING_ID] ?? 0)
-  );
-  const catMeta = snapshot.farmingCatalog?.categories?.[cat];
-  const harvestMult = catMeta?.harvestMultiplier ?? (cat === "melvorD:Tree" ? 1 : 2);
-  // Melvor Farming mastery raises max harvest quantity by floor(masteryLevel/10) * harvestMultiplier for Allotments/Herbs.
-  const baseQty =
-    cat === "melvorD:Tree"
-      ? Math.max(1, act.productQty)
-      : Math.max(1, act.productQty) + Math.floor(masteryLevel / 10) * 0.5 * harvestMult;
-  const extraYieldPct = skill.primaryQtyPct + mods.farmingYieldBonusPct + gloopYieldPct;
-  const harvestQty = Math.max(
-    1,
-    baseQty * (1 + Math.max(0, extraYieldPct) / 100) * doubling * survival
-  );
+function potatoQuantity(skill: SkillSnapshot, mastery: number, pool: number): number {
+  return harvestQuantity(mastery, poolAt(skill, pool, 0.5) ? 5 : 0, 2);
+}
 
-  const scaleXP = catMeta?.scaleXPWithQuantity ?? (cat !== "melvorD:Tree");
-  const xpPct =
-    skill.xpModPct +
-    mods.globalSkillXpPct +
-    mods.nonCombatSkillXpPct +
-    (mods.skillXpBonusPct[FARMING_ID] ?? 0);
-  // Dead trees yield 0 XP; scaleXP crops already multiply by harvestQty (which includes survival).
-  const xpBase = scaleXP ? act.baseXp * harvestQty : act.baseXp * survival;
-  const xpPerHarvest = Math.max(1, modifyXp(xpBase, xpPct, snapshot.globalModifiers.halveSkillXp));
+type SavedPlot = NonNullable<CompletionSnapshot["farmingSavedPlots"]>[number];
 
-  // Exact Melvor `Farming.harvestPlot`: (growthTime * harvestQuantity) / category.masteryXPDivider.
-  const divider = catMeta?.masteryXPDivider ?? (cat === "melvorD:Tree" ? 10 : 3);
-  const effIntervalMs = (growthMs * harvestQty) / divider;
-  // Shared game-faithful formula inputs (rates.masteryFormulaCounts).
-  const counts = masteryFormulaCounts(skill);
-  const totalCurrent = totalCurrentMasteryLevels ?? counts.totalCurrentLevels;
+function knownPotatoCrop(plot: SavedPlot, skill: SkillSnapshot, mastery: number): plot is SavedPlot & { growthSeconds: number } {
+  // The pool and mastery may have changed since planting. Use the original
+  // duration for the award, not a fresh interval computed at import.
+  if (plot.growthSeconds !== 7200 && plot.growthSeconds !== 6480 &&
+    !(plot.growthSeconds === 5760 && mastery === 99)) return false;
+  if (plot.compostId === COMPOST && plot.compostLevel === 100) return true;
+  return !plot.compostId && plot.compostLevel === 0 &&
+    (plot.state === 3 || protectedCrop(skill, mastery, skill.masteryPoolXp));
+}
 
-  const mxp = masteryXpPerAction({
-    unlockedActions: counts.unlockedActions,
-    totalCurrentMasteryLevels: totalCurrent,
-    trueMaxMasteryLevels: counts.trueTotalActions * BASE_GAME_MASTERY_CAP,
-    trueTotalActions: counts.trueTotalActions,
-    actionMasteryLevel: masteryLevel,
-    modifiedIntervalMs: effIntervalMs,
-    masteryXpModPct:
-      skill.masteryXpModPct +
-      mods.globalMasteryXpPct +
-      (mods.skillMasteryBonusPct[FARMING_ID] ?? 0),
-    skillLevel: effectiveSkillLevel ?? skill.level,
-    halveMasteryXp: snapshot.globalModifiers.halveMasteryXp,
+function potatoMastery(skill: SkillSnapshot, level: number, mastery: number, levels: number,
+  pool: number, seconds: number, quantity: number) {
+  const total = skill.realmTotalMasteryActions;
+  const reward = masteryXpPerAction({
+    unlockedActions: unlockedMasteryActions(skill, level), totalCurrentMasteryLevels: levels,
+    trueMaxMasteryLevels: total * BASE_GAME_MASTERY_CAP, trueTotalActions: total,
+    actionMasteryLevel: mastery, modifiedIntervalMs: seconds * quantity / 3,
+    masteryXpModPct: poolAt(skill, pool, 0.1) ? 5 : 0, skillLevel: level,
   });
-
-  const baseGrowthHours = growthMs / 3_600_000;
-  const checkInLag = Math.min(baseGrowthHours, farmingOfflineLagHours(dailyUptimeHours));
-
-  return {
-    growthHours: baseGrowthHours + checkInLag,
-    baseGrowthHours,
-    harvestQty,
-    xpPerHarvest,
-    actionMxpPerHarvest: mxp.actionMasteryXp,
-    poolMxpPerHarvest: mxp.poolMasteryXp,
-  };
+  reward.poolMasteryXp = Math.min(skill.effectiveMasteryPoolCap, pool + reward.poolMasteryXp) - pool;
+  return reward;
 }
 
-/**
- * Returns the highest passive Farming Mastery XP per wall-clock hour across all crops/trees.
- */
-export function bestFarmingMasteryXpPerWallHour(
-  snapshot: CompletionSnapshot,
-  mods: SimModifiers
-): { mxpPerWallHour: number; currentXp: number } {
-  const farm = snapshot.skills[FARMING_ID];
-  if (!farm || farm.masteryActions.length === 0) {
-    return { mxpPerWallHour: 3_200_000, currentXp: 0 };
-  }
-  let bestRate = 0;
-  let bestCurrentXp = 0;
-  for (const act of farm.masteryActions) {
-    const cat = inferFarmCategory(act);
-    const plots = plotsAvailableForCategory(snapshot, cat, Math.max(farm.level, 99));
-    const m = harvestMetricsForCrop({
-      snapshot,
-      skill: farm,
-      act,
-      cat,
-      mods,
-      masteryLevel: Math.max(act.masteryLevel, 99),
-      poolXp: farm.baseMasteryPoolCap,
-    });
-    const rate = (m.actionMxpPerHarvest * plots) / Math.max(0.1, m.growthHours);
-    if (rate > bestRate) {
-      bestRate = rate;
-      bestCurrentXp = act.masteryXp;
+function canAdvancePotatoes(skill: SkillSnapshot, action: MasteryActionSnapshot): boolean {
+  const total = skill.realmTotalMasteryActions;
+  return total > 0 && skill.realmMasteryUnlockLevels?.length === total &&
+    skill.realmUnlockedMasteryActions > 0 && skill.realmCurrentMasteryLevels >= total + action.masteryLevel - 1 &&
+    skill.baseMasteryPoolCap === total * 500_000 && skill.effectiveMasteryPoolCap >= skill.masteryPoolXp &&
+    skill.masteryPoolXp >= 0 &&
+    xpToLevel(skill.xp) === skill.level && xpToLevel(action.masteryXp) === action.masteryLevel;
+}
+
+/** Snapshot stock is usable only when lock and task reservations are completely captured. */
+function plantingStock(snapshot: CompletionSnapshot, stock?: Readonly<Record<string, number>>) {
+  if (!snapshot.lockedItemIds || snapshot.lockedItemIds.includes(POTATO_SEED)) return undefined;
+  const available: Record<string, number> = {
+    [POTATO_SEED]: stock ? stock[POTATO_SEED] ?? 0 : snapshot.items[POTATO_SEED]?.bankQty ?? 0,
+    [COMPOST]: stock ? stock[COMPOST] ?? 0 : snapshot.items[COMPOST]?.bankQty ?? 0,
+  };
+  if (snapshot.lockedItemIds.includes(COMPOST)) available[COMPOST] = 0;
+  if (!stock) {
+    const tasks = snapshot.townshipCatalog?.incompleteTasks;
+    if (!tasks || snapshot.townshipCatalog?.incompleteTasksCount !== tasks.length) return undefined;
+    for (const task of tasks) for (const goal of task.itemGoals) {
+      if (goal.itemId === POTATO_SEED || goal.itemId === COMPOST) {
+        available[goal.itemId] = Number.isSafeInteger(goal.quantity) && goal.quantity >= 0
+          ? Math.max(0, available[goal.itemId]! - goal.quantity) : 0;
+      }
     }
   }
-  return {
-    mxpPerWallHour: bestRate > 0 ? bestRate : 3_200_000,
-    currentXp: bestCurrentXp,
-  };
+  return available;
+}
+
+function payPlanting(available: Record<string, number> | undefined, natural: boolean) {
+  if (!available || !Number.isSafeInteger(available[POTATO_SEED]) || available[POTATO_SEED]! < 3) return undefined;
+  if (!natural) {
+    if (!Number.isSafeInteger(available[COMPOST]) || available[COMPOST]! < 5) return undefined;
+    available[COMPOST]! -= 5;
+  }
+  available[POTATO_SEED]! -= 3;
+  return natural ? SEEDS_ONLY : WITH_COMPOST;
+}
+
+function plantInstruction(natural: boolean): string {
+  return natural ? `Plant three Potato Seeds on ${FIRST_ALLOTMENT} without Compost.`
+    : `Apply five Compost and plant three Potato Seeds on ${FIRST_ALLOTMENT}.`;
+}
+
+function plainPotatoRewards(
+  snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers, potato: MasteryActionSnapshot,
+): boolean {
+  return snapshot.isSupportedMode && skill.unlocked && snapshot.standardPlantingCost === true &&
+    snapshot.gamemodeId === "melvorD:Standard" &&
+    potato.category === "melvorD:Allotment" && potato.levelReq <= skill.level &&
+    potato.baseXp === 8 && potato.productId === "melvorD:Potatoes" &&
+    (potato.growthMs ?? potato.baseIntervalMs) === 7_200_000 &&
+    (potato.seedItemId ?? potato.inputs[0]?.itemId) === POTATO_SEED &&
+    (potato.seedCostQty ?? potato.inputs[0]?.quantity) === 3 &&
+    skill.xpModPct === 0 && skill.masteryXpModPct === (poolAt(skill, skill.masteryPoolXp, 0.1) ? 5 : 0) &&
+    skill.primaryQtyPct === (poolAt(skill, skill.masteryPoolXp, 0.5) ? 5 : 0) &&
+    (snapshot.globalModifiers.farmingCropsCannotDiePct ?? 0) === (poolAt(skill, skill.masteryPoolXp, 0.25) ? 1 : 0) &&
+    skill.flatPrimaryQty === 0 && skill.doublingPct === 0 && skill.preservationPct === 0 &&
+    mods.globalDoublingPct === 0 && (mods.skillDoublingBonusPct[FARMING] ?? 0) === 0 &&
+    !mods.skillDoubleItemsFlag[FARMING] && (mods.skillFlatBasePrimaryQty[FARMING] ?? 0) === 0 &&
+    (mods.skillFlatAdditionalPrimaryQty[FARMING] ?? 0) === 0 && (mods.skillAdditionalProductPct[FARMING] ?? 0) === 0 &&
+    mods.globalPreservationPct === 0 && (mods.skillPreservationBonusPct[FARMING] ?? 0) === 0 &&
+    mods.farmingYieldBonusPct === 0 && mods.globalSkillXpPct === 0 && mods.nonCombatSkillXpPct === 0 &&
+    (mods.skillXpBonusPct[FARMING] ?? 0) === 0 && mods.globalMasteryXpPct === 0 &&
+    (mods.skillMasteryBonusPct[FARMING] ?? 0) === 0 && !snapshot.globalModifiers.halveSkillXp &&
+    !snapshot.globalModifiers.halveMasteryXp && Object.keys(snapshot.activePotions ?? {}).length === 0 &&
+    !snapshot.activeSummoningSynergyKey;
+}
+
+/** Describe one import-time event. Provided stock must exclude reserved items. */
+export function nextPassiveEvent(
+  snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers,
+  stock?: Readonly<Record<string, number>>, targetLevel = BASE_GAME_SKILL_CAP,
+): PassiveEvent | undefined {
+  if (!snapshot.isSupportedMode || !skill.unlocked) return undefined;
+  if (skill.id === TOWNSHIP) {
+    const clock = snapshot.townshipSavedClock;
+    if (!clock?.active || !clock.created || !clock.populationKnown || clock.maxTicks !== 72_000 ||
+      !Number.isSafeInteger(clock.ticksLeft) || clock.ticksLeft < 1 || clock.ticksLeft > clock.maxTicks ||
+      !Number.isSafeInteger(clock.seasonTicksRemaining) || clock.seasonTicksRemaining! < 1 ||
+      (clock.seasonTicksRemaining === 1 && clock.season !== "melvorF:Spring") ||
+      clock.worship !== "melvorD:None" || snapshot.gamemodeId !== "melvorD:Standard" ||
+      !["melvorF:Spring", "melvorF:Summer"].includes(clock.season ?? "") ||
+      skill.xpModPct !== 0 || mods.globalSkillXpPct !== 0 || mods.nonCombatSkillXpPct !== 0 ||
+      (mods.skillXpBonusPct[TOWNSHIP] ?? 0) !== 0 || snapshot.globalModifiers.halveSkillXp ||
+      !Number.isSafeInteger(snapshot.townshipPopulation) || snapshot.townshipPopulation! < 0) return undefined;
+    const xp = snapshot.townshipPopulation!;
+    return { kind: "township", skillId: skill.id, wallHours: clock.ticksLeft * 50 / 3_600_000,
+      instruction: `Wait ${clock.ticksLeft * 50} ms for one Township update without repairs, construction, or modifier changes; check the town again afterwards.`,
+      xp, reaches99: skill.level < 99 && skill.xp + xp > xpForLevel(99) };
+  }
+  if (skill.id !== FARMING) return undefined;
+  const plots = snapshot.farmingSavedPlots ?? [];
+  const targetXp = xpForLevel(Math.min(BASE_GAME_SKILL_CAP, Math.max(1, targetLevel)));
+  const potato = skill.masteryActions.find((action) => action.id === "melvorD:Potatoes");
+  const plainPotato = potato && plainPotatoRewards(snapshot, skill, mods, potato);
+  const grown = plots.find((plot) => plot.state === 3);
+  if (grown) {
+    const act = skill.masteryActions.find((a) => a.id === grown.plantedId);
+    const instruction = `Harvest grown ${grown.id}${act ? ` (${act.name})` : ""}; replanting requires separately funded seeds.`;
+    const basic = { kind: "harvest" as const, skillId: skill.id, wallHours: 0, instruction,
+      reaches99: false, plotId: grown.id, actionId: act?.id };
+    if (!act || !plainPotato || act.id !== potato?.id || !knownPotatoCrop(grown, skill, act.masteryLevel)) return basic;
+    const quantity = potatoQuantity(skill, act.masteryLevel, skill.masteryPoolXp);
+    const harvestXp = 8 * quantity;
+    const reward = canAdvancePotatoes(skill, act) ? potatoMastery(skill, skill.level, act.masteryLevel,
+      skill.realmCurrentMasteryLevels, skill.masteryPoolXp, grown.growthSeconds, quantity) : undefined;
+    const natural = protectedCrop(skill, reward ? xpToLevel(act.masteryXp + reward.actionMasteryXp) : act.masteryLevel,
+      skill.masteryPoolXp + (reward?.poolMasteryXp ?? 0));
+    const inputs = grown.id === FIRST_ALLOTMENT && skill.level < targetLevel && skill.xp + harvestXp <= targetXp
+      ? payPlanting(plantingStock(snapshot, stock), natural) : undefined;
+    const xp = harvestXp + (inputs ? 8 : 0);
+    return { ...basic, xp, quantity, productId: act.productId, ...reward,
+      ...(inputs ? { inputs, instruction: `${instruction} ${plantInstruction(natural)}` } : {}),
+      reaches99: skill.level < 99 && skill.xp + xp > xpForLevel(99) };
+  }
+  const empty = plots.find((plot) => plot.id === FIRST_ALLOTMENT && plot.state === 1 &&
+    !plot.plantedId && !plot.compostId && plot.compostLevel === 0 && plot.growthSeconds === 0);
+  if (empty && plainPotato && potato && skill.level < targetLevel) {
+    const natural = protectedCrop(skill, potato.masteryLevel, skill.masteryPoolXp);
+    const inputs = payPlanting(plantingStock(snapshot, stock), natural);
+    if (inputs) return { kind: "plant", skillId: skill.id, wallHours: 0, plotId: empty.id, actionId: potato.id,
+      instruction: `${plantInstruction(natural)} Check the crop after its growth timer.`,
+      inputs, xp: 8, reaches99: skill.level < 99 && skill.xp + 8 > xpForLevel(99) };
+  }
+  const growing = plots.filter((plot) => plot.state === 2);
+  if (!growing.length || growing.some((plot) => !plot.timer ||
+    !Number.isSafeInteger(plot.timer.ticksLeft) || !Number.isSafeInteger(plot.timer.maxTicks) ||
+    plot.timer.ticksLeft <= 0 || plot.timer.ticksLeft > plot.timer.maxTicks)) return undefined;
+  const plot = growing.reduce((a, b) => a.timer!.ticksLeft <= b.timer!.ticksLeft ? a : b);
+  const ms = plot.timer!.ticksLeft * 50;
+  return { kind: "growth", skillId: skill.id, wallHours: ms / 3_600_000, plotId: plot.id,
+    actionId: plot.plantedId, reaches99: false,
+    instruction: `Wait ${ms} ms for ${plot.id}${plot.plantedId ? ` (${plot.plantedId})` : ""}; check survival and harvest only if grown.` };
+}
+
+export interface PassiveStretch {
+  events: PassiveEvent[];
+  wallHours: number;
+  reachedTarget: boolean;
+  blocker?: string;
 }
 
 /**
- * Estimates concurrent Lv -> targetLevel Farming wall-clock and tiny click time
- * across parallel Allotment, Herb, and Tree plots.
+ * Return an ordered, evidence-bounded stretch. Event wallHours are incremental:
+ * a harvest happens after its growth event, not at import.
  */
-export function simulateFarmingLeveling(
-  snapshot: CompletionSnapshot,
-  skill: SkillSnapshot,
-  mods: SimModifiers,
-  targetLevel: number = BASE_GAME_SKILL_CAP,
-  dailyUptimeHours = 24
-): { activeHours: number; wallHours: number } {
-  const goal = Math.min(BASE_GAME_SKILL_CAP, Math.max(1, targetLevel));
-  if (skill.level >= goal) return { activeHours: 0, wallHours: 0 };
+export function passiveStretch(
+  snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers,
+  stock?: Readonly<Record<string, number>>, targetLevel = BASE_GAME_SKILL_CAP,
+): PassiveStretch {
+  const target = Math.min(BASE_GAME_SKILL_CAP, Math.max(1, targetLevel));
+  const targetXp = xpForLevel(target);
+  if (skill.level >= target) return { events: [], wallHours: 0, reachedTarget: true };
+  const fallback = (blocker: string): PassiveStretch => {
+    const first = nextPassiveEvent(snapshot, skill, mods, stock, target);
+    if (skill.id === TOWNSHIP && !first) blocker = TOWNSHIP_CURRENT_BLOCKER;
+    const reachedTarget = !!first && first.xp !== undefined && skill.xp + first.xp > targetXp;
+    return { events: first ? [first] : [], wallHours: first?.wallHours ?? 0,
+      reachedTarget, ...(reachedTarget ? {} : { blocker }) };
+  };
+  if (skill.id === TOWNSHIP) {
+    return fallback(TOWNSHIP_PROJECTION_BLOCKER);
+  }
+  if (skill.id !== FARMING) return fallback(FARMING_PROJECTION_BLOCKER);
 
-  const brackets = [1, 20, 40, 60, 75, 90, 99];
-  let cursorXp = skill.xp;
-  const endXp = xpForLevel(goal);
+  const plots = snapshot.farmingSavedPlots ?? [];
+  const plot = plots.find((p) => p.id === FIRST_ALLOTMENT);
+  const action = skill.masteryActions.find((a) => a.id === "melvorD:Potatoes");
+  const empty = plot?.state === 1;
+  const growing = plot?.state === 2;
+  const grown = plot?.state === 3;
+  const savedCrop = growing || grown;
+  if (!plot || !action || !(empty || savedCrop) || plots.some((p) => p !== plot && (p.state === 2 || p.state === 3)) ||
+    (empty && (plot.plantedId || plot.compostId || plot.compostLevel !== 0 || plot.growthSeconds !== 0)) ||
+    (savedCrop && (plot.plantedId !== action.id || !knownPotatoCrop(plot, skill, action.masteryLevel))) ||
+    (growing && (!plot.timer || !Number.isSafeInteger(plot.timer.ticksLeft) ||
+      plot.timer.maxTicks !== plot.growthSeconds! * 20 || plot.timer.ticksLeft < 1 || plot.timer.ticksLeft > plot.timer.maxTicks))) {
+    return fallback(`A Potato stretch requires a single unmodified first allotment and a valid timer for a growing crop. ${FARMING_PROJECTION_BLOCKER}`);
+  }
+  if (!plainPotatoRewards(snapshot, skill, mods, action)) {
+    return fallback(`The plain Potato reward or ordinary planting modifiers are not established; recheck them before projecting a harvest. ${FARMING_PROJECTION_BLOCKER}`);
+  }
+
+  const advance = canAdvancePotatoes(skill, action);
+  if (!advance && !growing) return fallback(POTATO_REPEAT_BLOCKER);
+  const available = advance ? plantingStock(snapshot, stock) : undefined;
+  let mastery = action.masteryLevel;
+  let masteryXp = action.masteryXp;
+  let pool = skill.masteryPoolXp;
+  let levels = skill.realmCurrentMasteryLevels;
+  const events: PassiveEvent[] = [];
+  let xp = skill.xp;
   let wallHours = 0;
-  let baseWallHours = 0;
-
-  for (let i = 0; i < brackets.length - 1; i += 1) {
-    const segEnd = Math.min(endXp, xpForLevel(brackets[i + 1]!));
-    if (cursorXp >= segEnd) continue;
-    const segXp = segEnd - cursorXp;
-    const midLvl = Math.max(skill.level, Math.floor((brackets[i]! + brackets[i + 1]!) / 2));
-
-    let totalXpPerHourAllCats = 0;
-    let totalBaseXpPerHourAllCats = 0;
-    const xpMult =
-      1 +
-      (skill.xpModPct + mods.globalSkillXpPct + mods.nonCombatSkillXpPct + (mods.skillXpBonusPct[FARMING_ID] ?? 0)) / 100;
-    for (const cat of ["melvorD:Allotment", "melvorD:Herb", "melvorD:Tree"] as const) {
-      const plots = plotsAvailableForCategory(snapshot, cat, midLvl);
-      let bestCatXpHr = 0;
-      let bestCatBaseXpHr = 0;
-      let anyInCat = false;
-      for (const act of skill.masteryActions) {
-        if (inferFarmCategory(act) !== cat) continue;
-        anyInCat = true;
-        if (act.levelReq > midLvl) continue;
-        const m = harvestMetricsForCrop({
-          snapshot,
-          skill,
-          act,
-          cat,
-          mods,
-          masteryLevel: Math.max(act.masteryLevel, Math.min(80, midLvl)),
-          poolXp: skill.masteryPoolXp,
-          effectiveSkillLevel: midLvl,
-          dailyUptimeHours,
-        });
-        const rate = (m.xpPerHarvest / m.growthHours) * plots;
-        if (rate > bestCatXpHr) {
-          bestCatXpHr = rate;
-          bestCatBaseXpHr = (m.xpPerHarvest / m.baseGrowthHours) * plots;
-        }
-      }
-      if (!anyInCat) {
-        // Fallback rate per category when mock test snapshots omit Herb/Tree recipes.
-        const fallbackPerPlot = cat === "melvorD:Tree" ? 7500 : cat === "melvorD:Herb" ? 1200 : 1400;
-        bestCatXpHr = plots * fallbackPerPlot * Math.max(0.25, xpMult);
-        bestCatBaseXpHr = bestCatXpHr;
-      }
-      totalXpPerHourAllCats += bestCatXpHr;
-      totalBaseXpPerHourAllCats += bestCatBaseXpHr;
+  let state: "empty" | "growing" | "grown" = empty ? "empty" : growing ? "growing" : "grown";
+  // Preserve a funded composted series; switch to seed-only when it is safe
+  // and the original series no longer has five Compost available.
+  const preferCompost = !protectedCrop(skill, mastery, pool) || (savedCrop && plot.compostId === COMPOST);
+  const finish = (blocker?: string): PassiveStretch => ({
+    events, wallHours, reachedTarget: xp > targetXp, ...(blocker ? { blocker } : {}),
+  });
+  for (;;) {
+    // Saved crops retain their planting duration. Subsequent plants use the
+    // mastery and pool earned at the preceding harvest, not at this one's end.
+    const natural = protectedCrop(skill, mastery, pool);
+    const seconds = state === "empty"
+      ? 7200 - (mastery === 99 ? 720 : 0) - (poolAt(skill, pool, 0.95) ? 720 : 0)
+      : plot.growthSeconds!;
+    if (state === "empty") {
+      const useNatural = natural && !(preferCompost && Number.isSafeInteger(available?.[COMPOST]) && available![COMPOST]! >= 5);
+      const inputs = payPlanting(available, useNatural);
+      if (!inputs)
+        return finish(`Reserve three Potato Seeds${natural ? "" : " and five Compost"} for the next planting after locks and task reservations; do not count expected seed returns.`);
+      xp += 8;
+      events.push({ kind: "plant", skillId: FARMING, plotId: FIRST_ALLOTMENT, actionId: action.id,
+        wallHours: 0, xp: 8, inputs, reaches99: xp > xpForLevel(99),
+        instruction: plantInstruction(useNatural) });
+      if (xp > targetXp) return finish();
+      state = "growing";
+      if (snapshot.standardPotatoGrowth !== true ||
+        skill.intervalModPct !== (poolAt(skill, skill.masteryPoolXp, 0.95) ? -10 : 0) ||
+        skill.flatIntervalModMs !== 0 || mods.globalIntervalPct !== 0 ||
+        (mods.skillIntervalBonusPct[FARMING] ?? 0) !== 0 || (mods.skillFlatIntervalMs[FARMING] ?? 0) !== 0 ||
+        snapshot.globalModifiers.halveSkillInterval)
+        return finish("Check the new Potato growth timer before estimating its harvest; the unmodified interval is not established.");
     }
-
-    const effectiveRate = Math.max(4_000, totalXpPerHourAllCats);
-    const effectiveBaseRate = Math.max(4_000, totalBaseXpPerHourAllCats);
-    wallHours += segXp / effectiveRate;
-    baseWallHours += segXp / effectiveBaseRate;
-    cursorXp = segEnd;
+    if (state === "growing") {
+      const ticks = growing && events.length === 0 ? plot.timer!.ticksLeft : seconds * 20;
+      const hours = ticks * 50 / 3_600_000;
+      wallHours += hours;
+      events.push({ kind: "growth", skillId: FARMING, plotId: FIRST_ALLOTMENT, actionId: action.id,
+        wallHours: hours, reaches99: false,
+        instruction: `Wait ${ticks * 50} ms for ${FIRST_ALLOTMENT}; ${natural ? mastery >= 50 ? "crop mastery" : "the 25% pool checkpoint" : "five Compost"} guarantees survival under the recorded conditions.` });
+    }
+    const quantity = potatoQuantity(skill, mastery, pool);
+    const reward = advance ? potatoMastery(skill, xpToLevel(xp), mastery, levels, pool, seconds, quantity) : undefined;
+    const harvestXp = 8 * quantity;
+    xp += harvestXp;
+    events.push({ kind: "harvest", skillId: FARMING, plotId: FIRST_ALLOTMENT, actionId: action.id,
+      wallHours: 0, xp: harvestXp, quantity, productId: action.productId, ...reward,
+      reaches99: xp > xpForLevel(99), instruction: `Harvest the grown ${FIRST_ALLOTMENT} Potatoes.` });
+    if (xp > targetXp) return finish();
+    if (!reward) return finish(POTATO_REPEAT_BLOCKER);
+    pool += reward.poolMasteryXp;
+    masteryXp += reward.actionMasteryXp;
+    const nextMastery = xpToLevel(masteryXp);
+    levels += nextMastery - mastery;
+    mastery = nextMastery;
+    state = "empty";
   }
-
-  return {
-    activeHours: Math.min(2, baseWallHours * 0.008),
-    wallHours,
-  };
 }
 
-function expectedNetSeedsPerHarvest(seedCost: number, masteryLevel: number, returnSeeds: boolean): number {
-  if (!returnSeeds) return seedCost;
-  const M = masteryLevel / 15 + (masteryLevel >= 99 ? 1.4 : 0);
-  if (M <= 1) return seedCost;
-  const k = Math.floor(M + 0.5);
-  const expectedReturn = (k * (M - k / 2)) / M;
-  return Math.max(0, seedCost - expectedReturn);
+/** Saved timers describe the import instant, not a clock advanced by simulated work. */
+function farmingImportBlocker(snapshot: CompletionSnapshot): string {
+  const plots = snapshot.farmingSavedPlots ?? [];
+  const grown = plots.filter((plot) => plot.state === 3);
+  if (grown.length) {
+    return `At import, harvest grown ${grown.map((plot) => plot.id).join(", ")} first. ${FARMING_PROJECTION_BLOCKER}`;
+  }
+  const growing = plots.filter((plot) => plot.state === 2);
+  if (growing.length) {
+    if (growing.some((plot) => !plot.timer || !Number.isSafeInteger(plot.timer.ticksLeft) || plot.timer.ticksLeft <= 0)) {
+      return `At import, a growing plot has no usable active timer; its next growth check is unknown. ${FARMING_PROJECTION_BLOCKER}`;
+    }
+    const ticks = Math.min(...growing.map((plot) => plot.timer!.ticksLeft));
+    const next = growing.filter((plot) => plot.timer!.ticksLeft === ticks).map((plot) => plot.id).join(", ");
+    return `At import, wait ${ticks * 50} ms (${ticks} ${ticks === 1 ? "tick" : "ticks"}) for the next growth check on ${next}; survival is not established. ${FARMING_PROJECTION_BLOCKER}`;
+  }
+  return FARMING_PROJECTION_BLOCKER;
 }
 
-/**
- * Simulates parallel Farming Mastery 99 across Allotment, Herb, and Tree plot categories,
- * pooling excess Farming pool XP onto the slowest remaining category bottleneck.
- */
+export function simulateFarmingLeveling(
+  snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers,
+  targetLevel: number = BASE_GAME_SKILL_CAP, _dailyUptimeHours = 24,
+): PassiveProjection {
+  const target = Math.min(BASE_GAME_SKILL_CAP, Math.max(1, targetLevel));
+  if (skill.level >= target) return { activeHours: 0, wallHours: 0 };
+  const stretch = passiveStretch(snapshot, skill, mods, undefined, target);
+  if (stretch.reachedTarget) return { activeHours: 0, wallHours: stretch.wallHours };
+  const event = nextPassiveEvent(snapshot, skill, mods, undefined, target);
+  if ((event?.kind === "harvest" || event?.kind === "plant") &&
+    event.xp !== undefined && skill.xp + event.xp > xpForLevel(target))
+    return { activeHours: 0, wallHours: event.wallHours };
+  if (stretch.blocker && (stretch.events.length > 1 || stretch.blocker.startsWith("Reserve three Potato Seeds") ||
+    stretch.blocker.startsWith("Check the new Potato growth timer"))) {
+    const instructions = stretch.events.slice(0, 3).map((step) => step.instruction).join(" ");
+    if (stretch.events.length > 3)
+      return { blocker: `${instructions} Recheck after each harvest. ${stretch.blocker}` };
+    return { blocker: instructions ? `${instructions} ${stretch.blocker}` : stretch.blocker };
+  }
+  return { blocker: farmingImportBlocker(snapshot) };
+}
+
+/** Retain genuine completion as zero; never treat unsupported future harvests as completed. */
 export function simulateFarmingMastery(params: {
-  snapshot: CompletionSnapshot;
-  skill: SkillSnapshot;
-  mods: SimModifiers;
-  bankBudget?: Map<string, number>;
-  unitHours?: Map<string, number>;
-  dailyUptimeHours?: number;
+  snapshot: CompletionSnapshot; skill: SkillSnapshot; mods: SimModifiers;
+  bankBudget?: Map<string, number>; unitHours?: Map<string, number>; dailyUptimeHours?: number;
 }): SimulateSkillResult {
-  const { snapshot, skill, mods, dailyUptimeHours = 24 } = params;
-  const target99 = xpForLevel(BASE_GAME_MASTERY_CAP);
-  const baseCap = Math.max(1, skill.baseMasteryPoolCap);
-  const helpfulFarmCps = (skill.poolBonuses ?? []).filter((b) =>
-    b.modifiers.some(
-      (e) =>
-        (e.modifierId === "melvorD:masteryXP" && e.value > 0) ||
-        (e.modifierId === "melvorD:skillInterval" && e.value < 0) ||
-        (e.modifierId === "melvorD:farmingCropsCannotDie" && e.value > 0) ||
-        (e.modifierId === "melvorD:basePrimaryProductQuantity" && e.value > 0) ||
-        (e.modifierId === "melvorD:skillItemDoublingChance" && e.value > 0)
-    )
-  );
-  const poolFloorPct =
-    skill.poolBonuses && skill.poolBonuses.length > 0
-      ? helpfulFarmCps.length > 0
-        ? Math.max(...helpfulFarmCps.map((c) => c.percent))
-        : 0
-      : POOL_FLOOR_PCT;
-  const poolFloor = baseCap * (poolFloorPct / 100);
-  const effLvl = Math.max(skill.level, 90);
-  // Live `masteryTokenChance` already bakes in the player's current modifiers (the snapshot capture
-  // itself carries the /185 game formula as its fallback). Mirror mastery-sim exactly: scale the
-  // realm-based chance to the modeled unlocked-action ratio so expansion-realm inflation cannot
-  // over-credit base-game token rolls, then apply the counterfactual off-item delta. An explicit
-  // 0 means genuinely zero.
-  const pacingCounts = masteryFormulaCounts(skill);
-  const liveTokenChancePct = skill.masteryTokenChancePct;
-  const currentOffItemPct = snapshot.globalModifiers.offItemChancePct;
-  const simOffItemPct = currentOffItemPct + mods.offItemChancePct;
-  const rescaledTokenChancePct =
-    liveTokenChancePct > 0 && skill.realmUnlockedMasteryActions > 0
-      ? (liveTokenChancePct * pacingCounts.unlockedActions) / skill.realmUnlockedMasteryActions
-      : 0;
-  const tokenChancePct =
-    rescaledTokenChancePct > 0
-      ? (rescaledTokenChancePct * (1 + simOffItemPct / 100)) / Math.max(1e-9, 1 + currentOffItemPct / 100)
-      : 0;
-  const tokenPoolPerHarvest = masteryTokenPoolXpPerAction({
-    chancePct: tokenChancePct,
-    // The /185 fallback's game basis is the realm-unlocked count; never inflate it past the capture.
-    realmUnlockedActions:
-      skill.realmUnlockedMasteryActions > 0 ? skill.realmUnlockedMasteryActions : pacingCounts.unlockedActions,
-    offItemChancePct: simOffItemPct,
-    baseMasteryPoolCap: baseCap,
-    flatMasteryTokens: snapshot.globalModifiers.flatMasteryTokens,
-  });
-  const avgTotalCurrentMastery = Math.round(
-    (pacingCounts.totalCurrentLevels + pacingCounts.trueTotalActions * BASE_GAME_MASTERY_CAP) / 2
-  );
-
-  interface CropWork {
-    act: MasteryActionSnapshot;
-    cat: FarmCategory;
-    startLevel: number;
-    xpNeeded: number;
-    harvestsNeeded: number;
-    growthHoursPerPlotHarvest: number;
-    mxpPerHarvest: number;
-    poolPerHarvest: number;
-    poolGenerated: number;
-    netSeedsNeeded: number;
-    harvestQtyPerHarvest: number;
-  }
-
-  const cropsByCat: Record<FarmCategory, CropWork[]> = {
-    "melvorD:Allotment": [],
-    "melvorD:Herb": [],
-    "melvorD:Tree": [],
-  };
-  const initialPool = skill.masteryPoolXp;
-  let totalPoolNeeded = 0;
-
-  for (const act of skill.masteryActions) {
-    const startXp = Math.max(act.masteryXp, xpForLevel(act.masteryLevel));
-    const startLevel = Math.min(BASE_GAME_MASTERY_CAP, Math.max(act.masteryLevel, xpToLevel(startXp)));
-    const xpNeeded = Math.max(0, target99 - startXp);
-    if (xpNeeded <= 0) continue;
-
-    const cat = inferFarmCategory(act);
-    const catMeta = snapshot.farmingCatalog?.categories?.[cat];
-    const returnSeeds = catMeta?.returnSeeds ?? cat !== "melvorD:Tree";
-    const seedCost = act.seedCostQty ?? act.inputs[0]?.quantity ?? (cat === "melvorD:Allotment" ? 3 : cat === "melvorD:Herb" ? 2 : 1);
-
-    const segBounds = [startLevel, 50, 80, 99].filter((lvl, idx, arr) => lvl >= startLevel && (idx === 0 || lvl > arr[idx - 1]!));
-    let harvestsNeeded = 0;
-    let poolGenerated = 0;
-    let netSeedsNeeded = 0;
-    let weightedGrowthH = 0;
-    let weightedQty = 0;
-    let cursorXp = startXp;
-    for (let i = 0; i < segBounds.length - 1; i += 1) {
-      const segEndXp = Math.min(target99, xpForLevel(segBounds[i + 1]!));
-      if (cursorXp >= segEndXp) continue;
-      const segXp = segEndXp - cursorXp;
-      const segMidLvl = Math.min(98, Math.floor((segBounds[i]! + segBounds[i + 1]!) / 2));
-      const m = harvestMetricsForCrop({
-        snapshot,
-        skill,
-        act,
-        cat,
-        mods,
-        masteryLevel: segMidLvl,
-        poolXp: initialPool,
-        effectiveSkillLevel: BASE_GAME_SKILL_CAP,
-        totalCurrentMasteryLevels: avgTotalCurrentMastery,
-        dailyUptimeHours,
-      });
-      const h = segXp / Math.max(1, m.actionMxpPerHarvest);
-      harvestsNeeded += h;
-      poolGenerated += h * (m.poolMxpPerHarvest + tokenPoolPerHarvest);
-      netSeedsNeeded += h * expectedNetSeedsPerHarvest(seedCost, segMidLvl, returnSeeds);
-      weightedGrowthH += h * m.growthHours;
-      weightedQty += h * m.harvestQty;
-      cursorXp = segEndXp;
-    }
-    const avgGrowthH = harvestsNeeded > 0 ? weightedGrowthH / harvestsNeeded : 2;
-    const avgMxp = harvestsNeeded > 0 ? xpNeeded / harvestsNeeded : 1000;
-    const avgPool = harvestsNeeded > 0 ? poolGenerated / harvestsNeeded : 250;
-    const avgQty = harvestsNeeded > 0 ? weightedQty / harvestsNeeded : Math.max(1, act.productQty);
-
-    cropsByCat[cat].push({
-      act,
-      cat,
-      startLevel,
-      xpNeeded,
-      harvestsNeeded,
-      growthHoursPerPlotHarvest: avgGrowthH,
-      mxpPerHarvest: avgMxp,
-      poolPerHarvest: avgPool,
-      poolGenerated,
-      netSeedsNeeded,
-      harvestQtyPerHarvest: avgQty,
+  const { skill, snapshot } = params;
+  const threshold = xpForLevel(BASE_GAME_MASTERY_CAP);
+  const remaining = skill.masteryActions.filter((action) =>
+    action.hasMastery !== false && action.masteryLevel < BASE_GAME_MASTERY_CAP && action.masteryXp <= threshold);
+  const cap = skill.baseMasteryPoolCap;
+  const currentPct = cap > 0 ? Math.min(100, skill.masteryPoolXp * 100 / cap) : 0;
+  const poolTargets = [];
+  let pool = skill.masteryPoolXp;
+  // A pool purchase targets T + 1, even though ordinary fractional gains
+  // only need to exceed T. Spend after training, never across a priced harvest.
+  for (const action of remaining) {
+    const cost = threshold + 1 - action.masteryXp;
+    if (!skill.unlocked || !snapshot.isSupportedMode || !(cost <= pool)) break;
+    pool -= cost;
+    poolTargets.push({
+      actionId: action.id, actionName: action.name, fromLevel: action.masteryLevel, toLevel: BASE_GAME_MASTERY_CAP,
+      poolXpSpent: cost, reason: "Finish with existing pool XP; recheck checkpoint bonuses before further training.",
     });
-    totalPoolNeeded += xpNeeded;
   }
-
-  const catPlots: Record<FarmCategory, number> = {
-    "melvorD:Allotment": plotsAvailableForCategory(snapshot, "melvorD:Allotment", effLvl),
-    "melvorD:Herb": plotsAvailableForCategory(snapshot, "melvorD:Herb", effLvl),
-    "melvorD:Tree": plotsAvailableForCategory(snapshot, "melvorD:Tree", effLvl),
-  };
-
-  // Excess pool above optimal floor reduces total wall time by shaving the slowest category bottleneck.
-  // Pool XP generated while below `poolFloor` refills the pool up to `poolFloor` before spending.
-  let totalGeneratedPool = 0;
-  for (const cat of ["melvorD:Allotment", "melvorD:Herb", "melvorD:Tree"] as const) {
-    for (const c of cropsByCat[cat]) {
-      totalGeneratedPool += c.poolGenerated;
-    }
-  }
-  let poolSpendable = Math.max(0, initialPool + totalGeneratedPool - poolFloor);
-  const poolTargets: MasteryPoolTarget[] = [];
-  const wallByCat: Record<FarmCategory, number> = {
-    "melvorD:Allotment": 0,
-    "melvorD:Herb": 0,
-    "melvorD:Tree": 0,
-  };
-
-  const recomputeCatWall = (cat: FarmCategory): number => {
-    const plots = Math.max(1, catPlots[cat]);
-    let totalPlotHours = 0;
-    for (const c of cropsByCat[cat]) {
-      totalPlotHours += (c.xpNeeded / Math.max(1, c.mxpPerHarvest)) * c.growthHoursPerPlotHarvest;
-    }
-    wallByCat[cat] = totalPlotHours / plots;
-    return wallByCat[cat];
-  };
-
-  recomputeCatWall("melvorD:Allotment");
-  recomputeCatWall("melvorD:Herb");
-  recomputeCatWall("melvorD:Tree");
-
-  const FARM_CATS: FarmCategory[] = ["melvorD:Allotment", "melvorD:Herb", "melvorD:Tree"];
-  // Spend pool iteratively on highest-wall-time-per-pool-XP crops in the current bottleneck category,
-  // debiting pool XP that skipped harvests will no longer generate.
-  const spentByAction = new Map<string, number>();
-  for (let guard = 0; guard < 120 && poolSpendable > 1000; guard += 1) {
-    const bottleneckCat = [...FARM_CATS].sort(
-      (a, b) => wallByCat[b] - wallByCat[a]
-    )[0]!;
-    if (wallByCat[bottleneckCat] <= 0.01) break;
-    const nextCrop = [...cropsByCat[bottleneckCat]]
-      .filter((c) => c.xpNeeded > 0)
-      .sort(
-        (a, b) =>
-          b.growthHoursPerPlotHarvest / Math.max(1, b.mxpPerHarvest) -
-          a.growthHoursPerPlotHarvest / Math.max(1, a.mxpPerHarvest)
-      )[0];
-    if (!nextCrop) break;
-    const poolRatio = nextCrop.poolGenerated / Math.max(1, nextCrop.xpNeeded);
-    const maxAffordableSpend = poolSpendable / (1 + Math.max(0, poolRatio));
-    const spend = Math.min(maxAffordableSpend, nextCrop.xpNeeded);
-    if (spend <= 1) break;
-    const fracSkipped = spend / Math.max(1, nextCrop.xpNeeded);
-    const lostPool = nextCrop.poolGenerated * fracSkipped;
-    nextCrop.xpNeeded -= spend;
-    nextCrop.poolGenerated = Math.max(0, nextCrop.poolGenerated - lostPool);
-    poolSpendable = Math.max(0, poolSpendable - spend - lostPool);
-    spentByAction.set(nextCrop.act.id, (spentByAction.get(nextCrop.act.id) ?? 0) + spend);
-    recomputeCatWall(bottleneckCat);
-  }
-
-  for (const cat of FARM_CATS) {
-    for (const c of cropsByCat[cat]) {
-      const sp = spentByAction.get(c.act.id);
-      if (sp && sp > 0) {
-        const endXp = Math.max(c.act.masteryXp, xpForLevel(c.startLevel)) + sp;
-        const toLvl = Math.min(BASE_GAME_MASTERY_CAP, xpToLevel(endXp));
-        poolTargets.push({
-          actionId: c.act.id,
-          actionName: c.act.name,
-          fromLevel: c.startLevel,
-          toLevel: toLvl,
-          poolXpSpent: sp,
-          reason: "Reduces parallel Farming bottleneck wall time.",
-        });
-      }
-    }
-  }
-  poolTargets.sort((a, b) => b.poolXpSpent - a.poolXpSpent);
-
-  const stepsWithWall: Array<{ step: MasteryActionStep; wallH: number }> = [];
-  const produced = new Map<string, number>();
-  let missingSeedsTotal = 0;
-  let activeSeedGatherHours = 0;
-  for (const cat of FARM_CATS) {
-    const plots = Math.max(1, catPlots[cat]);
-    for (const c of cropsByCat[cat]) {
-      if (c.xpNeeded <= 0) continue;
-      const harvestsLeft = c.xpNeeded / Math.max(1, c.mxpPerHarvest);
-      if (c.act.productId) {
-        produced.set(c.act.productId, (produced.get(c.act.productId) ?? 0) + harvestsLeft * c.harvestQtyPerHarvest);
-      }
-      const wallH = (harvestsLeft * c.growthHoursPerPlotHarvest) / plots;
-      const seedId = c.act.seedItemId ?? c.act.inputs[0]?.itemId;
-      const bankedSeeds = seedId ? (snapshot.items[seedId]?.bankQty ?? 0) : 0;
-      const ratioLeft = c.harvestsNeeded > 0 ? harvestsLeft / c.harvestsNeeded : 1;
-      const seedsNeed = Math.ceil(c.netSeedsNeeded * ratioLeft);
-      if (seedsNeed > bankedSeeds) {
-        const missing = seedsNeed - bankedSeeds;
-        missingSeedsTotal += missing;
-        activeSeedGatherHours += missing * (seedId ? (params.unitHours?.get(seedId) ?? 0.003) : 0.003);
-      }
-
-      stepsWithWall.push({
-        wallH,
-        step: {
-          actionId: c.act.id,
-          actionName: c.act.name,
-          fromLevel: c.startLevel,
-          toLevel: BASE_GAME_MASTERY_CAP,
-          actionsCount: Math.ceil(harvestsLeft),
-          activeHours: Math.min(0.25, wallH * 0.008),
-          gatherHours: 0,
-          usesBankedInputs: bankedSeeds >= seedsNeed,
-          reason: `Runs in ${plots} parallel ${cat.replace("melvorD:", "")} plots (~${Math.round(wallH)}h wall).`,
-        },
-      });
-    }
-  }
-  stepsWithWall.sort((a, b) => b.wallH - a.wallH);
-  const steps = stepsWithWall.map((w) => w.step);
-
-  const totalWallHours = Math.max(
-    wallByCat["melvorD:Allotment"],
-    wallByCat["melvorD:Herb"],
-    wallByCat["melvorD:Tree"]
-  );
-  const totalActiveHours = Math.min(2, totalWallHours * 0.008) + activeSeedGatherHours;
-  const first = steps[0];
-  const spentNames = poolTargets.slice(0, 3).map((p) => p.actionName);
-  const finalPoolPct = Math.min(100, (Math.max(skill.masteryPoolXp, poolFloor) / baseCap) * 100);
-
-  const plan: SkillMasteryPlan = {
-    skillId: skill.id,
-    skillName: skill.name,
-    currentPoolPct: Math.min(100, (skill.masteryPoolXp / baseCap) * 100),
-    targetPoolPct: finalPoolPct,
-    remainingActionsCount: skill.masteryActions.filter((a) => a.masteryLevel < 99).length,
-    totalActiveHours,
-    totalWallHours,
-    totalGatherHours: 0,
-    nextActionSummary: first
-      ? `Farm ${first.actionName} (Lv ${first.fromLevel}→${first.toLevel}) in ${catPlots[inferFarmCategory(skill.masteryActions.find((a) => a.id === first.actionId) ?? { id: first.actionId, name: first.actionName, levelReq: 1, masteryLevel: 1, masteryXp: 0, baseIntervalMs: 7200000, baseXp: 10, productQty: 5, inputs: [] })]} parallel plots`
-      : totalPoolNeeded > 0
-        ? "Spend Farming Mastery Pool XP to 99 remaining crops."
-        : "All base game actions are already at Mastery 99.",
-    poolSummary:
-      totalPoolNeeded === 0
-        ? "Nothing left to spend."
-        : `Allotment (${catPlots["melvorD:Allotment"]}), Herb (${catPlots["melvorD:Herb"]}), & Tree (${catPlots["melvorD:Tree"]}) grow in parallel; ${poolFloorPct > 0 ? `keep pool >${poolFloorPct}% & spend excess` : "spend pool XP immediately"}${spentNames.length > 0 ? ` on ${spentNames.join(", ")}` : ""}.`,
-    whyNote:
-      totalWallHours > 1
-        ? `Bottleneck plot category sets Farming wall time (~${Math.round(wallByCat["melvorD:Tree"])}h Tree, ~${Math.round(wallByCat["melvorD:Allotment"])}h Allotment, ~${Math.round(wallByCat["melvorD:Herb"])}h Herb).`
-        : undefined,
-    supplyWarning:
-      missingSeedsTotal > 50
-        ? `Low on some seeds (~${missingSeedsTotal.toLocaleString()} more needed via Bird Nests / Thieving Farmers).`
-        : undefined,
-    poolTargets,
-    steps,
-  };
-
+  const blocked = poolTargets.length !== remaining.length;
+  const targetPct = blocked || !(cap > 0) ? currentPct : Math.min(100, pool * 100 / cap);
   return {
-    plan,
-    consumed: new Map(),
-    produced,
-    residualActiveHours: totalActiveHours,
-    residualWallHours: totalWallHours,
-    residualGatherHours: 0,
-    finalPoolPct,
-    reachedTarget: true,
+    plan: {
+      skillId: skill.id, skillName: skill.name, totalActiveHours: 0, totalGatherHours: 0, totalWallHours: 0,
+      remainingActionsCount: remaining.length, currentPoolPct: currentPct, targetPoolPct: targetPct,
+      steps: [], poolTargets: blocked ? [] : poolTargets,
+      nextActionSummary: blocked ? "Farming mastery projection unavailable."
+        : poolTargets.length ? `Spend mastery pool XP on ${poolTargets[0]!.actionName}.` : "All base game actions are already at Mastery 99.",
+      poolSummary: blocked ? "Future pool earnings are not established."
+        : poolTargets.length ? "The current pool covers all remaining Farming masteries." : "Nothing left to spend.",
+      ...(blocked ? { supplyWarning: simulateFarmingLeveling(snapshot, skill, params.mods).blocker ??
+        "Further Farming mastery requires verified harvests and funded planting." } : {}),
+    },
+    residualActiveHours: 0, residualGatherHours: 0, residualWallHours: 0,
+    consumed: new Map(), produced: new Map(), finalPoolPct: targetPct, reachedTarget: !blocked,
   };
 }
 
-/** Per-batch wall time, inputs, expected outputs and XP for one crop across the available plots. */
 export interface FarmingCropBatch {
-  plots: number;
-  growthHours: number;
-  baseGrowthHours: number;
-  harvestQty: number;
-  xpPerHarvest: number;
-  actionMxpPerHarvest: number;
-  poolMxpPerHarvest: number;
-  seedItemId?: string;
-  seedCostQty: number;
-  netSeedsPerHarvest: number;
+  plots: number; growthHours: number; baseGrowthHours: number; harvestQty: number;
+  xpPerHarvest: number; plantingXp: number; actionMxpPerHarvest: number; poolMxpPerHarvest: number;
+  seedItemId?: string; seedCostQty: number; netSeedsPerHarvest: number;
+  blocker: string;
 }
 
-/** Current harvest outputs, XP, seed need and elapsed growth time for one crop across available plots. */
+/** Describe a new crop only on plots captured empty, without assuming compost or seed returns. */
 export function currentFarmingCropBatch(
-  snapshot: CompletionSnapshot,
-  skill: SkillSnapshot,
-  act: MasteryActionSnapshot,
-  mods: SimModifiers,
-  dailyUptimeHours = 24
+  snapshot: CompletionSnapshot, skill: SkillSnapshot, act: MasteryActionSnapshot,
+  mods: SimModifiers, dailyUptimeHours = 24,
 ): FarmingCropBatch | undefined {
-  const cat = inferFarmCategory(act);
-  const plots = plotsAvailableForCategory(snapshot, cat, skill.level);
-  if (!(plots > 0)) return undefined;
-  const metrics = harvestMetricsForCrop({
-    snapshot,
-    skill,
-    act,
-    cat,
-    mods,
-    masteryLevel: act.masteryLevel,
-    poolXp: skill.masteryPoolXp,
-    dailyUptimeHours,
-  });
-  const catMeta = snapshot.farmingCatalog?.categories?.[cat];
-  const returnSeeds = catMeta?.returnSeeds ?? cat !== "melvorD:Tree";
-  const seedCostQty = Math.max(1, act.seedCostQty ?? act.inputs[0]?.quantity ?? 1);
+  const cat = act.category;
+  const empty = snapshot.farmingEmptyPlotsByCategory;
+  const plots = cat === "melvorD:Allotment" ? empty?.allotment : cat === "melvorD:Herb" ? empty?.herb :
+    cat === "melvorD:Tree" ? empty?.tree : undefined;
+  if (!plots || act.levelReq > skill.level || !(act.growthMs ?? act.baseIntervalMs)) return undefined;
   const seedItemId = act.seedItemId ?? act.inputs[0]?.itemId;
-  const netSeedsPerHarvest = expectedNetSeedsPerHarvest(seedCostQty, act.masteryLevel, returnSeeds);
+  if (!seedItemId) return undefined;
+  const seedCostQty = act.seedCostQty ?? act.inputs[0]?.quantity ?? (cat === "melvorD:Allotment" ? 3 : cat === "melvorD:Herb" ? 2 : 1);
+  const pct = skill.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct[FARMING] ?? 0) -
+    (act.masteryLevel === 99 ? 10 : 0);
+  const flat = skill.flatIntervalModMs + (mods.skillFlatIntervalMs[FARMING] ?? 0);
+  const growthMs = Math.max(60_000, modifyInterval(act.growthMs ?? act.baseIntervalMs, pct, flat, snapshot.globalModifiers.halveSkillInterval));
+  const baseGrowthHours = growthMs / 3_600_000;
+  const gap = 24 - Math.max(1, Math.min(24, dailyUptimeHours));
+  const growthHours = baseGrowthHours + Math.min(baseGrowthHours, gap * gap / 48);
+  const survival = act.masteryLevel >= 50 ||
+    (skill.baseMasteryPoolCap > 0 && skill.masteryPoolXp >= skill.baseMasteryPoolCap * 0.25) ||
+    (snapshot.globalModifiers.farmingCropsCannotDiePct ?? 0) > 0 ? 1 : 0.5;
+  const quantity = harvestQuantity(act.masteryLevel, skill.primaryQtyPct + mods.farmingYieldBonusPct,
+    cat === "melvorD:Tree" ? 30 : 2);
+  const doubling = effectiveDoublingMultiplier(skill.doublingPct + mods.globalDoublingPct + (mods.skillDoublingBonusPct[FARMING] ?? 0));
+  const harvestQty = Math.max(0, quantity * doubling * survival);
+  const xpPct = skill.xpModPct + mods.globalSkillXpPct + mods.nonCombatSkillXpPct + (mods.skillXpBonusPct[FARMING] ?? 0);
+  const plantingXp = cat === "melvorD:Tree" ? 0 : modifyXp(act.baseXp, xpPct, snapshot.globalModifiers.halveSkillXp);
+  const harvestXp = modifyXp(act.baseXp * (cat === "melvorD:Tree" ? survival : harvestQty), xpPct, snapshot.globalModifiers.halveSkillXp);
+  // Harvest mastery sees planting XP, but not the harvest's own skill XP.
+  const level = plantingXp > 0 && skill.level < BASE_GAME_SKILL_CAP
+    ? Math.max(skill.level, xpToLevel(skill.xp + plantingXp)) : skill.level;
+  const counts = masteryFormulaCounts(skill);
+  const unlockedActions = level === skill.level ? counts.unlockedActions : unlockedMasteryActions(skill, level);
+  // Mastery scales linearly with the actual payout; the pool cap does not.
+  // Price an undoubled surviving crop, then cap each outcome separately.
+  const mxp = masteryXpPerAction({
+    unlockedActions, totalCurrentMasteryLevels: counts.totalCurrentLevels,
+    trueMaxMasteryLevels: counts.trueTotalActions * BASE_GAME_MASTERY_CAP, trueTotalActions: counts.trueTotalActions,
+    actionMasteryLevel: act.masteryLevel, modifiedIntervalMs: growthMs / 1000 * quantity /
+      (snapshot.farmingCatalog?.categories?.[cat!]?.masteryXPDivider ?? (cat === "melvorD:Tree" ? 10 : 3)),
+    masteryXpModPct: skill.masteryXpModPct + mods.globalMasteryXpPct + (mods.skillMasteryBonusPct[FARMING] ?? 0),
+    skillLevel: level, halveMasteryXp: snapshot.globalModifiers.halveMasteryXp,
+  });
+  const room = Math.max(0, skill.effectiveMasteryPoolCap - skill.masteryPoolXp);
+  const poolMxpPerHarvest = survival * ((2 - doubling) * Math.min(room, mxp.poolMasteryXp) +
+    (doubling - 1) * Math.min(room, 2 * mxp.poolMasteryXp));
+  return { plots, growthHours, baseGrowthHours, harvestQty, plantingXp, xpPerHarvest: plantingXp + harvestXp,
+    actionMxpPerHarvest: mxp.actionMasteryXp * doubling * survival, poolMxpPerHarvest,
+    seedItemId, seedCostQty, netSeedsPerHarvest: seedCostQty, blocker: FARMING_PROJECTION_BLOCKER };
+}
+
+/** Live current-rate multiplier; it does not predict future population or repairs. */
+export function townshipXpMultiplier(snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers): number {
+  const pct = skill.xpModPct + mods.globalSkillXpPct + mods.nonCombatSkillXpPct + (mods.skillXpBonusPct[TOWNSHIP] ?? 0);
+  return Math.max(0, 1 + pct / 100) * (snapshot.globalModifiers.halveSkillXp ? 0.5 : 1);
+}
+
+/** The current reading is descriptive, not evidence of a future tick's payout. */
+export function currentTownshipTick(snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers):
+  { xp?: number; gp?: number; activityHours: number; blocker: string } {
   return {
-    plots,
-    growthHours: metrics.growthHours,
-    baseGrowthHours: metrics.baseGrowthHours,
-    harvestQty: metrics.harvestQty,
-    xpPerHarvest: metrics.xpPerHarvest,
-    actionMxpPerHarvest: metrics.actionMxpPerHarvest,
-    poolMxpPerHarvest: metrics.poolMxpPerHarvest,
-    ...(seedItemId ? { seedItemId } : {}),
-    seedCostQty,
-    netSeedsPerHarvest,
+    ...(snapshot.townshipPopulation !== undefined ? { xp: Math.max(0, snapshot.townshipPopulation) * townshipXpMultiplier(snapshot, skill, mods) } : {}),
+    ...(snapshot.townshipGpPerHour !== undefined ? { gp: Math.max(0, snapshot.townshipGpPerHour) } : {}),
+    activityHours: 0.0005, blocker: nextPassiveEvent(snapshot, skill, mods) ? TOWNSHIP_PROJECTION_BLOCKER : TOWNSHIP_CURRENT_BLOCKER,
   };
 }
 
-/** Shared Township XP multiplier from live skill, Education, health and halving modifiers. */
-export function townshipXpMultiplier(
-  snapshot: CompletionSnapshot,
-  skill: SkillSnapshot,
-  mods: SimModifiers
-): number {
-  const eduScale = 1 + Math.max(0, snapshot.townshipCatalog?.educationPct ?? 0) / 100;
-  const healthScale = Math.max(0.25, Math.min(1, (snapshot.townshipCatalog?.healthPct ?? 100) / 100));
-  const rawXpPct =
-    skill.xpModPct +
-    mods.globalSkillXpPct +
-    mods.nonCombatSkillXpPct +
-    (mods.skillXpBonusPct[TOWNSHIP_ID] ?? 0);
-  return (
-    Math.max(0.25, 1 + rawXpPct / 100) *
-    (snapshot.globalModifiers.halveSkillXp ? 0.5 : 1) *
-    eduScale *
-    healthScale
-  );
-}
-
-/** Current hourly Township tick XP, tax GP and passive attention. */
-export function currentTownshipTick(
-  snapshot: CompletionSnapshot,
-  skill: SkillSnapshot,
-  mods: SimModifiers
-): { xp: number; gp: number; activityHours: number } {
-  const population = Math.max(
-    400,
-    snapshot.townshipPopulation ??
-      (skill.level >= 90 ? 22_000 : Math.max(800, skill.level * 240))
-  );
-  return {
-    xp: population * townshipXpMultiplier(snapshot, skill, mods),
-    gp: Math.max(0, snapshot.townshipGpPerHour ?? 0),
-    activityHours: 0.0005,
-  };
-}
-
-/**
- * Township progression using live population, Education, Happiness, Health, and Skill XP modifiers.
- */
 export function simulateTownshipProgression(
-  snapshot: CompletionSnapshot,
-  skill: SkillSnapshot,
-  mods: SimModifiers,
-  targetLevel: number = BASE_GAME_SKILL_CAP
-): { activeHours: number; wallHours: number } {
-  const goal = Math.min(BASE_GAME_SKILL_CAP, Math.max(1, targetLevel));
-  if (skill.level >= goal) return { activeHours: 0, wallHours: 0 };
-
-  const currentPop = Math.max(
-    400,
-    snapshot.townshipPopulation ??
-      (skill.level >= 90 ? 22_000 : Math.max(800, skill.level * 240))
-  );
-  const xpMult = townshipXpMultiplier(snapshot, skill, mods);
-  const housing = snapshot.townshipCatalog?.housingBuildings;
-  const brackets = [1, 20, 40, 60, 80, 99];
-  let cursorXp = skill.xp;
-  const endXp = xpForLevel(goal);
-  let ticksNeeded = 0;
-  for (let i = 0; i < brackets.length - 1; i += 1) {
-    const segEnd = Math.min(endXp, xpForLevel(brackets[i + 1]!));
-    if (cursorXp >= segEnd) continue;
-    const segXp = segEnd - cursorXp;
-    const midLvl = Math.max(skill.level, Math.floor((brackets[i]! + brackets[i + 1]!) / 2));
-    let bracketPop: number;
-    if (housing && housing.length > 0) {
-      const unlockedTier =
-        midLvl >= 90 ? 7 : midLvl >= 75 ? 6 : midLvl >= 60 ? 5 : midLvl >= 45 ? 4 : midLvl >= 30 ? 3 : midLvl >= 15 ? 2 : 1;
-      const cap = housing
-        .filter((b) => b.tier <= unlockedTier)
-        .reduce((s, b) => s + b.popPerBuilding * b.maxUpgrades * b.biomeCount, 0);
-      bracketPop = Math.max(currentPop, Math.round(cap * 0.55));
-    } else {
-      bracketPop =
-        skill.level >= 95
-          ? currentPop
-          : Math.max(currentPop, Math.min(24_000, currentPop + (midLvl - skill.level) * 280));
-    }
-    ticksNeeded += segXp / Math.max(400, bracketPop * xpMult);
-    cursorXp = segEnd;
-  }
-  return {
-    activeHours: Math.min(0.5, ticksNeeded * 0.0005),
-    wallHours: (ticksNeeded * TOWNSHIP_PASSIVE_TICK_SECONDS) / 3600,
-  };
+  snapshot: CompletionSnapshot, skill: SkillSnapshot, mods: SimModifiers, targetLevel: number = BASE_GAME_SKILL_CAP,
+): PassiveProjection {
+  const target = Math.min(BASE_GAME_SKILL_CAP, Math.max(1, targetLevel));
+  if (skill.level >= target) return { activeHours: 0, wallHours: 0 };
+  const event = nextPassiveEvent(snapshot, skill, mods);
+  if (event?.kind === "township" && event.xp !== undefined && skill.xp + event.xp > xpForLevel(target))
+    return { activeHours: 0, wallHours: event.wallHours };
+  return { blocker: event ? `${event.instruction} ${TOWNSHIP_PROJECTION_BLOCKER}` : TOWNSHIP_CURRENT_BLOCKER };
 }

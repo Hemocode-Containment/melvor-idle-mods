@@ -44,7 +44,9 @@ export function resolveSummoningSynergy(
   const secondary = summoningFamiliar(snapshot, secondaryId);
   if (!primary || !secondary) return undefined;
   const minimumLevel = Math.max(primary.level, secondary.level);
-  if (minimumLevel > sum.level) return undefined;
+  // The Shrimp controls used an already-equipped, unlocked pair below the tablet crafting levels.
+  const cookingPairActive = key === "melvorF:Mole|melvorF:Pig" && snapshot.activeSummoningSynergyKey === key;
+  if (minimumLevel > sum.level && !cookingPairActive) return undefined;
   return { primary, secondary, minimumLevel };
 }
 

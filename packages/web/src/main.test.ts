@@ -33,7 +33,6 @@ function makeMockPlan(overrides: Partial<CompletionEstimatePlan> = {}): Completi
     totalExpectedHours: 420.5,
     totalActiveHours: 380.2,
     totalConcurrentWallHours: 110.0,
-    rngRange: { expectedHours: 420.5, p50Hours: 410, p90Hours: 470 },
     categories: [
       { key: "skills", label: "Skills (Lv 99)", current: 1800, maximum: 2376, remainingActiveHours: 40, remainingWallHours: 20 },
       { key: "mastery", label: "Mastery (All 99)", current: 20000, maximum: 54945, remainingActiveHours: 250, remainingWallHours: 0 },
@@ -81,7 +80,7 @@ function makeMockBankAdvice(): BankSlotRecommendation {
       slotsToFreeFor80Percent: 2,
       note: "Estimated",
     },
-    nextShopSlot: { available: false, costGp: 0, atHardcoreCap: true },
+    nextShopSlot: { available: false, atHardcoreCap: true },
     tokenSources: [
       {
         id: "melvorF:PillarofGenerosity",
@@ -175,7 +174,9 @@ function emitMockPlan(
   {
     skills = [],
     phases = type === "baseline" ? BASELINE_PHASES : COMPLETE_PHASES,
-  }: Partial<Pick<OverviewResult, "skills" | "phases">> = {}
+    hasExpansionsActive = false,
+    unavailableDetours,
+  }: Partial<Pick<OverviewResult, "skills" | "phases">> & { hasExpansionsActive?: boolean; unavailableDetours?: string[] } = {}
 ): void {
   entry.emit({
     type,
@@ -190,7 +191,8 @@ function emitMockPlan(
       gamemodeId: "melvorD:Standard",
       gamemodeName: "Standard Mode",
       isHardcore: false,
-      hasExpansionsActive: false,
+      hasExpansionsActive,
+      unavailableDetours,
       passiveSlotUnlocked: false,
     },
     bankAdvice: makeMockBankAdvice(),
@@ -373,7 +375,7 @@ function emitMockAnalysis(
   op: number,
   status: "running" | "paused" | "complete",
   result?: AnalysisResult,
-  pausedBy?: "cancel" | "time"
+  pausedBy?: "cancel"
 ): void {
   entry.emit({ type: "analysis", id: entry.posted[0]!.id, op, goal, status, result, pausedBy });
 }
@@ -397,7 +399,7 @@ describe("Web App UI (mountApp)", () => {
       expect(worker.terminated).toBe(false);
       vi.advanceTimersByTime(1);
       expect(worker.terminated).toBe(true);
-      expect(root.textContent).toContain("Time limit reached before the estimate was ready.");
+      expect(root.textContent).toContain("simulation worker stopped responding before the estimate was ready.");
       expect(root.querySelector<HTMLButtonElement>("#run")!.disabled).toBe(false);
     } finally {
       vi.useRealTimers();
@@ -420,7 +422,7 @@ describe("Web App UI (mountApp)", () => {
       vi.advanceTimersByTime(60_000);
       expect(worker.terminated).toBe(true);
       expect(root.textContent).toContain("68.4%");
-      expect(root.querySelector("#status")!.textContent).toContain("Time limit reached");
+      expect(root.querySelector("#status")!.textContent).toContain("simulation worker stopped responding");
       expect(root.textContent).not.toContain("Evaluating roadmap…");
       expectNoDashboardActivity(root);
       expect(root.querySelector<HTMLButtonElement>("#run")!.disabled).toBe(false);
@@ -448,7 +450,7 @@ describe("Web App UI (mountApp)", () => {
       deliverLate({ data: { type: "stage", id, message: "late" } } as MessageEvent<WorkerResponse>);
       expect(worker.terminated).toBe(true);
       expect(root.textContent).toContain("71.5%");
-      expect(root.querySelector("#status")!.textContent).toContain("Time limit reached");
+      expect(root.querySelector("#status")!.textContent).toContain("simulation worker stopped responding");
       expect(root.querySelector<HTMLButtonElement>("#run")!.disabled).toBe(false);
       deliverLate({ data: { type: "stage", id, message: "stale" } } as MessageEvent<WorkerResponse>);
       expect(root.querySelector("#status")!.textContent).not.toContain("stale");
@@ -466,6 +468,381 @@ describe("Web App UI (mountApp)", () => {
     expect(root.textContent).toContain("Failed during roadmap");
     expect(root.textContent).toContain("45.2%");
     expect(root.querySelector<HTMLButtonElement>("#run")!.disabled).toBe(false);
+  });
+
+  it("keeps base-only scope visible outside Save & settings for an expansion-enabled save", () => {
+    const root = document.getElementById("root")!;
+    const workers = mountWithMockWorker(root);
+    const status = root.querySelector("#status")!;
+    const controls = root.querySelector<HTMLDetailsElement>(".controls-panel")!;
+    const notice = status.previousElementSibling!;
+    const expansions = ["Throne of the Herald", "Atlas of Discovery", "Into the Abyss"];
+    expect(controls.open).toBe(true);
+    expect(notice.previousElementSibling).toBe(root.querySelector(".privacy-note"));
+    expect(notice.closest("header")).toBe(root.querySelector("header"));
+    expect(controls.contains(notice)).toBe(false);
+    expect(notice.closest("details")).toBeNull();
+
+    const assertNotice = () => {
+      expect(notice.textContent).toContain("Only Base Game goals count toward completion.");
+      expect(notice.textContent).toContain("Eligible expansion bonuses can help.");
+      expect([...notice.querySelectorAll("button")].map((button) => ({
+        label: button.textContent,
+        type: button.type,
+        disabled: button.disabled,
+        pressed: button.getAttribute("aria-pressed"),
+      }))).toEqual(expansions.map((label) => ({ label, type: "button", disabled: true, pressed: null })));
+    };
+    assertNotice();
+
+    root.querySelector<HTMLTextAreaElement>("#save-text")!.value = "FAKE_EXPANSION_SAVE";
+    root.querySelector<HTMLButtonElement>("#run")!.click();
+    emitMockPlan(workers[0]!, makeMockPlan(), "complete", { hasExpansionsActive: true });
+    expect(status.textContent).toBe("Overview ready");
+    expect(controls.open).toBe(false);
+    expect(status.previousElementSibling).toBe(notice);
+    assertNotice();
+  });
+
+  it("disconnects table observers on filter changes and when a new estimate replaces cached tabs", () => {
+    const originalRO = globalThis.ResizeObserver;
+    const instances: Array<{ disconnected: boolean }> = [];
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private record = { disconnected: false };
+      constructor(_cb: ResizeObserverCallback) { instances.push(this.record); }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void { this.record.disconnected = true; }
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const root = document.getElementById("root")!;
+      const workers = mountWithMockWorker(root);
+      root.querySelector<HTMLTextAreaElement>("#save-text")!.value = "FAKE_SAVE_STRING";
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      emitMockPlan(workers[0]!, makeMockPlan());
+
+      root.querySelector<HTMLButtonElement>("#tab-items")!.click();
+      const count = instances.length;
+      const input = root.querySelector<HTMLInputElement>("#panel-items .table-filter")!;
+      input.value = "Dragon Shield";
+      input.dispatchEvent(new Event("input"));
+      expect(instances.length).toBe(count + 1);
+      expect(instances[count - 1]!.disconnected).toBe(true);
+
+      root.querySelector<HTMLButtonElement>("#tab-monsters")!.click();
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      expect(instances.length).toBeGreaterThan(0);
+      expect(instances.every((instance) => instance.disconnected)).toBe(true);
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+    }
+  });
+
+  it("disconnects cached pet-table observers even when all pets become unlocked", () => {
+    const originalRO = globalThis.ResizeObserver;
+    const instances: Array<{ disconnected: boolean }> = [];
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private record = { disconnected: false };
+      constructor(_cb: ResizeObserverCallback) { instances.push(this.record); }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void { this.record.disconnected = true; }
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const root = document.getElementById("root")!;
+      const worker = startMockRun(root, "SAVE");
+      const plan = makeMockPlan({ petRows: [{
+        petId: "cat", petName: "Cat", sourceKind: "dungeon", expectedHours: 1,
+        wallHours: 0,
+      }] });
+      emitMockPlan(worker, plan, "baseline");
+      root.querySelector<HTMLButtonElement>("#tab-pets")!.click();
+      const petObserver = instances[instances.length - 1]!;
+      const categories = plan.categories.map((category) =>
+        category.key === "pets" ? { ...category, current: category.maximum } : category
+      );
+      emitMockPlan(worker, makeMockPlan({ ...plan, categories }), "complete");
+      expect(root.querySelector("#panel-pets")!.textContent).toContain("All base-game pets unlocked.");
+      expect(petObserver.disconnected).toBe(false);
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      expect(petObserver.disconnected).toBe(true);
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+    }
+  });
+
+  it("updates blocked and available Cape results without losing the item reader's place", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    const id = worker.posted[0]!.id;
+    const blocker = "Item melvorD:Burnt_Cave_Fish needs verification.";
+    const base = makeMockPlan({
+      categories: makeMockPlan().categories.map((category) =>
+        category.key === "items" ? { ...category, remainingActiveHours: undefined, remainingWallHours: undefined, notes: blocker } : category
+      ),
+      blockers: [blocker],
+      nextStretch: {
+        action: "Cut oak logs", quantity: 25, upfrontGp: 1_500,
+        setup: ["Equip axe"], inputs: ["Axe charges"], stop: "Switch at 25 logs",
+      },
+    });
+    emitMockPlan(worker, base, "baseline", { phases: COMPLETE_PHASES });
+    const summary = () => root.querySelector<HTMLElement>(".summary-panel")!;
+    const text = () => summary().textContent!;
+    expect(text()).toContain("45.2%");
+    expect(text()).toContain("Cape time unavailable.");
+    expect(text().split("Item Burnt Cave Fish needs verification.")).toHaveLength(2);
+    expect(text()).not.toContain("melvorD:");
+    expect(text()).toContain("25 × Cut oak logs");
+    expect(text()).toContain("1,500 GP");
+    expect(text()).toContain("Equip axe");
+    expect(text()).toContain("Axe charges");
+    expect(text()).toContain("Switch at 25 logs");
+    expect(text()).not.toContain("420.5");
+    expect(text()).not.toContain("380.2");
+    expect(summary().querySelectorAll(".grid .card")).toHaveLength(4);
+    expect(root.querySelector("#panel-roadmap")!.textContent).toContain("cannot be ranked");
+    expect(root.querySelector("#panel-roadmap")!.textContent).not.toContain("No beneficial unlocks");
+
+    root.querySelector<HTMLButtonElement>("#tab-items")!.click();
+    const panel = root.querySelector<HTMLElement>("#panel-items")!;
+    let filter = panel.querySelector<HTMLInputElement>("input[type=search]")!;
+    filter.value = "Rare Dragon";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    filter.focus();
+    filter.setSelectionRange(2, 6, "backward");
+    let table = panel.querySelector<HTMLElement>(".table-wrap")!;
+    table.scrollLeft = 31;
+    table.scrollTop = 17;
+    window.scrollTo(0, 42);
+    expect(panel.querySelector("thead")!.textContent).not.toContain("hours");
+
+    const checkpoint = (plan: CompletionEstimatePlan) => worker.emit({
+      type: "overview", id, result: { plan, skills: [], phases: COMPLETE_PHASES },
+    });
+    const available = makeMockPlan({ totalExpectedHours: 0, totalActiveHours: 0, totalConcurrentWallHours: 0 });
+    checkpoint(available);
+    expect(text()).toContain("Average time to Cape0 h");
+    expect(text()).toContain("Average active time0 h");
+    expect(text()).toContain("Average concurrent time0 h");
+    expect(text()).not.toContain(blocker);
+    expect(text()).not.toContain("Cut oak logs");
+    expect(panel.querySelector("thead")!.textContent).toContain("Avg. hours");
+    expect(root.querySelector("#tab-items")!.getAttribute("aria-selected")).toBe("true");
+    filter = panel.querySelector<HTMLInputElement>("input[type=search]")!;
+    table = panel.querySelector<HTMLElement>(".table-wrap")!;
+    expect(document.activeElement).toBe(filter);
+    expect([filter.value, filter.selectionStart, filter.selectionEnd, filter.selectionDirection])
+      .toEqual(["Rare Dragon", 2, 6, "backward"]);
+    expect([table.scrollLeft, table.scrollTop, window.scrollY]).toEqual([31, 17, 42]);
+
+    checkpoint(base);
+    expect(text()).toContain("Item Burnt Cave Fish needs verification.");
+    expect(text()).not.toContain("Average time to Cape");
+    expect(panel.querySelector("thead")!.textContent).not.toContain("hours");
+    expect(panel.querySelector<HTMLInputElement>("input[type=search]")!.value).toBe("Rare Dragon");
+    expect(document.activeElement).toBe(panel.querySelector("input[type=search]"));
+    expect(root.querySelector("#tab-items")!.getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("renders conditional Raw Cave Fish discovery independently of Cape totals and preserves the item filter", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "CAVE_FISH_SAVE");
+    const discovery = {
+      routes: [
+        {
+          id: "net" as const,
+          label: "Fishing Net · Trench of Despair",
+          expectedSeconds: 143,
+          perAttemptSuccess: 0.025,
+          conditions: ["Bank has room for the side catch", "Stable 3.575 s mean cast time"],
+        },
+        {
+          id: "fisherman" as const,
+          label: "Pickpocket Fisherman",
+          expectedSeconds: 2_960,
+          perAttemptSuccess: 0.0338,
+          attemptCap: 450,
+          worstCaseFoodPerFail: 2,
+          foodItemId: "melvorD:Strawberry_Cake_Perfect",
+          foodItemName: "Perfect Strawberry Cake",
+          foodSource: "equipped" as const,
+          budgetedFoodQty: 900,
+          fallbackProbability: 0.000001,
+          conditions: ["Thieving level 54", "Food budget covers failed stuns"],
+        },
+      ],
+      blockers: ["Import-time travel and restocking are not priced."],
+    };
+    const pendingFields = {
+      capePending: true,
+      totalExpectedHours: undefined,
+      totalActiveHours: undefined,
+      totalConcurrentWallHours: undefined,
+      blockers: ["Cape timing is still pending."],
+    };
+    const pending = {
+      ...makeMockPlan(pendingFields),
+      caveFishDiscovery: discovery,
+    } as CompletionEstimatePlan;
+    emitMockPlan(worker, pending, "baseline", { phases: COMPLETE_PHASES });
+
+    root.querySelector<HTMLButtonElement>("#tab-items")!.click();
+    const panel = root.querySelector<HTMLElement>("#panel-items")!;
+    const section = panel.querySelector<HTMLElement>("[data-cave-fish-discovery]");
+    expect(section).not.toBeNull();
+    expect(section!.textContent).toContain("Raw Cave Fish first discovery");
+    expect(section!.textContent).toContain("Fishing Net · Trench of Despair");
+    expect(section!.textContent).toContain("Pickpocket Fisherman");
+    expect(section!.textContent).toContain("143 s");
+    expect(section!.textContent).toContain("Average active time:");
+    expect(section!.textContent).toContain("Safe food cap: 450 attempts (900 × Perfect Strawberry Cake equipped, up to 2 per failure; 0.0001% fallback chance).");
+    expect(section!.textContent).not.toContain("percentile");
+    expect(section!.textContent).not.toContain("median");
+    expect(section!.textContent).toContain("2.5%");
+    expect(section!.textContent).toContain("Bank has room for the side catch");
+    expect(section!.textContent).toContain("Import-time travel and restocking are not priced.");
+    expect(section!.textContent).toContain("Includes stun time and any dynamic food-budget Fishing fallback");
+    expect(section!.textContent).toContain("excludes setup, restocking, and bank/check-in time");
+    expect([...section!.querySelectorAll<HTMLElement>("[data-cave-fish-route]")]
+      .map((node) => node.dataset.caveFishRoute)).toEqual(["net", "fisherman"]);
+
+    const filter = panel.querySelector<HTMLInputElement>("input[type=search]")!;
+    filter.value = "Rare Dragon";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    filter.focus();
+    expect(document.activeElement).toBe(filter);
+
+    const updated = {
+      ...pending,
+      caveFishDiscovery: {
+        ...discovery,
+        routes: [discovery.routes[0]!],
+        blockers: [],
+      },
+    } as CompletionEstimatePlan;
+    worker.emit({
+      type: "overview", id: worker.posted[0]!.id,
+      result: { plan: updated, skills: [], phases: COMPLETE_PHASES },
+    });
+    const updatedSection = panel.querySelector<HTMLElement>("[data-cave-fish-discovery]");
+    expect(updatedSection).not.toBeNull();
+    expect(updatedSection!.textContent).toContain("Fishing Net · Trench of Despair");
+    expect(updatedSection!.textContent).not.toContain("Pickpocket Fisherman");
+    expect(updatedSection!.textContent).not.toContain("Import-time travel");
+    expect(panel.querySelector<HTMLInputElement>("input[type=search]")).toBe(filter);
+    expect(document.activeElement).toBe(filter);
+    expect(filter.value).toBe("Rare Dragon");
+    expect(panel.querySelectorAll("tbody tr")).toHaveLength(1);
+
+    const without = makeMockPlan(pendingFields) as CompletionEstimatePlan;
+    worker.emit({
+      type: "overview", id: worker.posted[0]!.id,
+      result: { plan: without, skills: [], phases: COMPLETE_PHASES },
+    });
+    expect(panel.querySelector("[data-cave-fish-discovery]")).toBeNull();
+    expect(panel.querySelector<HTMLInputElement>("input[type=search]")).toBe(filter);
+    expect(document.activeElement).toBe(filter);
+    expect(filter.value).toBe("Rare Dragon");
+  });
+
+  it("shows combat timing as unavailable on the initial plan", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    const reason = "Combat XP awards are unverified.";
+    const plan = makeMockPlan({
+      combatSummary: { ownedLoadouts: [], milestoneLoadouts: [], slayerCoinsPerHour: 72 },
+      combatXpDetail: {
+        blockers: [reason], bySkillHours: {}, remainingXpBySkill: { "melvorD:Attack": 0.4 }, xpSegments: [],
+      },
+    });
+    emitMockPlan(worker, plan, "baseline", { phases: COMPLETE_PHASES });
+    root.querySelector<HTMLButtonElement>("#tab-combat")!.click();
+    const combat = root.querySelector<HTMLElement>("#panel-combat")!;
+    expect(combat.textContent).toContain("Combat time unavailable.");
+    expect(combat.textContent).toContain(reason);
+    expect(combat.textContent).toContain("Attack0.4");
+    expect(combat.textContent).toContain("Slayer coins / h72");
+    expect(combat.textContent).not.toContain("Average combat skill time");
+    expect(combat.textContent).not.toContain("Average upkeep time");
+  });
+
+  it("refreshes cached combat details without exposing unverified durations", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    const plan = makeMockPlan({
+      combatXpDetail: {
+        bySkillHours: { "melvorD:Attack": 123.45 },
+        remainingXpBySkill: { "melvorD:Attack": 456 },
+        xpSegments: [],
+      },
+    });
+    emitMockPlan(worker, plan, "baseline", { phases: COMPLETE_PHASES });
+    root.querySelector<HTMLButtonElement>("#tab-combat")!.click();
+    const combat = root.querySelector<HTMLElement>("#panel-combat")!;
+    expect(combat.textContent).toContain("123.45");
+    expect(combat.textContent).toContain("Avg. hours");
+    const blocked = { ...plan, blockers: ["Combat safety is unverified."], capePending: true };
+    worker.emit({ type: "overview", id: worker.posted[0]!.id,
+      result: { plan: blocked, skills: [], phases: COMPLETE_PHASES } });
+    expect(root.querySelector(".summary-panel")!.textContent).toContain("Combat safety is unverified.");
+    expect(root.querySelector(".summary-panel")!.textContent).toContain("Cape time unavailable");
+    expect(root.querySelector(".summary-panel")!.textContent).not.toContain("Cape time pending");
+    expect(combat.textContent).not.toContain("123.45");
+    expect(combat.textContent).not.toContain("Avg. hours");
+    expect(combat.textContent).toContain("456");
+    expect(root.querySelector("#tab-combat")!.getAttribute("aria-selected")).toBe("true");
+
+    const reason = "Combat XP timing needs a verified sequence of hits.";
+    const untimed = {
+      ...plan,
+      combatSummary: { ownedLoadouts: [], milestoneLoadouts: [], slayerCoinsPerHour: 72 },
+      combatXpDetail: {
+        blockers: [reason], bySkillHours: {}, remainingXpBySkill: { "melvorD:Attack": 0.4 }, xpSegments: [],
+      },
+    };
+    worker.emit({ type: "overview", id: worker.posted[0]!.id,
+      result: { plan: untimed, skills: [], phases: COMPLETE_PHASES } });
+    expect(combat.textContent).toContain("Combat time unavailable.");
+    expect(combat.textContent).toContain(reason);
+    expect(combat.textContent).toContain("Slayer coins / h72");
+    expect(combat.textContent).toContain("Attack0.4");
+    expect(combat.textContent).not.toContain("Average combat skill time");
+    expect(combat.textContent).not.toContain("Average upkeep time");
+    expect(combat.textContent).not.toContain("Avg. hours");
+    worker.emit({ type: "overview", id: worker.posted[0]!.id,
+      result: { plan, skills: [], phases: COMPLETE_PHASES } });
+    expect(combat.textContent).toContain("123.45");
+    expect(combat.textContent).not.toContain(reason);
+  });
+
+  it("distinguishes pending Cape work from blockers and does not claim incomplete roadmap results are negative", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    const pending = makeMockPlan({ capePending: true, totalExpectedHours: undefined, totalActiveHours: undefined, totalConcurrentWallHours: undefined });
+    const excluded = "Ancient Market: the cost of replacing maps is unknown.";
+    emitMockPlan(worker, pending, "baseline", { phases: COMPLETE_PHASES, hasExpansionsActive: true, unavailableDetours: [excluded] });
+    const details = root.querySelector<HTMLDetailsElement>("#panel-roadmap details")!;
+    expect(details.textContent).toContain(excluded);
+    details.open = true;
+    expect(root.querySelector(".summary-panel")!.textContent).toContain("Cape time pending");
+    expect(root.querySelector(".summary-panel")!.textContent).not.toContain("Cape time unavailable");
+    expect(root.querySelector(".summary-panel")!.textContent).not.toContain("Average time to Cape");
+    expect(root.querySelector("#panel-roadmap")!.textContent).toContain("waiting for a complete Cape route");
+
+    worker.emit({
+      type: "overview", id: worker.posted[0]!.id,
+      result: { plan: makeMockPlan(), skills: [], phases: { ...COMPLETE_PHASES, roadmap: "partial" } },
+    });
+    const roadmap = root.querySelector("#panel-roadmap")!;
+    expect(roadmap.querySelector("details")?.open).toBe(true);
+    expect(root.querySelector(".summary-panel")!.textContent).toContain("Average time to Cape");
+    expect(root.querySelector(".summary-panel")!.textContent).not.toContain(excluded);
+    expect(roadmap.textContent).toContain("Search incomplete: roadmap.");
+    expect(roadmap.textContent).not.toContain("No beneficial unlocks");
+    expect(roadmap.textContent).not.toContain("Not evaluated within the minute.");
   });
 
   it("renders pinned 5-category summary, unsupported-mode banner, working tabs, and unclipped item search", () => {
@@ -545,13 +922,10 @@ describe("Web App UI (mountApp)", () => {
             setup: ["Equip Gem Gloves (500,000 GP per 2,000 charges)"],
           },
           townHallAdvice: {
-            status: "save",
+            status: "locked",
             builtHalls: 0,
             maxHalls: 8,
-            hallCostGp: 100_000_000,
-            gpPerHourPerHall: 60_000,
-            paybackHours: 1666.7,
-            earningHours: 330,
+            reason: "Township level 1 is below 80; Population 0 is below 40,000.",
           },
         },
         isSupportedMode: false,
@@ -608,8 +982,8 @@ describe("Web App UI (mountApp)", () => {
     const advice = root.querySelector("#panel-items .tab-content .rec-grid")!;
     expect(advice.textContent).toContain("Best GP method now");
     expect(advice.textContent).toContain("Setup: Equip Gem Gloves (500,000 GP per 2,000 charges)");
-    expect(root.querySelector("#panel-items")!.textContent).toContain("Save your GP");
-    expect(root.querySelector("#panel-items")!.textContent).toContain("Town Hall 1 of 8 is not expected to repay its cost");
+    expect(root.querySelector("#panel-items")!.textContent).toContain("Town Halls locked");
+    expect(root.querySelector("#panel-items")!.textContent).toContain("Township level 1 is below 80");
     expect(root.querySelector("#panel-items")!.textContent).not.toContain("more GP first");
     expect(root.querySelectorAll("#panel-items tbody tr").length).toBe(120);
     // Humanized source label instead of raw melvorD: ID
@@ -691,17 +1065,19 @@ describe("Web App UI (mountApp)", () => {
         petName: "Dungeon Cat",
         sourceKind: "dungeon",
         expectedHours: 0,
-        p50Hours: 0,
-        p90Hours: 2,
       },
       {
         petId: "township-dog",
         petName: "Township Dog",
         sourceKind: "townshipTick",
         expectedHours: 0,
-        p50Hours: 0,
-        p90Hours: 0,
         wallHours: 120,
+      },
+      {
+        petId: "cave-bat",
+        petName: "Cave Bat",
+        sourceKind: "dungeon",
+        blocker: "No idle-safe clear for melvorF:Volcanic_Cave.",
       },
     ];
     const petFarms = {
@@ -736,13 +1112,19 @@ describe("Web App UI (mountApp)", () => {
     expect(panel.textContent).toContain("Checking pet farms…");
     expect(panel.textContent).not.toContain("Clear Spider Forest");
     expect(panel.querySelector("h3")?.textContent).toBe("Remaining pet time in the completion plan");
-    expect(panel.textContent).toContain("credits rolls from scheduled training and item grinds");
     expect([...panel.querySelectorAll("tbody tr")].map((row) =>
       [...row.querySelectorAll("td")].map((cell) => cell.textContent)
     )).toEqual([
-      ["Dungeon Cat", "dungeon", "0", "0", "2", "—"],
-      ["Township Dog", "townshipTick", "—", "—", "—", "120"],
+      ["Dungeon Cat", "dungeon", "0", "—", ""],
+      ["Township Dog", "townshipTick", "0", "120", ""],
+      ["Cave Bat", "dungeon", "—", "—", "Unavailable: No idle-safe clear for Volcanic Cave."],
     ]);
+    const filter = panel.querySelector<HTMLInputElement>(".table-filter")!;
+    filter.value = "volcanic cave";
+    filter.dispatchEvent(new Event("input"));
+    expect([...panel.querySelectorAll("tbody td:first-child")].map((cell) => cell.textContent)).toEqual(["Cave Bat"]);
+    filter.value = "";
+    filter.dispatchEvent(new Event("input"));
 
     emitMockPlan(entry, makeMockPlan({ advicePending: false, petRows, petFarms }));
     panel = root.querySelector<HTMLElement>("#panel-pets")!;
@@ -750,12 +1132,12 @@ describe("Web App UI (mountApp)", () => {
     expect(active?.querySelector(".label")?.textContent).toBe("Quickest active pet farm now");
     expect(active?.textContent).toContain("Dungeon Cat");
     expect(active?.textContent).toContain("Clear Spider Forest");
-    expect(active?.textContent).toContain("6.25 h expected elapsed hours (modeled, not a guarantee)");
+    expect(active?.textContent).toContain("6.25 h average elapsed time (modeled, not a guarantee)");
     expect(active?.textContent).toContain("Setup: Equip your ranged kit");
     expect(passive?.querySelector(".label")?.textContent).toBe("Quickest passive pet now");
     expect(passive?.textContent).toContain("Township Dog");
     expect(passive?.textContent).toContain("Wait for Township ticks");
-    expect(passive?.textContent).toContain("120 h expected elapsed hours");
+    expect(passive?.textContent).toContain("120 h average elapsed time");
     expect(manual?.querySelector(".label")?.textContent).toBe("Manual play required — not idle-safe");
     expect(manual?.textContent).toContain("Manual Bat");
     expect(manual?.textContent).toContain("Setup: Bring cooked fish");
@@ -782,7 +1164,7 @@ describe("Web App UI (mountApp)", () => {
     expect(panel.querySelector(".rec-grid, .table-filter")).toBeNull();
   });
 
-  it("sorts the filtered Pets rows by raw hours, keeping missing values last and header focus", () => {
+  it("sorts the filtered Pets rows by raw average hours and keeps header focus", () => {
     const root = document.getElementById("root")!;
     const entry = startMockRun(root, "FAKE_SAVE_STRING");
     const pets = [
@@ -798,8 +1180,6 @@ describe("Web App UI (mountApp)", () => {
       petName,
       sourceKind: activeHours === undefined ? "townshipTick" : "dungeon",
       expectedHours: activeHours ?? 0,
-      p50Hours: activeHours ?? 0,
-      p90Hours: activeHours ?? 0,
       wallHours: activeHours === undefined ? 120 : undefined,
     }));
     emitMockPlan(entry, makeMockPlan({ petRows }));
@@ -814,7 +1194,7 @@ describe("Web App UI (mountApp)", () => {
       filter.dispatchEvent(new Event("input"));
     };
 
-    expect(panel.querySelectorAll("thead th button")).toHaveLength(6);
+    expect(panel.querySelectorAll("thead th button")).toHaveLength(4);
     expect(panel.querySelector("[aria-sort]")).toBeNull();
     expect(names()).toEqual(pets.map(([name]) => name));
     search("dungeon");
@@ -832,7 +1212,7 @@ describe("Web App UI (mountApp)", () => {
     expect([...panel.querySelectorAll("tbody td:nth-child(3)")].slice(0, 4).map((cell) => cell.textContent))
       .toEqual(["2", "2", "2", "2"]);
     search("");
-    expect(names()).toEqual(["Short Cat", "Round Bat", "Round Beetle", "Tied Gnat", "Slow Gecko", "Passive Gecko"]);
+    expect(names()).toEqual(["Passive Gecko", "Short Cat", "Round Bat", "Round Beetle", "Tied Gnat", "Slow Gecko"]);
 
     search("gecko");
     headerButton().click();
@@ -845,6 +1225,42 @@ describe("Web App UI (mountApp)", () => {
     expect(panel.querySelector("thead th:first-child")?.getAttribute("aria-sort")).toBe("ascending");
     expect(panel.querySelector(activeHeader)?.getAttribute("aria-sort")).toBeNull();
     expect(names()).toEqual(["Passive Gecko", "Round Bat", "Round Beetle", "Short Cat", "Slow Gecko", "Tied Gnat"]);
+  });
+
+  it("refreshes pet rows while keeping the active filter, sort, focus and table scroll", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    const plan = makeMockPlan({ petRows: [
+      { petId: "cat", petName: "Cat", sourceKind: "dungeon", expectedHours: 2 },
+      { petId: "fox", petName: "Fox", sourceKind: "monster", expectedHours: 7 },
+    ] });
+    emitMockPlan(worker, plan, "baseline", { phases: COMPLETE_PHASES });
+    root.querySelector<HTMLButtonElement>("#tab-pets")!.click();
+    const panel = root.querySelector<HTMLElement>("#panel-pets")!;
+    const filter = panel.querySelector<HTMLInputElement>("input[type=search]")!;
+    filter.value = "cat";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    panel.querySelector<HTMLButtonElement>("th:nth-child(3) button")!.click();
+    const header = panel.querySelector<HTMLButtonElement>("th:nth-child(3) button")!;
+    header.focus();
+    panel.querySelector<HTMLElement>(".table-wrap")!.scrollLeft = 24;
+    worker.emit({ type: "overview", id: worker.posted[0]!.id, result: {
+      plan: { ...plan, petRows: [
+        ...plan.petRows!,
+        { petId: "cat3", petName: "Blocked Cat", sourceKind: "monster", blocker: "No verified roll." },
+        { petId: "cat2", petName: "Second Cat", sourceKind: "dungeon", expectedHours: 1 },
+      ] }, skills: [], phases: COMPLETE_PHASES,
+    } });
+    expect(panel.querySelector<HTMLInputElement>("input[type=search]")!.value).toBe("cat");
+    expect([...panel.querySelectorAll("tbody td:first-child")].map((cell) => cell.textContent))
+      .toEqual(["Second Cat", "Cat", "Blocked Cat"]);
+    expect(panel.querySelector("tbody tr:last-child td:last-child")?.textContent).toBe("Unavailable: No verified roll.");
+    expect(panel.querySelector("th:nth-child(3)")!.getAttribute("aria-sort")).toBe("ascending");
+    expect(document.activeElement).toBe(panel.querySelector("th:nth-child(3) button"));
+    expect(panel.querySelector<HTMLElement>(".table-wrap")!.scrollLeft).toBe(24);
+    panel.querySelector<HTMLButtonElement>("th:nth-child(3) button")!.click();
+    expect([...panel.querySelectorAll("tbody td:first-child")].map((cell) => cell.textContent))
+      .toEqual(["Cat", "Second Cat", "Blocked Cat"]);
   });
 
   it("retains the Pets filter and sort at completion, and clears both for the next estimate", () => {
@@ -862,8 +1278,6 @@ describe("Web App UI (mountApp)", () => {
       petName,
       sourceKind,
       expectedHours: hours,
-      p50Hours: hours,
-      p90Hours: hours,
     }));
     save.value = "FIRST_FAKE_SAVE";
     run.click();
@@ -1117,7 +1531,7 @@ describe("Web App UI (mountApp)", () => {
     expect(advice.textContent).toContain("Manual play required — not idle-safe");
     expect(advice.textContent).toContain(manualPick.name);
     expect(advice.textContent).toContain("Setup: Use prayer potions");
-    expect(panel.textContent).not.toContain("Next passive GP step");
+    expect(panel.textContent).not.toContain("Town Hall status");
     expect(panel.textContent).not.toContain("Current GP");
 
     const comparison = content.querySelector<HTMLElement>(".gp-skill-comparison")!;
@@ -1192,7 +1606,7 @@ describe("Web App UI (mountApp)", () => {
     expect(passiveTable.querySelectorAll("tbody tr")).toHaveLength(3);
   });
 
-  it("keeps Town Hall investment separate and replaces pending GP advice on completion", () => {
+  it("keeps saved Town Hall status separate and replaces pending GP advice on completion", () => {
     const root = document.getElementById("root")!;
     const workers = mountWithMockWorker(root);
     root.querySelector<HTMLTextAreaElement>("#save-text")!.value = "PINNED_PENDING_GP_SAVE";
@@ -1214,7 +1628,6 @@ describe("Web App UI (mountApp)", () => {
       gpDeficit: 98_000_000,
       bestGpMethodName: "Projected baseline winner",
       activeGpPerHour: 100_000,
-      passiveGpPerHour: 5_000,
       gpGrindHours: 10,
       currentSlayerCoins: 0,
       slayerCoinsNeeded: 0,
@@ -1227,20 +1640,17 @@ describe("Web App UI (mountApp)", () => {
         setup: ["Stale setup"],
       },
       townHallAdvice: {
-        status: "build",
-        builtHalls: 0,
+        status: "unknown",
+        builtHalls: 1,
         maxHalls: 8,
-        hallCostGp: 100_000_000,
-        gpPerHourPerHall: 60_000,
-        paybackHours: 120,
-        earningHours: 300,
+        reason: "Future repair costs are unverified.",
       },
     };
 
     workers[0]!.emit({
       type: "baseline",
       id: reqId,
-      plan: makeMockPlan({ economySummary: pendingEco }),
+      plan: makeMockPlan({ economySummary: pendingEco, capePending: true, totalExpectedHours: undefined }),
       skills: [],
       phases: { ...COMPLETE_PHASES, gp: "running", pets: "pending", routes: "pending" },
       snapshot,
@@ -1255,8 +1665,11 @@ describe("Web App UI (mountApp)", () => {
     expect(panel.textContent).not.toContain("Stale current method");
     expect(panel.textContent).not.toContain("Stale setup");
     expect(panel.textContent).not.toContain("GP by skill now");
-    expect(panel.textContent).toContain("Next passive GP step");
-    expect(panel.textContent).toContain("Projected baseline winner");
+    expect(panel.textContent).toContain("Town Hall status");
+    expect(panel.textContent).toContain("1 of 8 built.");
+    expect(panel.textContent).toContain("Future repair costs are unverified.");
+    expect(panel.textContent).toContain("Current Township tax: unavailable.");
+    expect(panel.textContent).not.toContain("Projected baseline winner");
 
     const finalActive: GpPick = {
       name: "Final Active Method",
@@ -1282,6 +1695,7 @@ describe("Web App UI (mountApp)", () => {
     };
     const finalEco: NonNullable<CompletionEstimatePlan["economySummary"]> = {
       ...pendingEco,
+      passiveGpPerHour: 0,
       currentGpMethod: { name: "Legacy should not win", gpPerHour: 1, setup: [] },
     };
 
@@ -1302,6 +1716,8 @@ describe("Web App UI (mountApp)", () => {
     expect(panel.textContent).toContain("GP by skill now");
     expect(panel.textContent).not.toContain("Stale current method");
     expect(panel.textContent).not.toContain("Legacy should not win");
+    expect(panel.textContent).toContain("Current Township tax: 0 GP per update.");
+    expect(panel.textContent).not.toContain("Current Township tax: unavailable.");
 
     const content = panel.querySelector<HTMLElement>(".tab-content")!;
     expect(content.querySelector(".gp-skill-comparison")).not.toBeNull();
@@ -1311,14 +1727,16 @@ describe("Web App UI (mountApp)", () => {
     expect(cards).toHaveLength(3);
     const activeCard = cards.find((card) => card.textContent?.includes("Best GP method now"))!;
     const passiveCard = cards.find((card) => card.textContent?.includes("Best passive GP method now"))!;
-    const hallCard = cards.find((card) => card.textContent?.includes("Next passive GP step"))!;
+    const hallCard = cards.find((card) => card.textContent?.includes("Town Hall status"))!;
     expect(new Set([activeCard, passiveCard, hallCard]).size).toBe(3);
     expect(activeCard.textContent).toContain(finalActive.name);
     expect(activeCard.textContent).toContain("Setup: Equip final gear");
     expect(passiveCard.textContent).toContain(finalPassive.name);
-    expect(passiveCard.textContent).not.toContain("Build Town Hall 1 of 8");
-    expect(hallCard.textContent).toContain("Build Town Hall 1 of 8");
-    expect(hallCard.textContent).toContain("You need 98,000,000 more GP first.");
+    expect(passiveCard.textContent).not.toContain("Payback unknown");
+    expect(hallCard.textContent).toContain("Payback unknown");
+    expect(hallCard.textContent).toContain("1 of 8 built.");
+    expect(hallCard.textContent).toContain("Future repair costs are unverified.");
+    expect(hallCard.textContent).not.toContain("GP first");
   });
 
   it("preserves empty active-candidate wording in GP comparison", () => {
@@ -1380,7 +1798,7 @@ describe("Web App UI (mountApp)", () => {
     expect(passiveCard.textContent).toContain("Township Taxes");
     expect(panel.textContent).toContain("GP by skill now");
     expect(panel.textContent).toContain("Leads this method");
-    expect(panel.textContent).not.toContain("Next passive GP step");
+    expect(panel.textContent).not.toContain("Town Hall status");
     expect(panel.textContent).not.toContain("Current GP");
   });
 
@@ -1388,7 +1806,7 @@ describe("Web App UI (mountApp)", () => {
     const root = document.getElementById("root")!;
     const workers = mountWithMockWorker(root);
     expect(root.textContent).toContain(
-      "Overview: up to 1 minute after loading. Each analysis runs for up to 1 minute per press."
+      "Recommendations update as the search continues. Pause at any time or switch tabs to pause automatically."
     );
     expect(root.querySelector("#search-budget, #route-detours")).toBeNull();
 
@@ -1450,8 +1868,8 @@ describe("Web App UI (mountApp)", () => {
         xpSegments: [],
       },
       petRows: [
-        { petId: "quick-cat", petName: "Quick Cat", sourceKind: "dungeon", expectedHours: 2, p50Hours: 2, p90Hours: 2 },
-        { petId: "slow-cat", petName: "Slow Cat", sourceKind: "dungeon", expectedHours: 10, p50Hours: 10, p90Hours: 10 },
+        { petId: "quick-cat", petName: "Quick Cat", sourceKind: "dungeon", expectedHours: 2 },
+        { petId: "slow-cat", petName: "Slow Cat", sourceKind: "dungeon", expectedHours: 10 },
       ],
     });
     const roadmapReady = {
@@ -1508,7 +1926,7 @@ describe("Web App UI (mountApp)", () => {
     expectPhase("Evaluating roadmap…", "roadmap", "roadmap");
     expect(tab("roadmap").textContent).toContain("Waiting");
     expect(tab("roadmap").textContent).not.toMatch(/\b0\b/);
-    expect(panel("roadmap").textContent).toContain("Waiting");
+    expect(panel("roadmap").textContent).toContain("Evaluating roadmap…");
     expect(panel("roadmap").textContent).not.toContain("No beneficial unlocks");
 
     tab("bank").click();
@@ -1687,7 +2105,7 @@ describe("Web App UI (mountApp)", () => {
       expect(root.querySelector("[aria-label='Completion summary']")?.textContent).toContain("45.2%");
       expect(root.querySelector("#status")?.textContent)
         .toContain(outcome === "cancel" ? "Estimation cancelled." : "Overview worker failed");
-      expect(roadmap.textContent).toContain("Not evaluated within the minute.");
+      expect(roadmap.textContent).toContain("Search incomplete: roadmap.");
       expect(roadmap.textContent).not.toContain("No beneficial unlocks");
       expectNoDashboardActivity(root);
       expect(worker.terminated).toBe(true);
@@ -1723,7 +2141,7 @@ describe("Web App UI (mountApp)", () => {
       }],
     }, "complete", { skills: OVERVIEW_SKILLS, phases: { ...COMPLETE_PHASES, routes: "partial" } });
     const action = analyzeButton(root);
-    expect(action.textContent).toBe("Analyze · up to 1 min");
+    expect(action.textContent).toBe("Analyze");
     expect(action.disabled).toBe(false);
     expect(action.closest("summary")).toBeNull();
     expect(analyzeButton(root, "melvorD:Fishing")).toBeNull();
@@ -1736,6 +2154,238 @@ describe("Web App UI (mountApp)", () => {
     expect(roadmap.textContent).toContain("Build a better obstacle");
     expect(roadmap.textContent).not.toContain("Evaluating roadmap…");
     expect(worker.posted.map(({ type }) => type)).toEqual(["run"]);
+  });
+
+  it("starts focused work while overview refinement is still running", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    emitMockPlan(worker, makeMockPlan(), "baseline", {
+      skills: OVERVIEW_SKILLS,
+      phases: { ...COMPLETE_PHASES, gp: "running", pets: "pending", routes: "pending" },
+    });
+    root.querySelector<HTMLButtonElement>("#tab-skills")!.click();
+    expect(analyzeButton(root).disabled).toBe(false);
+    analyzeButton(root).click();
+    expect(worker.posted.at(-1)).toEqual({
+      type: "analyze", id: worker.posted[0]!.id, op: expect.any(Number), goal: FIREMAKING_GOAL,
+    });
+    const action = skillRow(root).querySelector(`[data-analysis-action='${analysisGoalKey(FIREMAKING_GOAL)}']`)!;
+    expect(action.textContent).toContain("Analyzing training…");
+    expect(action.textContent).not.toContain("Best route found so far");
+  });
+
+  it("rejects stale revisions while preserving findings across empty focus updates", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    const id = worker.posted[0]!.id;
+    emitMockPlan(worker, makeMockPlan(), "baseline", {
+      skills: OVERVIEW_SKILLS, phases: { ...COMPLETE_PHASES, routes: "running" },
+    });
+    worker.emit({ type: "overview", id, revision: 4, result: {
+      plan: makeMockPlan({ progressPercent: 80 }), skills: OVERVIEW_SKILLS,
+      phases: { ...COMPLETE_PHASES, routes: "running" },
+    } });
+    worker.emit({ type: "overview", id, revision: 3, result: {
+      plan: makeMockPlan({ progressPercent: 10 }), skills: [],
+      phases: COMPLETE_PHASES,
+    } });
+    expect(root.textContent).toContain("80%");
+    expect(root.textContent).not.toContain("10%");
+
+    root.querySelector<HTMLButtonElement>("#tab-skills")!.click();
+    analyzeButton(root).click();
+    const request = worker.posted.at(-1)!;
+    if (request.type !== "analyze") throw new Error("Expected focused work.");
+    worker.emit({ type: "analysis", id, op: request.op, goal: request.goal, status: "running",
+      revision: 2, round: 1, result: { kind: "skill", targets: [STRETCH_99] } });
+    worker.emit({ type: "analysis", id, op: request.op, goal: request.goal, status: "running",
+      revision: 1, round: 0, result: { kind: "skill", targets: [STRETCH_120] } });
+    expect(skillRow(root).textContent).toContain("Light Yew Logs");
+    expect(skillRow(root).textContent).not.toContain("Light Redwood Logs");
+    worker.emit({ type: "analysis", id, op: request.op, goal: request.goal, status: "complete",
+      revision: 3, round: 2, stable: true });
+    expect(skillRow(root).textContent).toContain("Light Yew Logs");
+    expect(skillRow(root).textContent).toContain("Unchanged for another round");
+    expect(root.querySelector<HTMLButtonElement>("#run")!.disabled).toBe(true);
+  });
+
+  it("replaces supply prefixes and paginates all terminal alternatives", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    completeMockOverview(root, worker);
+    analyzeButton(root).click();
+    const skill = worker.posted.at(-1)!;
+    if (skill.type !== "analyze") throw new Error("Expected skill request.");
+    emitMockAnalysis(worker, skill.goal, skill.op, "complete", { kind: "skill", targets: [STRETCH_99] });
+    findSuppliesButton(root).click();
+    const supply = worker.posted.at(-1)!;
+    if (supply.type !== "analyze" || SUPPLY_RESULT.kind !== "supplies") throw new Error("Expected supply request.");
+    const action = () => skillRow(root).querySelector(`[data-analysis-action='${analysisGoalKey(SUPPLY_GOAL)}']`)!;
+    expect(action().textContent).toContain("Finding supplies…");
+    const options = Array.from({ length: 6 }, (_, index) => ({
+      ...SUPPLY_RESULT.options[0]!,
+      steps: [{ ...SUPPLY_RESULT.options[0]!.steps[0]!, action: `Gather material ${index + 1}` }],
+      elapsedHours: index + 1,
+    }));
+    emitMockAnalysis(worker, supply.goal, supply.op, "running", { kind: "supplies", options: [options[0]!] });
+    emitMockAnalysis(worker, supply.goal, supply.op, "running", { kind: "supplies", options: [options[1]!] });
+    expect(skillRow(root).textContent).not.toContain("Gather material 1");
+    expect(skillRow(root).textContent).toContain("Gather material 2");
+    emitMockAnalysis(worker, supply.goal, supply.op, "complete", { kind: "supplies", options });
+    const panel = skillRow(root).querySelector<HTMLElement>("[data-supply-findings]")!;
+    const buttons = [...panel.querySelectorAll("button")];
+    const previous = buttons.find((button) => button.textContent === "Previous options")!;
+    const next = buttons.find((button) => button.textContent === "Next options")!;
+    expect(panel.textContent).toContain("1–5 of 6");
+    expect(panel.textContent).toContain("Gather material 1");
+    expect(panel.textContent).not.toContain("Gather material 6");
+    expect(previous.disabled).toBe(true);
+    next.click();
+    expect(panel.textContent).toContain("6–6 of 6");
+    expect(panel.textContent).toContain("Gather material 6");
+    expect(next.disabled).toBe(true);
+    previous.click();
+    expect(panel.textContent).toContain("1–5 of 6");
+  });
+
+  it("pages indexed supply results locally after worker loss and ignores older operations", () => {
+    const root = document.getElementById("root")!;
+    const worker = startMockRun(root, "SAVE");
+    completeMockOverview(root, worker);
+    analyzeButton(root).click();
+    const skill = worker.posted.at(-1)!;
+    if (skill.type !== "analyze") throw new Error("Expected skill request.");
+    emitMockAnalysis(worker, skill.goal, skill.op, "complete", { kind: "skill", targets: [STRETCH_99] });
+    findSuppliesButton(root).click();
+    const supply = worker.posted.at(-1)!;
+    if (supply.type !== "analyze" || SUPPLY_RESULT.kind !== "supplies") throw new Error("Expected supply request.");
+    const route = SUPPLY_RESULT.options[0]!;
+    const message: WorkerResponse = {
+      type: "analysis", id: supply.id, op: supply.op, goal: supply.goal, status: "complete",
+      result: {
+        kind: "indexedSupplies",
+        options: Array.from({ length: 6 }, (_, i) => ({ ...route, steps: i === 5 ? [0, 1] : [0] })),
+        stepTable: [route.steps[0]!, { ...route.steps[0]!, action: "Last branch", manual: true, startsAtHour: 1 }],
+      },
+    };
+    worker.emit(message);
+    worker.emit({ ...message, op: skill.op, result: { kind: "supplies", options: [] } });
+    worker.worker.onerror?.(new ErrorEvent("error", { message: "Worker stopped" }));
+    expect(worker.terminated).toBe(true);
+    const panel = skillRow(root).querySelector<HTMLElement>("[data-supply-findings]")!;
+    expect(panel.textContent).toContain("1–5 of 6");
+    expect(panel.textContent).not.toContain("Last branch");
+    [...panel.querySelectorAll("button")].find(button => button.textContent === "Next options")!.click();
+    expect(panel.textContent).toContain("6–6 of 6");
+    expect(panel.textContent).toContain("Gather Coal Ore");
+    expect(panel.textContent).toContain("Last branch");
+    expect(panel.textContent).toContain("Manual play required — not idle-safe");
+  });
+
+  it("renews the watchdog for progress, even when focus finishes during overview", () => {
+    vi.useFakeTimers();
+    try {
+      const root = document.getElementById("root")!;
+      const worker = startMockRun(root, "SAVE");
+      const id = worker.posted[0]!.id;
+      worker.emit({ type: "simulationStart", id, deadlineEpochMs: Date.now() + 60_000 });
+      emitMockPlan(worker, makeMockPlan(), "baseline", {
+        skills: OVERVIEW_SKILLS, phases: { ...COMPLETE_PHASES, routes: "running" },
+      });
+      root.querySelector<HTMLButtonElement>("#tab-skills")!.click();
+      analyzeButton(root).click();
+      const request = worker.posted.at(-1)!;
+      if (request.type !== "analyze") throw new Error("Expected focused work.");
+      vi.advanceTimersByTime(59_000);
+      worker.emit({ type: "heartbeat", id });
+      vi.advanceTimersByTime(59_000);
+      emitMockAnalysis(worker, request.goal, request.op, "complete", { kind: "skill", targets: [STRETCH_99] });
+      vi.advanceTimersByTime(59_999);
+      expect(worker.terminated).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(worker.terminated).toBe(true);
+      expect(root.textContent).toContain("Light Yew Logs");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps manual suspension across visibility changes and clears it on reimport", () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "hidden", "get");
+    try {
+      visibility.mockReturnValue(false);
+      const root = document.getElementById("root")!;
+      const workers = mountWithMockWorker(root);
+      const save = root.querySelector<HTMLTextAreaElement>("#save-text")!;
+      save.value = "FIRST_SAVE";
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      const worker = workers[0]!;
+      const id = worker.posted[0]!.id;
+      worker.emit({ type: "simulationStart", id, deadlineEpochMs: Date.now() + 60_000 });
+      emitMockPlan(worker, makeMockPlan(), "baseline", {
+        skills: OVERVIEW_SKILLS, phases: { ...COMPLETE_PHASES, routes: "running" },
+      });
+      root.querySelector<HTMLButtonElement>("#tab-skills")!.click();
+      analyzeButton(root).click();
+      const request = worker.posted.at(-1)!;
+      if (request.type !== "analyze") throw new Error("Expected focused work.");
+      emitMockAnalysis(worker, request.goal, request.op, "running", { kind: "skill", targets: [STRETCH_99] });
+      const pause = root.querySelector<HTMLButtonElement>("#pause")!;
+      expect(pause.closest("details")).toBeNull();
+      pause.click();
+      expect(worker.posted.at(-1)).toEqual({ type: "suspend", id, paused: true });
+      expect(root.dataset.paused).toBe("true");
+      expect(pause.textContent).toBe("Resume");
+      expect(root.querySelector("#status")?.textContent).toContain("paused");
+      expectNoDashboardActivity(root);
+      visibility.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      visibility.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(worker.posted.at(-1)).toEqual({ type: "suspend", id, paused: true });
+      vi.advanceTimersByTime(180_000);
+      expect(worker.terminated).toBe(false);
+      pause.click();
+      expect(worker.posted.at(-1)).toEqual({ type: "suspend", id, paused: false });
+      expect(root.dataset.paused).toBeUndefined();
+      vi.advanceTimersByTime(59_999);
+      expect(worker.terminated).toBe(false);
+
+      visibility.mockReturnValue(true);
+      document.dispatchEvent(new Event("visibilitychange"));
+      expect(worker.posted.at(-1)).toEqual({ type: "suspend", id, paused: true });
+      save.value = "SECOND_SAVE";
+      save.dispatchEvent(new Event("input"));
+      expect(worker.terminated).toBe(true);
+      expect(root.dataset.paused).toBeUndefined();
+      visibility.mockReturnValue(false);
+      document.dispatchEvent(new Event("visibilitychange"));
+      root.querySelector<HTMLButtonElement>("#run")!.click();
+      expect(workers[1]!.posted.map(({ type }) => type)).toEqual(["run"]);
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("continues monitoring focused work after overview completion", () => {
+    vi.useFakeTimers();
+    try {
+      const root = document.getElementById("root")!;
+      const worker = startMockRun(root, "SAVE");
+      emitMockPlan(worker, makeMockPlan(), "baseline", {
+        skills: OVERVIEW_SKILLS, phases: { ...COMPLETE_PHASES, routes: "running" },
+      });
+      root.querySelector<HTMLButtonElement>("#tab-skills")!.click();
+      analyzeButton(root).click();
+      emitMockPlan(worker, makeMockPlan(), "complete", { skills: OVERVIEW_SKILLS });
+      expect(root.querySelector<HTMLButtonElement>("#run")!.disabled).toBe(true);
+      vi.advanceTimersByTime(60_000);
+      expect(worker.terminated).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not offer analysis when method indexing did not finish", () => {
@@ -1752,20 +2402,19 @@ describe("Web App UI (mountApp)", () => {
     expect(worker.posted.map(({ type }) => type)).toEqual(["run"]);
   });
 
-  it("gives each analysis press a minute and shows a finished 99 comparison before 120", () => {
+  it("shows a finished 99 comparison before 120 during an ongoing analysis", () => {
     vi.useFakeTimers();
     try {
       const root = document.getElementById("root")!;
       const worker = startMockRun(root, "SAVE");
       completeMockOverview(root, worker);
       vi.advanceTimersByTime(7_000);
-      const press = Date.now();
       analyzeButton(root).click();
       const request = worker.posted.at(-1)!;
       if (request.type !== "analyze") throw new Error("Expected the Analyze button to post an analysis.");
       expect(request).toEqual({
         type: "analyze", id: worker.posted[0]!.id, op: expect.any(Number),
-        goal: FIREMAKING_GOAL, deadlineEpochMs: press + 60_000,
+        goal: FIREMAKING_GOAL,
       });
       expect(analyzeButton(root, WOODCUTTING_GOAL.skillId).disabled).toBe(true);
 
@@ -1778,7 +2427,8 @@ describe("Web App UI (mountApp)", () => {
       expect(skillRow(root).textContent).not.toContain("Light Redwood Logs");
       expect(findSuppliesButton(root).disabled).toBe(true);
       const action = skillRow(root).querySelector(`[data-analysis-action='${analysisGoalKey(FIREMAKING_GOAL)}']`);
-      expect(action?.textContent).toContain("Analyzing training…");
+      expect(action?.textContent).toContain("Best route found so far");
+      expect(action?.textContent).toContain("Looking for a better route…");
       expect(action?.querySelector(".section-spinner")?.getAttribute("aria-hidden")).toBe("true");
       expect(root.querySelectorAll(".section-spinner")).toHaveLength(1);
       expect(root.querySelector("[aria-busy='true']"))
@@ -1802,7 +2452,7 @@ describe("Web App UI (mountApp)", () => {
     }
   });
 
-  it("pauses on Cancel, resumes with a fresh minute, and ignores stale responses from the same run", () => {
+  it("pauses on Cancel, resumes, and ignores stale responses from the same run", () => {
     vi.useFakeTimers();
     try {
       const root = document.getElementById("root")!;
@@ -1819,18 +2469,17 @@ describe("Web App UI (mountApp)", () => {
       }, "cancel");
       expect(worker.terminated).toBe(false);
       expect(skillRow(root).textContent).toContain("Light Yew Logs");
-      expect(resumeButton(root)?.textContent).toBe("Continue for up to 1 min");
+      expect(resumeButton(root)?.textContent).toBe("Resume");
       expect(root.querySelectorAll("button[data-analysis-resume]")).toHaveLength(1);
       expectNoDashboardActivity(root);
 
       vi.advanceTimersByTime(70_000);
       expect(worker.terminated).toBe(false);
       expect(worker.posted.map(({ type }) => type)).toEqual(["run", "analyze", "pause"]);
-      const resumeDeadline = Date.now() + 60_000;
       resumeButton(root)!.click();
       const resumed = worker.posted.at(-1)!;
       if (resumed.type !== "resume") throw new Error("Expected a resume request.");
-      expect(resumed).toEqual({ type: "resume", id: request.id, op: request.op + 1, deadlineEpochMs: resumeDeadline });
+      expect(resumed).toEqual({ type: "resume", id: request.id, op: request.op + 1 });
       expect(resumeButton(root)).toBeNull();
 
       emitMockAnalysis(worker, request.goal, request.op, "complete", {
@@ -1857,7 +2506,7 @@ describe("Web App UI (mountApp)", () => {
     }
   });
 
-  it("starts a separate supply minute from a paused skill without losing its findings", () => {
+  it("starts a separate supply search from a paused skill without losing its findings", () => {
     vi.useFakeTimers();
     try {
       const root = document.getElementById("root")!;
@@ -1869,17 +2518,16 @@ describe("Web App UI (mountApp)", () => {
       vi.advanceTimersByTime(59_000);
       emitMockAnalysis(worker, request.goal, request.op, "paused", {
         kind: "skill", targets: [STRETCH_99],
-      }, "time");
-      expect(resumeButton(root)?.textContent).toBe("Continue for up to 1 min");
+      }, "cancel");
+      expect(resumeButton(root)?.textContent).toBe("Resume");
       expect(skillRow(root).textContent).toContain("Light Yew Logs");
       expect(worker.posted.map(({ type }) => type)).toEqual(["run", "analyze"]);
 
-      const supplyDeadline = Date.now() + 60_000;
       findSuppliesButton(root).click();
       const supply = worker.posted.at(-1)!;
       if (supply.type !== "analyze") throw new Error("Expected a new analysis request.");
       expect(supply).toEqual({
-        type: "analyze", id: request.id, op: request.op + 1, goal: SUPPLY_GOAL, deadlineEpochMs: supplyDeadline,
+        type: "analyze", id: request.id, op: request.op + 1, goal: SUPPLY_GOAL,
       });
       expect(resumeButton(root)).toBeNull();
       expect(skillRow(root).textContent).toContain("Light Yew Logs");
@@ -1887,14 +2535,14 @@ describe("Web App UI (mountApp)", () => {
 
       emitMockAnalysis(worker, supply.goal, supply.op, "running", SUPPLY_RESULT);
       expect(skillRow(root).textContent).toContain("Gather Coal Ore");
-      expect(skillRow(root).textContent).toContain("Best found so far");
+      expect(skillRow(root).textContent).toContain("Best route found so far");
       const action = skillRow(root).querySelector(`[data-analysis-action='${analysisGoalKey(SUPPLY_GOAL)}']`);
-      expect(action?.textContent).toContain("Finding supplies…");
+      expect(action?.textContent).toContain("Looking for a better route…");
       expect(action?.querySelector(".section-spinner")).not.toBeNull();
       expect(root.querySelectorAll(".section-spinner")).toHaveLength(1);
       expect(root.querySelector("[aria-busy='true']"))
         .toBe(skillRow(root).querySelector("[data-supply-findings]"));
-      emitMockAnalysis(worker, supply.goal, supply.op, "paused", SUPPLY_RESULT, "time");
+      emitMockAnalysis(worker, supply.goal, supply.op, "paused", SUPPLY_RESULT, "cancel");
       expectNoDashboardActivity(root);
       expect(root.querySelectorAll("button[data-analysis-resume]")).toHaveLength(1);
       expect(skillRow(root).textContent).toContain("Gather Coal Ore");
@@ -1945,7 +2593,7 @@ describe("Web App UI (mountApp)", () => {
     if (next.type !== "analyze") throw new Error("Expected a new analysis request.");
     emitMockAnalysis(nextWorker, next.goal, next.op, "paused", {
       kind: "skill", targets: [STRETCH_99],
-    }, "time");
+    }, "cancel");
     expect(resumeButton(root)).not.toBeNull();
     const deliverStale = nextWorker.worker.onmessage!;
     save.value = "SECOND_SAVE";
@@ -1984,7 +2632,7 @@ describe("Web App UI (mountApp)", () => {
         expect(worker.terminated).toBe(false);
         if (failure === "deadline") {
           vi.advanceTimersByTime(1);
-          expect(root.textContent).toContain("Time limit reached");
+          expect(root.textContent).toContain("simulation worker stopped responding");
         } else {
           worker.worker.onerror?.(new ErrorEvent("error", { message: "Analysis worker crashed" }));
           expect(root.textContent).toContain("Analysis worker crashed");
@@ -2038,7 +2686,7 @@ describe("Web App UI (mountApp)", () => {
     const items = root.querySelector<HTMLElement>("#panel-items")!;
     expect(items.textContent).toContain("Best GP method found so far");
     expect(items.textContent).toContain("Best passive GP method found so far");
-    expect(items.textContent).toContain("Searched 3 of 40 methods before the budget ran out; rates are the best found so far.");
+    expect(items.textContent).toContain("Searched 3 of 40 methods; rates are the best found so far.");
     expect([...items.querySelectorAll(".rec-card .value")].slice(0, 2).map((value) => value.textContent)).toEqual([
       hasActivePick ? winner.name : "Not found before the search budget",
       "Not found before the search budget",

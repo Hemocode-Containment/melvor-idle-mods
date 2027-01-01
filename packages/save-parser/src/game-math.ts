@@ -24,7 +24,7 @@ export interface BankCapacityEstimate {
   note: string;
 }
 
-/** Computes standard Melvor/RuneScape level from XP, clamped to `maxLevel`. */
+/** Melvor awards a level only above its XP threshold, including fractional excess. */
 export function xpToLevel(xp: number, maxLevel = 99): number {
   if (!Number.isFinite(xp) || xp <= 0) {
     return 1;
@@ -32,7 +32,7 @@ export function xpToLevel(xp: number, maxLevel = 99): number {
   let points = 0;
   for (let lvl = 1; lvl < maxLevel; lvl += 1) {
     points += Math.floor(lvl + 300 * Math.pow(2, lvl / 7));
-    if (Math.floor(points / 4) > xp) {
+    if (Math.floor(points / 4) >= xp) {
       return lvl;
     }
   }

@@ -36,28 +36,57 @@ export function isAgilityObstaclePenalty(modifierId: string, value: number): boo
   return undefined;
 }
 
+/** Crow and Monkey neither spent charges nor changed these obstacle awards, even on their last tablets. */
+export function acceptsAgilityPair(snapshot: CompletionSnapshot, actionId: string): boolean {
+  const pair = snapshot.activeSummoningSynergyKey;
+  if (!pair) return true;
+  if (pair !== "melvorF:Crow|melvorF:Monkey") return false;
+  return (snapshot.gamemodeId === "melvorD:Standard" && (actionId === "melvorF:CargoNet" || actionId === "melvorF:RopeJump")) ||
+    (snapshot.gamemodeId === "melvorF:Hardcore" && (actionId === "melvorF:CargoNet" || actionId === "melvorF:PitJump"));
+}
+
 /** GP per obstacle after the game's percentage rounding and flat reward. */
 export function agilityObstacleGp(
   snapshot: CompletionSnapshot,
   obstacle: NonNullable<CompletionSnapshot["agilityCatalog"]>["obstacles"][number],
   mods: SimModifiers,
 ): number {
-  const action = snapshot.skills["melvorD:Agility"]?.masteryActions.find((a) => a.id === obstacle.id);
-  const gpPct = snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.agilityGpGainPct;
+  const skill = snapshot.skills["melvorD:Agility"];
+  const action = skill?.masteryActions.find((a) => a.id === obstacle.id);
+  const poolPct = skill && skill.baseMasteryPoolCap > 0 ? 100 * skill.masteryPoolXp / skill.baseMasteryPoolCap : 0;
+  const capturedPoolPct = action?.capturedPoolPct ?? poolPct;
+  const poolDelta = (poolPct >= 25 ? 10 : 0) - (capturedPoolPct >= 25 ? 10 : 0);
+  const gpPct = snapshot.globalModifiers.currencyGainPct + mods.currencyGainPct + mods.agilityGpGainPct + poolDelta;
   return Math.max(0, Math.floor(obstacle.gpReward * (1 + (gpPct + (action?.agilityGpGainPct ?? 0)) / 100))
     + (action?.agilityFlatGp ?? 0));
 }
 
-/** Built ownership is retained in the snapshot; only the contiguous prefix runs. */
-export function activeBuiltCourseIds(snapshot: CompletionSnapshot): Set<string> {
+/** Obstacles in their actual running order, ending at the first unbuilt slot. */
+export function activeBuiltCourse(snapshot: CompletionSnapshot): NonNullable<CompletionSnapshot["agilityCatalog"]>["obstacles"] {
+  const built = new Set(snapshot.agilityBuiltObstacleIds);
   const categories = new Map(
     (snapshot.agilityCatalog?.obstacles ?? [])
-      .filter((obstacle) => snapshot.agilityBuiltObstacleIds.includes(obstacle.id))
-      .map((obstacle) => [obstacle.category, obstacle.id])
+      .filter((obstacle) => built.has(obstacle.id))
+      .map((obstacle) => [obstacle.builtSlot ?? obstacle.category, obstacle])
   );
-  const active = new Set<string>();
-  while (categories.has(active.size)) active.add(categories.get(active.size)!);
+  const active: NonNullable<CompletionSnapshot["agilityCatalog"]>["obstacles"] = [];
+  while (categories.has(active.length)) active.push(categories.get(active.length)!);
   return active;
+}
+
+/** Built ownership is retained in the snapshot; only the contiguous prefix runs. */
+export function activeBuiltCourseIds(snapshot: CompletionSnapshot): Set<string> {
+  return new Set(activeBuiltCourse(snapshot).map((obstacle) => obstacle.id));
+}
+
+/** A missing or nonstandard slot prevents pricing a rebuild from construction categories. */
+export function agilityCourseHasGap(snapshot: CompletionSnapshot): boolean {
+  const active = activeBuiltCourse(snapshot);
+  if (active.length !== snapshot.agilityBuiltObstacleIds.length || active.some((obs) => obs.builtSlot !== undefined)) return true;
+  if (!snapshot.agilityBuiltPillarId) return false;
+  const pillar = snapshot.agilityCatalog?.pillars.find((entry) => entry.id === snapshot.agilityBuiltPillarId);
+  if (!pillar) return true;
+  return active.length < (pillar.level >= 120 ? 15 : 10);
 }
 
 type CourseGoal =
