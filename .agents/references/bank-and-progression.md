@@ -27,9 +27,25 @@ Read this file when analyzing bank space, capacity limits, expansion paths, or s
 
 ## XP & Mastery Level Curve
 
-- Standard Melvor/RuneScape formula for level $L$:
+- Standard Melvor/RuneScape formula for level $L$ ([Experience Table, Skill Exp Table](https://wiki.melvoridle.com/w/Experience_Table#Skill_Exp_Table), cumulative XP formula and level 99 row):
   $$\text{XP}(L) = \left\lfloor \frac{1}{4} \sum_{l=1}^{L-1} \left\lfloor l + 300 \cdot 2^{l/7} \right\rfloor \right\rfloor$$
 - Standard skill cap is `99` (`13,034,431 XP`), `120` with Throne of the Herald (`melvorTotH`), and `1`–`99` for action mastery.
+- A skill or action earns the next level **above**, not at, the tabulated XP. Fractional excess counts. For a fixed positive gain `g` starting at `x ≤ T`, the least whole number of awards satisfying `x + n × g > T` is `floor((T − x) / g) + 1`. Do not use that count for variable gains or round XP to integers. The table value `T` is still the XP curve, not the first integer which earns the level.
+
+### Woodcutting level and pool controls
+
+Standard v1.3.1, all expansions, no loaded mods, Elder Crown, Sunset Rapier and Bone pet, zero Woodcutting skill and mastery XP modifiers, Melvor pool cap 10,000,000. These inactive synthetic Combat exports strict-parsed to exact EOF with no warnings; web reconstruction and reimport into isolated local slot 8 reproduced both XP values, both levels and the pool. Cloud writes were blocked and automatic saving off. Stop the loop, reimport and decode before **each** arm, recompute Woodcutting provided stats and combat stats. Both skill and Normal Tree mastery start at `T − 0.5`.
+
+| Save | T | Starting levels | Pool | Spend one mastery level |
+| --- | ---: | ---: | ---: | --- |
+| [Oak unlock](../../fixtures/saves/wood-10-pool-exact.txt) | 1,154 | 9 | 1.5 | Mastery 10 at 1,155; pool 0 |
+| [Short pool](../../fixtures/saves/wood-99-pool-short.txt) | 13,034,431 | 98 | 1 | No change |
+| [Exact pool](../../fixtures/saves/wood-99-pool-exact.txt) | 13,034,431 | 98 | 1.5 | Mastery 99 at 13,034,432; pool 0 |
+
+- Independently award `0.5`, `0.75` or `1.5` with `addXP` and `addMasteryXP` for Normal. In all three saves, both levels stayed unchanged at `T`, advanced at `T + 0.25` and advanced at `T + 1`. Export and decode each outcome: both levels persisted. At exactly 1,154 Oak was still locked and doubling was 0%; at 1,154.25 Oak unlocked and doubling was 5%. At exactly 13,034,431 Normal still took 3,000 ms; at 13,034,431.25 it took 2,800 ms.
+- Independently call `levelUpMasteryWithPoolXP(Normal, 1)` and reimport the result. The table records both live and reloaded outcomes. Skill XP did not move. The [Mastery Pool](https://wiki.melvoridle.com/w/Mastery#The_Mastery_Pool) converts 1:1 and spending can remove checkpoint bonuses. Here the game targeted `T + 1`, so the cost was exactly `T + 1 − (T − 0.5) = 1.5`, not the smaller amount that would have crossed the level through training. Spend at the end of training, not before a rate that relies on retained checkpoints.
+- In separate controls, refresh the realm mastery level sum and unlocked action count after decode, recompute provided and combat stats, select Normal, run one actual `action()` and stop. [Refreshed controls](./woodcutting-observations.md#simultaneous-skill-and-mastery-levels) supersede the earlier stale-counter measurements. The 9→10 cut ended at mastery XP 1,180.521212121212 and pool 8.255303030303029; the 98→99 cut ended at 13,034,725.475 and 75.24375. The latter pool gain was `75.24375 − 1.5 = 73.74375`, **one quarter** of `294.975`, not one half. The 3,000 ms interval became 2,800 ms after the cut.
+- [Multi-level purchase](../../fixtures/saves/wood-10-pool-multi.txt): same level-9 start, pool 2,000. Reimport separately for purchases of 1, 2, 5 and 10 levels. The first three ended at mastery XP 1,155, 1,359 and 2,108 (levels 10, 11 and 14), leaving 1,998.5, 1,794.5 and 1,045.5 pool XP. Each charged `T(final) + 1 − 1,153.5`, **not** an extra XP per level. Buying ten levels required `3,973 + 1 − 1,153.5 = 2,820.5`; the game refused the entire purchase, retaining level 9 and all 2,000 pool XP.
 
 ## Bank Cleanup Heuristics
 
