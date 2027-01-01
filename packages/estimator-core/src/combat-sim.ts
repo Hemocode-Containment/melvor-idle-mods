@@ -1623,6 +1623,7 @@ export function evaluateDetailedMonsterFight(params: {
   monster: MonsterSnapshot;
   loadout: VirtualCombatLoadout;
   mods: SimModifiers;
+  /** Unmodified level-derived HP in displayed units, before passive and loadout modifiers. */
   maxHpOverride?: number;
   allowManualClears?: boolean;
   onSlayerTask?: boolean;
@@ -1634,10 +1635,10 @@ export function evaluateDetailedMonsterFight(params: {
     additionalAfflictionChance = 0,
   } = params;
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
-  const baseMaxHp = Math.max(100, maxHpOverride ?? snapshot.combat.maxHitpoints);
+  const baseMaxHp = maxHpOverride ?? snapshot.combat.baseMaxHitpoints ?? snapshot.combat.maxHitpoints;
   const maxHp = Math.max(
     100,
-    Math.floor((baseMaxHp + (loadout.flatMaxHitpoints ?? 0)) * (1 + (loadout.maxHitpointsPct ?? 0) / 100))
+    Math.floor((baseMaxHp + numberMultiplier * (loadout.flatMaxHitpoints ?? 0)) * (1 + (loadout.maxHitpointsPct ?? 0) / 100))
   );
   // Live values include the active set's ring; virtual Ring and Passive slots replace it.
   const virtualWastefulRing = Object.values(loadout.slots).some((item) => item.id === "melvorF:Wasteful_Ring");
@@ -2985,8 +2986,8 @@ export function evaluateBestMonsterFight(params: {
       monster,
       loadout,
       mods,
-      maxHpOverride: effectiveOverrides?.["melvorD:Hitpoints"]
-        ? Math.max(snapshot.combat.maxHitpoints, effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier)
+      maxHpOverride: effectiveOverrides?.["melvorD:Hitpoints"] !== undefined
+        ? effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier
         : undefined,
       allowManualClears,
       onSlayerTask,
@@ -3057,8 +3058,8 @@ export function evaluateBestMonsterFight(params: {
       "melvorD:Slayer": lvl("melvorD:Slayer"),
     };
     const passive = snapshot.combat.passiveModifiers ?? emptyPassive();
-    const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"]
-      ? Math.max(snapshot.combat.maxHitpoints, effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier)
+    const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"] !== undefined
+      ? effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier
       : undefined;
     const consider = (slots: VirtualCombatLoadout["slots"], spell: CombatSpellSnapshot | undefined) => {
       const loadout = assembleLoadoutStats({
@@ -3259,8 +3260,8 @@ export function evaluateDetailedDungeonClear(params: {
     progressionMode === "milestone"
       ? milestoneLevelsForCombatLevel(snapshot, Math.max(boss?.combatLevel ?? 150, d.isGatekeeper ? 260 : 120))
       : undefined;
-  const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"]
-    ? Math.max(snapshot.combat.maxHitpoints, effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier)
+  const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"] !== undefined
+    ? effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier
     : undefined;
 
   const isMultiStyleEndgame =
@@ -3750,7 +3751,7 @@ export function simulateCombatCompletion(params: {
           monster: target,
           loadout,
           mods,
-          maxHpOverride: Math.max(200, midLvl * numberMultiplier),
+          maxHpOverride: lvlOver["melvorD:Hitpoints"]! * numberMultiplier,
           allowManualClears: true,
         });
         const killsPerHour = 3600 / fight.secondsPerKill;

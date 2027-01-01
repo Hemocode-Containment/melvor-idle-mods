@@ -585,7 +585,10 @@ export interface CombatCatalogSnapshot {
 }
 
 export interface PlayerCombatSnapshot {
+  /** Effective maximum HP for the active equipment and modifiers. */
   maxHitpoints: number;
+  /** Unmodified maximum HP in displayed units, before equipment and passive bonuses. */
+  baseMaxHitpoints?: number;
   autoEatThresholdPct: number;
   autoEatEfficiencyPct: number;
   /** The live Auto Eat values include Wasteful Ring when equipped on the active set. */

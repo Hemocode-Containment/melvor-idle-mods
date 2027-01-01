@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
 import { xpToLevel } from "@melvor-idle-mods/save-parser";
 import { computeBankSlotAdvice } from "../../advice/bank-slot.ts";
+import { evaluateBestMonsterFight } from "../../../../estimator-core/src/combat-sim.ts";
+import { emptySimModifiers } from "../../../../estimator-core/src/mastery-sim.ts";
 import type { CapeCatalogV2 } from "../catalog-capture.ts";
 import { decodeSave } from "../decode.ts";
 import { buildSnapshotFromSave } from "../game-adapter.ts";
@@ -110,6 +112,32 @@ function collectFallbackIds(value: unknown, out: string[] = []): string[] {
 }
 
 describe("real save checkpoints", () => {
+  it("applies unlocked HP pets once for the current and virtual Hitpoints level", () => {
+    const capture = (pet?: string) => {
+      const parsed = decodeSave(readCheckpoint("combat"));
+      for (const tier of ["I", "II", "III"]) parsed.shop.itemsPurchased[`melvorD:Auto_Eat_Tier_${tier}`] = 1;
+      if (pet) parsed.pets.push(pet);
+      return buildSnapshotFromSave(parsed, catalog);
+    };
+    for (const [pet, currentHp, virtualHp] of [
+      [undefined, 990, 1030],
+      ["melvorD:FinnTheCat", 1000, 1040],
+      ["melvorItA:Zon", 1019, 1060],
+    ] as const) {
+      const snapshot = capture(pet);
+      const monster = snapshot.monsters["melvorD:Plant"]!;
+      const fight = (level?: number) => evaluateBestMonsterFight({
+        snapshot, monster, mods: emptySimModifiers(), progressionMode: "owned", forcedStyle: "melee",
+        levelOverrides: level === undefined ? undefined : { "melvorD:Hitpoints": level },
+      });
+      expect(snapshot.combat.maxHitpoints).toBe(currentHp);
+      expect(snapshot.combat.baseMaxHitpoints).toBe(990);
+      expect(fight().autoEatThresholdHp).toBeCloseTo(currentHp * 0.4);
+      expect(fight(99).autoEatThresholdHp).toBeCloseTo(currentHp * 0.4);
+      expect(fight(103).autoEatThresholdHp).toBeCloseTo(virtualHp * 0.4);
+    }
+  });
+
   it.each(CHECKPOINTS)("decodes $name and feeds the fast planner", ({ id, name, gp }) => {
     const parsed = decodeSave(readCheckpoint(id));
     expect(parsed.header).toMatchObject({

@@ -1731,7 +1731,11 @@ function readRawModMap(mods: readonly RawModEntry[] | undefined): Record<string,
   for (const m of mods) {
     const id = m?.modifier?.id;
     if (!id) continue;
-    if ((id === "melvorD:flatResistance" || id === "melvorD:resistance") && m.damageType?.id && m.damageType.id !== "melvorD:Normal") {
+    if (
+      (id === "melvorD:flatResistance" || id === "melvorD:resistance" ||
+        id === "melvorD:flatMaxHitpoints" || id === "melvorD:maxHitpoints") &&
+      m.damageType?.id && m.damageType.id !== "melvorD:Normal"
+    ) {
       continue;
     }
     out[id] = (out[id] ?? 0) + num(m.value, 0);
@@ -3575,7 +3579,9 @@ function computePassiveCombatModifiers(
     hasSlayerBypass: sub("melvorD:bypassSlayerItems", "bypassSlayerItems") > 0,
     damageDealtToBossesPct: sub("melvorD:damageDealtToBosses", "damageDealtToBosses"),
     flatMaxHitpoints: sub("melvorD:flatMaxHitpoints", "flatMaxHitpoints"),
-    maxHitpointsPct: sub("melvorD:maxHitpoints", "maxHitpoints"),
+    maxHitpointsPct: normalDamageQuery
+      ? gVal("melvorD:maxHitpoints", normalDamageQuery) - (eqSub["melvorD:maxHitpoints"] ?? 0)
+      : sub("melvorD:maxHitpoints", "maxHitpoints"),
     foodHealingValuePct: sub("melvorD:foodHealingValue", "foodHealingValue"),
     autoEatHPLimitPct: sub("melvorD:autoEatHPLimit", "autoEatHPLimit"),
     flatReflectDamage: sub("melvorD:flatReflectDamage", "flatReflectDamage"),
@@ -4113,6 +4119,9 @@ export function captureCompletionSnapshot(
     slayerCoins: num(gameObj.slayerCoins?.amount, 0),
     combat: {
       maxHitpoints: maxHp,
+      ...(skills["melvorD:Hitpoints"]
+        ? { baseMaxHitpoints: skills["melvorD:Hitpoints"].level * liveNumberMultiplier }
+        : {}),
       autoEatThresholdPct,
       autoEatEfficiencyPct,
       activeWastefulRing: activeSetEquippedItems.some((item) => item.id === "melvorF:Wasteful_Ring"),

@@ -552,6 +552,26 @@ function addOptionalCombatSupplies(snap: CompletionSnapshot): void {
 }
 
 describe("combat-sim", () => {
+  it("replaces active HP bonuses with the virtual loadout and scales raw flat modifiers", () => {
+    const snapshot = makeCombatSnapshot();
+    snapshot.combat.baseMaxHitpoints = 990;
+    snapshot.combat.maxHitpoints = 1030;
+    snapshot.combat.passiveModifiers = { ...emptyPassive(), flatMaxHitpoints: 1 };
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const monster = { ...snapshot.monsters["melvorF:Aeris"]!, specialAttacks: [], specialSummary: undefined };
+    const fight = (flatMaxHitpoints: number, maxHitpointsPct = 0, maxHpOverride?: number) =>
+      evaluateDetailedMonsterFight({
+        snapshot, monster, mods, maxHpOverride,
+        loadout: { ...base, flatMaxHitpoints, maxHitpointsPct },
+      });
+    expect(fight(1).autoEatThresholdHp).toBe(400);
+    expect(fight(4).autoEatThresholdHp).toBe(412);
+    expect(fight(-2).autoEatThresholdHp).toBe(388);
+    expect(fight(1, 0, 1030).autoEatThresholdHp).toBe(416);
+    expect(fight(0, 3).autoEatThresholdHp).toBeCloseTo(1019 * 0.4);
+  });
+
   it("applies the selected style's hidden levels once to accuracy, damage and evasion", () => {
     const snapshot = makeCombatSnapshot();
     const catalog = snapshot.combatCatalog!;
