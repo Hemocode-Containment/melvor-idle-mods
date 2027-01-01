@@ -236,7 +236,9 @@ function estimateSingleNonCombatSkillHours(
           snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
         if (chances) successFactor = 1 - chances.junk;
       }
-      const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor;
+      const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor +
+        ((skill.id === "melvorD:Cooking" || skill.id === "melvorD:Fishing")
+          ? modifyXp(1, effectiveXpPct, snapshot.globalModifiers.halveSkillXp) * (1 - successFactor) : 0);
       xpPerHour = (xpPerAct * 3600) / intervalSec;
     }
     totalHours += segXp / Math.max(1, xpPerHour);
