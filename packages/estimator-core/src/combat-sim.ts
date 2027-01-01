@@ -848,7 +848,7 @@ function selectBestSpell(
     if (!canCastSpell(sp, magicLevel, progressionMode, snapshot, equippedIds)) continue;
     if (requireRenewableRunes && !spellHasRenewableRunes(snapshot, sp, slots)) continue;
     const baseEffHit = sp.allowDamageModifiers
-      ? sp.maxHit * (1 + magicDamageBonus / 100) * (1 + (magicLevel + 1) / 200)
+      ? sp.maxHit * (1 + magicDamageBonus / 100) * (1 + (magicLevel + 6 + 1) / 200)
       : sp.maxHit;
     const specHits = sp.specialAttack ? Math.max(1, sp.specialAttack.attackCount) : 1;
     const cantMissBoost = sp.specialAttack?.cantMiss ? 1.15 : 1;
@@ -1416,7 +1416,7 @@ function assembleLoadoutStats(params: {
   if (potionChargeActive) potionChargesPerHour = 3_600_000 / attackSpeedMs;
 
   // Accuracy calculation matching Character.calculateStandardStat + Player.getAccuracyValues.
-  // Melee uses active sub-style attack bonus (Stab/Slash/Block) + +3 hidden style level bonus.
+  // Stab/Slash/Block each add six hidden levels to their trained skill.
   const attackBonus =
     style === "melee"
       ? meleeSubStyle === "Attack"
@@ -1427,15 +1427,16 @@ function assembleLoadoutStats(params: {
       : style === "ranged"
         ? sumEq((s) => s.rangedAttackBonus)
         : sumEq((s) => s.magicAttackBonus);
-  const meleeAccStyleBonus = style === "melee" && meleeSubStyle === "Attack" ? 3 : 0;
-  const meleeStrStyleBonus = style === "melee" && meleeSubStyle === "Strength" ? 3 : 0;
-  const meleeDefStyleBonus = style === "melee" && meleeSubStyle === "Defence" ? 3 : 0;
+  const meleeAccStyleBonus = style === "melee" && meleeSubStyle === "Attack" ? 6 : 0;
+  const meleeStrStyleBonus = style === "melee" && meleeSubStyle === "Strength" ? 6 : 0;
+  const meleeDefStyleBonus = style === "melee" && meleeSubStyle === "Defence" ? 6 : 0;
+  const magicStyleLevel = effLevels["melvorD:Magic"]! + (style === "magic" ? 6 : 0);
   const effAccLevel =
     style === "melee"
       ? effLevels["melvorD:Attack"]! + meleeAccStyleBonus
       : style === "ranged"
         ? effLevels["melvorD:Ranged"]!
-        : effLevels["melvorD:Magic"]!;
+        : magicStyleLevel;
   let rawAccuracy = calcStdStat(effAccLevel, attackBonus);
   const accPct =
     passive.accuracyPct +
@@ -1469,7 +1470,7 @@ function assembleLoadoutStats(params: {
             numberMultiplier *
               spMax *
               (1 + magDmgBonus / 100) *
-              (1 + (effLevels["melvorD:Magic"]! + 1) / 200)
+              (1 + (magicStyleLevel + 1) / 200)
           )
         )
       : Math.max(10, Math.round(numberMultiplier * spMax));
@@ -1496,7 +1497,7 @@ function assembleLoadoutStats(params: {
 
   // Defence / Evasion / DR% (including equipment evasion % modifiers).
   const defLvl = effLevels["melvorD:Defence"]! + meleeDefStyleBonus;
-  const magLvl = effLevels["melvorD:Magic"]!;
+  const magLvl = magicStyleLevel;
   const evMult = (pct: number): number => Math.max(0.2, 1 + pct / 100);
   const baseEvPct = passive.evasionPct + sumEq((s) => s.evasionPct ?? 0) + sumPray((p) => p.evasionPct);
   const evasionMelee = Math.floor(

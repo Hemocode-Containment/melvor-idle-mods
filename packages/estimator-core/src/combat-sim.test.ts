@@ -552,6 +552,67 @@ function addOptionalCombatSupplies(snap: CompletionSnapshot): void {
 }
 
 describe("combat-sim", () => {
+  it("applies the selected style's hidden levels once to accuracy, damage and evasion", () => {
+    const snapshot = makeCombatSnapshot();
+    const catalog = snapshot.combatCatalog!;
+    catalog.equipment = {};
+    catalog.ownedEquipmentIds = [];
+    catalog.prayers = [];
+    catalog.spells = [{
+      id: "melvorD:TestSpell", name: "Test", level: 1, maxHit: 20,
+      allowDamageModifiers: true, runesPerCast: [],
+    }];
+    const mods = emptySimModifiers();
+    mods.flatHiddenSkillLevel = { "melvorD:Attack": 2, "melvorD:Magic": 2 };
+    const melee = (meleeSubStyle: "Attack" | "Strength" | "Defence") =>
+      buildVirtualCombatLoadout({ snapshot, mods, style: "melee", meleeSubStyle, ownedSupplies: {} });
+    const stab = melee("Attack");
+    const slash = melee("Strength");
+    const block = melee("Defence");
+    const magic = buildVirtualCombatLoadout({ snapshot, mods, style: "magic", ownedSupplies: {} });
+    const rapid = buildVirtualCombatLoadout({ snapshot, mods, style: "ranged", ownedSupplies: {} });
+
+    expect(stab.accuracy).toBe((92 + 2 + 6 + 9) * 64);
+    expect(slash.accuracy).toBe((92 + 2 + 9) * 64);
+    expect(stab.maxHit).toBe(114);
+    expect(slash.maxHit).toBe(120);
+    expect(block.evasionMelee).toBe((90 + 6 + 9) * 64);
+    expect(block.evasionRanged).toBe((90 + 6 + 9) * 64);
+    expect(block.evasionMagic).toBe((Math.floor(96 * 0.3 + 94 * 0.7) + 9) * 64);
+    expect(stab.evasionMagic).toBe((Math.floor(90 * 0.3 + 94 * 0.7) + 9) * 64);
+    expect(magic.accuracy).toBe((92 + 2 + 6 + 9) * 64);
+    expect(magic.maxHit).toBe(Math.floor(10 * 20 * (1 + (100 + 1) / 200)));
+    expect(magic.evasionMagic).toBe((Math.floor(90 * 0.3 + 100 * 0.7) + 9) * 64);
+    expect(rapid.accuracy).toBe((92 + 9) * 64);
+    expect(rapid.attackSpeedMs).toBe(3600);
+  });
+
+  it("includes Magic style levels when ranking spells without changing spell requirements", () => {
+    const snapshot = makeCombatSnapshot();
+    const catalog = snapshot.combatCatalog!;
+    catalog.equipment = {};
+    catalog.ownedEquipmentIds = [];
+    catalog.prayers = [];
+    catalog.spells = [
+      { id: "melvorD:Standard", name: "Standard", level: 1, maxHit: 20, allowDamageModifiers: true, runesPerCast: [] },
+      { id: "melvorD:Fixed", name: "Fixed", level: 1, maxHit: 29.6, allowDamageModifiers: false, runesPerCast: [] },
+      { id: "melvorD:Locked", name: "Locked", level: 95, maxHit: 100, allowDamageModifiers: true, runesPerCast: [] },
+    ];
+    const loadout = buildVirtualCombatLoadout({ snapshot, mods: emptySimModifiers(), style: "magic", ownedSupplies: {} });
+    expect(loadout.spell?.id).toBe("melvorD:Standard");
+    expect(loadout.maxHit).toBe(Math.floor(200 * (1 + 99 / 200)));
+
+    const fixedSnapshot = makeCombatSnapshot();
+    fixedSnapshot.combatCatalog!.equipment = {};
+    fixedSnapshot.combatCatalog!.ownedEquipmentIds = [];
+    fixedSnapshot.combatCatalog!.prayers = [];
+    fixedSnapshot.combatCatalog!.spells = [catalog.spells[1]!];
+    const fixed = buildVirtualCombatLoadout({
+      snapshot: fixedSnapshot, mods: emptySimModifiers(), style: "magic", ownedSupplies: {},
+    });
+    expect(fixed.maxHit).toBe(296);
+  });
+
    it("counts every guaranteed special hit, but first-hit bonuses only once per attack on each side", () => {
      const snap = makeCombatSnapshot();
      const monster = snap.monsters["melvorF:Aeris"]!;

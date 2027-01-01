@@ -2,6 +2,16 @@
 
 Read this file when simulating combat TTK, idle-safety thresholds, Slayer/Dungeon/Stronghold clears, or rare/special Base Game item acquisition.
 
+## Attack styles and hidden levels
+
+The wiki's [v1.3.1 data, revision 86471](https://wiki.melvoridle.com/index.php?title=Module:GameData/data&oldid=86471) (`_dataVersion.fileVersion = 12094`, `attackStyles[].modifiers.flatHiddenSkillLevel` and `experienceGain`) gives **+6** to Attack for Stab, Strength for Slash, Defence for Block, and Magic for Magic. Each awards its skill alone at ratio 4. Defensive casting instead splits both the bonus (+3 Magic, +3 Defence) and XP (2 each); a loadout awarding only Magic XP uses Magic, not Defensive. Rapid gives `flatAttackInterval = -400` ms and no hidden levels. [Melee § Attack Styles](https://wiki.melvoridle.com/index.php?title=Melee&oldid=85735#Attack_Styles) distinguishes these stat bonuses from equipment requirements.
+
+[Combat § Hidden Skill Levels](https://wiki.melvoridle.com/index.php?title=Combat&oldid=87053#Hidden_Skill_Levels) adds hidden levels to the visible level, even at the cap. Thus a level-99 skill with no other bonuses contributes 105 when its +6 style is selected. Apply this once, before the following calculations in the same [Combat mechanics reference](https://wiki.melvoridle.com/index.php?title=Combat&oldid=87053):
+
+- **Accuracy Rating:** Stab raises effective Attack; Magic raises effective Magic. The `+9` in `(level + 9) × (attack bonus + 64)` is separate. Slash and Block use their own equipment bonuses but do not add hidden Attack.
+- **Max Hit:** Slash raises effective Strength in the melee formula. Magic raises the effective level in `1 + (level + 1) / 200` for standard spells, not fixed-damage Ancient Magicks. Apply this factor when comparing spell damage as well as when calculating the chosen spell's hit.
+- **Evasion Rating:** Block raises Defence for melee and ranged evasion. Both Block and Magic affect magic evasion: use the respective boosted level in `floor(0.3 × Defence + 0.7 × Magic)` before calculating the rating, not a flat increase to the result.
+
 ## Combat Rate & Idle-Safety Formulas (`Character`, `Player`, `CombatManager`)
 
 - **Attack interval (`computeAttackInterval`)**: `roundToTickInterval(modifyAttackInterval(equipmentStats.attackSpeed || 4000))`, clamped `>= 250 ms`.
