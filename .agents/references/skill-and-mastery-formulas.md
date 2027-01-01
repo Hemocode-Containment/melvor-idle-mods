@@ -64,11 +64,11 @@ Read this file when estimating action intervals, XP/hr, Mastery XP/hr, Mastery P
   - **Combat Skill Pets** (`Bruce`, `LilRon`, `Leonardo`, `FinnTheCat`, `Marahute`, `Salem`, `Monkey`, `Asura`): rolled per player damaging attack using `timers.act.maxTicks * 50` as `interval`. `Monkey` (`Prayer`) rolls only when active prayers consume points (`attackCount === 1`); `Asura` (`Slayer`) rolls only while `onSlayerTask`.
 - **Fixed-Weight Pets (`rollForPet`: Dungeons, Monsters, Slayer Areas, Strongholds)**:
   - Per-clear/kill probability: `1 / weight` (expected clears/kills = `weight`):
-    - **Golbin**: `GoldenGolbin` (`Golbin` monster kill).
     - **Slayer Areas**: `Peri` (`Perilous_Peaks`, `weight: 7500`), `Otto` (`Dark_Waters`, `weight: 7500`).
     - **Dungeons**: Base Game dungeons (`weight: 350` early/mid, `200` Volcanic Cave & Infernal Stronghold, `150` Air/Water/Earth/Fire God Dungeons, `5` Into the Mist, `1` Impending Darkness).
     - **Strongholds**: `UndeadStronghold` (`Hades`), `MagicStronghold` (`Caleb`), `DragonStronghold` (`Cindar`), `GodStronghold` (`Maxwell`), `weight: 250`.
 - **Deterministic / Other Base Game Pets**:
+  - **Golden Golbin** (`melvorD:GoldenGolbin`): 42,069 kills, not a per-kill random roll. Count Village Golbins (not Ranged Golbins) and Raid Golbins. If the threshold is reached during a Raid, kill one more Village Golbin to receive the pet. For a Village-only route below the threshold, subtract qualifying kills already made and credited future kills from 42,069, flooring at zero. [Golden Golbin, acquisition](https://wiki.melvoridle.com/w/Golden_Golbin).
   - `Mark` (`melvorF:Mark`): Achieve Level 4 in all Base Game Summoning Marks.
   - `B` (`melvorF:B`): Township tick roll (`1 / (oneDayInTicks * 5)` per tick = 5 days expected).
 
