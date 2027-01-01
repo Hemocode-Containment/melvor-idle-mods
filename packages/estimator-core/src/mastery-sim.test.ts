@@ -190,6 +190,78 @@ describe("simulateSkillMastery", () => {
     expect(prices.get(secret)).toBeCloseTo(6.5 / 3600 / (0.95 * 1.004));
   });
 
+  it("charges the active Pig+Mole tablets and credits only successful food and failure coal", () => {
+    const cook = makeSkill({
+      id: "melvorD:Cooking",
+      masteryActions: [action({
+        id: "melvorD:Salmon", name: "Salmon", productId: "melvorD:Salmon",
+        successChancePct: 75, masteryLevel: 98, masteryXp: xpForLevel(98),
+        inputs: [{ itemId: "melvorD:Raw_Salmon", quantity: 1 }],
+      })],
+    });
+    const sum = makeSkill({
+      id: "melvorD:Summoning",
+      masteryActions: [
+        action({ id: "melvorF:Pig", name: "Pig", levelReq: 25, productId: "melvorF:Summoning_Familiar_Pig" }),
+        action({ id: "melvorF:Mole", name: "Mole", levelReq: 5, productId: "melvorF:Summoning_Familiar_Mole" }),
+      ],
+    });
+    const snapshot = makeSnapshot([cook, sum]);
+    snapshot.activeSummoningSynergyKey = "melvorF:Mole|melvorF:Pig";
+    snapshot.unlockedSummoningSynergies = [snapshot.activeSummoningSynergyKey];
+    const result = simulateSkillMastery({
+      snapshot, skill: cook, mods: emptySimModifiers(), unitHours: new Map(),
+      bankBudget: new Map([
+        ["melvorD:Raw_Salmon", 1e9],
+        ["melvorF:Summoning_Familiar_Pig", 1e9],
+        ["melvorF:Summoning_Familiar_Mole", 1e9],
+      ]),
+    });
+    const mole = result.consumed.get("melvorF:Summoning_Familiar_Mole")!;
+    expect(mole).toBeGreaterThan(0);
+    expect(result.consumed.get("melvorF:Summoning_Familiar_Pig")).toBeCloseTo(2 * mole);
+    expect(result.produced?.get("melvorD:Coal_Ore")).toBeCloseTo(25 * mole);
+    expect(result.produced?.get("melvorD:Salmon")).toBeCloseTo(0.75 * mole);
+  });
+
+  it("accounts for equipped Pig and Monkey dragonhide and tablet use in mastery", () => {
+    const hide = action({
+      id: "melvorF:Red_Dhide_Body",
+      name: "Red Body",
+      category: "melvorF:Dragonhide",
+      masteryLevel: 98,
+      masteryXp: xpForLevel(98),
+      inputs: [{ itemId: "melvorD:Red_Dragonhide", quantity: 3 }],
+    });
+    const craft = makeSkill({ id: "melvorD:Crafting", masteryActions: [hide] });
+    const sum = makeSkill({
+      id: "melvorD:Summoning",
+      masteryActions: [
+        action({ id: "melvorF:Monkey", name: "Monkey", levelReq: 55, productId: "melvorF:Summoning_Familiar_Monkey" }),
+        action({ id: "melvorF:Pig", name: "Pig", levelReq: 25, productId: "melvorF:Summoning_Familiar_Pig" }),
+      ],
+    });
+    const snapshot = makeSnapshot([craft, sum]);
+    snapshot.unlockedSummoningSynergies = ["melvorF:Monkey|melvorF:Pig"];
+    const run = () => simulateSkillMastery({
+      snapshot,
+      skill: craft,
+      mods: emptySimModifiers(),
+      unitHours: new Map(),
+      bankBudget: new Map([
+        ["melvorD:Red_Dragonhide", 100_000_000],
+        ["melvorF:Summoning_Familiar_Monkey", 100_000_000],
+        ["melvorF:Summoning_Familiar_Pig", 100_000_000],
+      ]),
+    });
+    const control = run();
+    snapshot.activeSummoningSynergyKey = "melvorF:Monkey|melvorF:Pig";
+    const active = run();
+    expect(active.consumed.get("melvorD:Red_Dragonhide")!).toBeCloseTo(control.consumed.get("melvorD:Red_Dragonhide")! * 2 / 3, 4);
+    expect(active.consumed.get("melvorF:Summoning_Familiar_Monkey")!).toBeGreaterThan(0);
+    expect(active.consumed.get("melvorF:Summoning_Familiar_Pig")!).toBeCloseTo(active.consumed.get("melvorF:Summoning_Familiar_Monkey")! / 2, 4);
+  });
+
   it("burns Yew before Oak on the live Firemaking save and explains why", () => {
     const skill = fireSkill();
     const snapshot = makeSnapshot([skill]);
