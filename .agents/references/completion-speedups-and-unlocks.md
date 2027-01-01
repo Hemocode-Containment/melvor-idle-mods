@@ -2,6 +2,8 @@
 
 Read this file when ranking long-term time-saving candidate unlocks (`Net Time Saved` and `ROI`) for Base Game completion (`melvorBaseGame`).
 
+Expansion entitlement alone does not establish an owned reward or a profitable detour. See [controlled expansion observations](./expansion-observations.md) for Fishing capes, the Ancient Scythe, and the Ghostly Parrot. Their acquisition routes were not timed; price all prerequisites, equipment tradeoffs, and upkeep before claiming net time saved.
+
 ## Global Speedup Unlocks (Affect Many/All Skills or Combat)
 
 - **Firemaking Mastery & Skillcape**:
