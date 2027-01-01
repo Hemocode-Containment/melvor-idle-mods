@@ -4115,6 +4115,7 @@ export function captureCompletionSnapshot(
       maxHitpoints: maxHp,
       autoEatThresholdPct,
       autoEatEfficiencyPct,
+      activeWastefulRing: activeSetEquippedItems.some((item) => item.id === "melvorF:Wasteful_Ring"),
       damageReductionPct: drPct,
       damageReductionCapPct: Math.max(1, num((gameObj as unknown as { normalDamage?: { resistancCap?: number } }).normalDamage?.resistancCap, 95)),
       passiveSlotUnlocked,

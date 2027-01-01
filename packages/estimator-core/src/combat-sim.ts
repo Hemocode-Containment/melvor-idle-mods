@@ -1638,7 +1638,11 @@ export function evaluateDetailedMonsterFight(params: {
     100,
     Math.floor((baseMaxHp + (loadout.flatMaxHitpoints ?? 0)) * (1 + (loadout.maxHitpointsPct ?? 0) / 100))
   );
-  const autoEatPct = Math.max(0, snapshot.combat.autoEatThresholdPct + mods.autoEatBonusPct);
+  // Live values include the active set's ring; virtual Ring and Passive slots replace it.
+  const virtualWastefulRing = Object.values(loadout.slots).some((item) => item.id === "melvorF:Wasteful_Ring");
+  const wastefulRingDelta = Number(virtualWastefulRing) - Number(snapshot.combat.activeWastefulRing ?? false);
+  const autoEatPct = Math.max(0, snapshot.combat.autoEatThresholdPct + mods.autoEatBonusPct + 5 * wastefulRingDelta);
+  const autoEatEfficiencyPct = snapshot.combat.autoEatEfficiencyPct - 25 * wastefulRingDelta;
   const area = monster.slayerAreaEffect;
   const neg = loadout.slayerAreaNegation;
 
@@ -2651,8 +2655,8 @@ export function evaluateDetailedMonsterFight(params: {
   const regenPerKill = Math.min(remainingDamage, (secondsPerKill / 10) * regenPerTick);
   const foodHpPerKill = remainingDamage - regenPerKill;
   const eatEffMult =
-    snapshot.combat.autoEatEfficiencyPct > 0
-      ? Math.max(0.1, (snapshot.combat.autoEatEfficiencyPct + areaAutoEatEffPct) / 100)
+    autoEatEfficiencyPct > 0
+      ? Math.max(0.1, (autoEatEfficiencyPct + areaAutoEatEffPct) / 100)
       : 1;
   const foodHealBonusMult = Math.max(0.5, 1 + (passiveMods.foodHealingValuePct ?? 0) / 100);
   const netFoodHpPerHour = (foodHpPerKill * 3600) / (effectiveKillSec * eatEffMult * foodHealBonusMult);

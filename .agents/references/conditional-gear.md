@@ -4,6 +4,8 @@ Read this file when modeling base-game equipment whose effect applies only under
 
 The [Combat Passive Slot](https://wiki.melvoridle.com/w/Combat_Passive_Slot) grants passive effects, including modifiers whose conditions are met, but no equipment stats. In [GameData](https://wiki.melvoridle.com/w/Module:GameData/data), `equipmentSlots[].providesEquipStats` is `false` for `melvorD:Passive` and `true` for `melvorD:Gloves`. Thus [Spiked Shell Gloves](https://wiki.melvoridle.com/w/Spiked_Shell_Gloves) keep their 10% Bleed ignore chance in Passive but lose their 8% armour damage reduction. [Guardian Amulet](https://wiki.melvoridle.com/w/Guardian_Amulet) keeps its 5% damage reduction from its `modifiers.flatResistance` ([GameData/data2](https://wiki.melvoridle.com/w/Module:GameData/data2), `items[melvorF:Guardian_Amulet]`).
 
+[Wasteful Ring](https://wiki.melvoridle.com/index.php?title=Wasteful_Ring&oldid=59682) has a passive `+5%` Auto Eat Threshold and `-25%` Auto Eat Efficiency in either the Ring or Passive slot. These modifiers apply while equipped, not while merely owned; virtual swaps must replace the active equipment's contribution rather than retaining or counting it twice.
+
 | Item | Condition | Effect | Model |
 | --- | --- | --- | --- |
 | `Ancient_Sword` | HP below 100% | `-20%` damage (cancels its `+20%`) | always met in combat |

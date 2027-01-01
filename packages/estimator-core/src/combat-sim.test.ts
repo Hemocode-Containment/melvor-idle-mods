@@ -880,6 +880,42 @@ describe("combat-sim", () => {
       expect(fight().playerDps).toBeGreaterThan(50);
     });
 
+    it("replaces the active Wasteful Ring's Auto Eat effects for virtual Ring and Passive swaps", () => {
+      const { snapshot, monster, loadout, equip, fight } = setup();
+      snapshot.combat.maxHitpoints = 1000;
+      snapshot.combat.autoEatThresholdPct = 40;
+      snapshot.combat.autoEatEfficiencyPct = 100;
+      loadout.flatMaxHitpoints = 0;
+      loadout.maxHitpointsPct = 0;
+      monster.minHit = monster.maxHit = 430;
+      const noRing = fight();
+      expect(noRing).toMatchObject({ enemyMaxHitAfterDr: 430, autoEatThresholdHp: 400, isIdleSafe: false });
+      expect(noRing.foodHpPerHour).toBeGreaterThan(0);
+
+      equip("melvorD:Ring", "melvorF:Wasteful_Ring");
+      const added = fight();
+      expect(added).toMatchObject({ autoEatThresholdHp: 450, isIdleSafe: true });
+      expect(added.foodHpPerHour).toBeCloseTo(noRing.foodHpPerHour / 0.75);
+
+      snapshot.combat.activeWastefulRing = true;
+      snapshot.combat.autoEatThresholdPct = 45;
+      snapshot.combat.autoEatEfficiencyPct = 75;
+      const retained = fight();
+      expect(retained.autoEatThresholdHp).toBe(added.autoEatThresholdHp);
+      expect(retained.foodHpPerHour).toBeCloseTo(added.foodHpPerHour);
+
+      delete loadout.slots["melvorD:Ring"];
+      equip("melvorD:Passive", "melvorF:Wasteful_Ring");
+      const moved = fight();
+      expect(moved.autoEatThresholdHp).toBe(added.autoEatThresholdHp);
+      expect(moved.foodHpPerHour).toBeCloseTo(added.foodHpPerHour);
+
+      delete loadout.slots["melvorD:Passive"];
+      const removed = fight();
+      expect(removed).toMatchObject({ autoEatThresholdHp: 400, isIdleSafe: false });
+      expect(removed.foodHpPerHour).toBeCloseTo(noRing.foodHpPerHour);
+    });
+
     it("checks even a rare Cleave tick against auto-eat without discounting it for partial ignore", () => {
       const { snapshot, monster, attack, loadout, equip, fight } = setup();
       snapshot.combat.maxHitpoints = 100;

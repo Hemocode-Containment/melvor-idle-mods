@@ -588,6 +588,8 @@ export interface PlayerCombatSnapshot {
   maxHitpoints: number;
   autoEatThresholdPct: number;
   autoEatEfficiencyPct: number;
+  /** The live Auto Eat values include Wasteful Ring when equipped on the active set. */
+  activeWastefulRing?: boolean;
   damageReductionPct: number;
   attackIntervalMs: number;
   attackType: "melee" | "ranged" | "magic";
