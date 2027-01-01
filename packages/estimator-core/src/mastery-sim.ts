@@ -393,11 +393,13 @@ export function actionDoublingMultiplier(
   masteryLevel: number = act.masteryLevel
 ): number {
   const masteryDblBonus =
-    skill.id === WOODCUTTING_ID || skill.id === MINING_ID || skill.id === FISHING_ID
-      ? (skill.id === FISHING_ID && masteryLevel >= 99 ? 0 : masteryLevel * 0.4)
-      : skill.id === SMITHING_ID
-        ? Math.floor(masteryLevel / 5) * 0.25 + (masteryLevel >= 99 ? 5 : 0)
-        : 0;
+    skill.id === MINING_ID
+      ? Math.floor(Math.min(masteryLevel, 90) / 10) + (masteryLevel >= 99 ? 6 : 0)
+      : skill.id === WOODCUTTING_ID || skill.id === FISHING_ID
+        ? (skill.id === FISHING_ID && masteryLevel >= 99 ? 0 : masteryLevel * 0.4)
+        : skill.id === SMITHING_ID
+          ? Math.floor(masteryLevel / 5) * 0.25 + (masteryLevel >= 99 ? 5 : 0)
+          : 0;
   const dblPct =
     skill.doublingPct +
     mods.globalDoublingPct +
@@ -542,7 +544,9 @@ export function computeItemUnitHours(
         const flatBase = sumRecord(mods.skillFlatBasePrimaryQty, skill.id);
         const flatAdd = sumRecord(mods.skillFlatAdditionalPrimaryQty, skill.id);
         let output = Math.max(1, (act.productQty + flatBase) * dbl + addProd + flatAdd);
-        if (skill.id === FISHING_ID) {
+        if (skill.id === MINING_ID) {
+          output = actionOutputQuantity(skill, act, mods);
+        } else if (skill.id === FISHING_ID) {
           const area = fishingAreaForAction(snapshot, act);
           if (area && !fishingAreaAccessible(snapshot, area)) continue;
           const chances = area && fishingActionChances(snapshot, skill, act, area,

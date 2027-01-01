@@ -824,8 +824,8 @@ describe("currentSkillMethods", () => {
     const methods = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)];
     expect(methods.some((method) => method.sourceId === "melvorD:Thieving")).toBe(false);
     const mining = methods.find((method) => method.id === "skill:melvorD:Mining:melvorD:Copper_Ore")!;
-    expect(mining.outputs["melvorD:Copper_Ore"]).toBeCloseTo(1.004, 9);
-    expect(mining.outputs["melvorD:Topaz"]).toBeCloseTo(0.00502, 9);
+    expect(mining.outputs["melvorD:Copper_Ore"]).toBeCloseTo(1, 9);
+    expect(mining.outputs["melvorD:Topaz"]).toBeCloseTo(0.005, 9);
     const fishing = methods.find((method) => method.id === "skill:melvorD:Fishing:melvorD:Raw_Shrimp")!;
     expect(fishing.outputs["melvorD:Raw_Shrimp"]).toBeCloseTo(0.753, 9);
     expect(fishing.xp["melvorD:Fishing"]).toBeCloseTo(4, 9);

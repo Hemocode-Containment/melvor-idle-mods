@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  actionDoublingMultiplier,
   affectedMasterySkills,
   buildBankAllocations,
   computeDepletionPenaltyHours,
@@ -147,6 +148,21 @@ function bankBudget(snapshot: CompletionSnapshot): Map<string, number> {
 }
 
 describe("simulateSkillMastery", () => {
+  it("applies Mining mastery tiers once on top of skill and route doubling", () => {
+    const rock = action({ id: "melvorD:Copper_Ore", name: "Copper", productId: "melvorD:Copper_Ore" });
+    const skill = makeSkill({ id: "melvorD:Mining", masteryActions: [rock], doublingPct: 5 });
+    const mods = emptySimModifiers();
+    mods.globalDoublingPct = 2;
+    mods.skillDoublingBonusPct[skill.id] = 3;
+    for (const [level, bonus] of [[1, 0], [9, 0], [10, 1], [89, 8], [90, 9], [98, 9], [99, 15]] as const) {
+      expect(actionDoublingMultiplier(skill, rock, mods, level)).toBeCloseTo(1 + (10 + bonus) / 100, 9);
+    }
+    rock.masteryLevel = 90;
+    expect(actionDoublingMultiplier(skill, rock, mods)).toBeCloseTo(1.19, 9);
+    const snapshot = makeSnapshot([skill]);
+    expect(computeItemUnitHours(snapshot, mods).get(rock.productId!)).toBeCloseTo(2 / 3600 / 1.19, 9);
+  });
+
   it("prices Fishing products by the active area roll and rejects locked areas", () => {
     const raw = "melvorD:Raw_Salmon";
     const secret = "melvorD:Raw_Seahorse";

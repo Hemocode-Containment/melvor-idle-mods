@@ -1,3 +1,4 @@
+import { actionDoublingMultiplier } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import { bleedTick, blockedTurns, dotStarts, dotTick, expectedDotTicks, ignoresCombatEffect, meanRoll, outgoingBleedDps } from "./bleed.ts";
 import {
@@ -4132,8 +4133,8 @@ export function simulateCombatCompletion(params: {
         false
       )
     : 0;
-  const mngDbl = 1 + Math.min(100, Math.max(0, (mng?.doublingPct ?? 0) + mods.globalDoublingPct + (mods.skillDoublingBonusPct["melvorD:Mining"] ?? 0))) / 100;
   const essAct = mng?.masteryActions.find((a) => a.id === "melvorD:Rune_Essence" || a.productId === "melvorD:Rune_Essence");
+  const mngDbl = mng && essAct ? actionDoublingMultiplier(mng, essAct, mods) : 1;
   const essIntervalSec = essAct && mng
     ? essAct.currentIntervalMs !== undefined
       ? Math.max(0.25, (essAct.currentIntervalMs * (1 + (mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Mining"] ?? 0)) / 100)) / 1000)

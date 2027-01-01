@@ -800,7 +800,7 @@ describe("currentGpActivities", () => {
       "skill:melvorD:Mining:melvorD:Dragonite_Ore:gem-gloves",
     ]);
     const variant = methods[0]!;
-    const doubling = 1.004;
+    const doubling = 1;
     expect(variant.outputs["melvorD:Dragonite_Ore"]).toBeCloseTo(doubling, 9);
     expect(variant.outputs["melvorD:Topaz"]).toBeCloseTo(0.5 * doubling, 9);
     expect(variant.outputs["melvorD:Sapphire"]).toBeCloseTo(0.175 * doubling, 9);

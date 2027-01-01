@@ -10,7 +10,7 @@ import {
 import type { CombatGrindCredit, ScheduledFight } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
 import { addCredit, evaluateStrongholdClear } from "./pets-sim.ts";
-import { effectiveActionIntervalMs } from "./mastery-sim.ts";
+import { actionDoublingMultiplier, effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import { createCurrentMethodsJob, indexCurrentMethods, type CurrentMethods } from "./current-methods.ts";
 import { createGpComparisonJob } from "./current-gp-comparison.ts";
@@ -219,9 +219,9 @@ export function estimateDynamicGpEconomy(params: {
   const mngSkill = snapshot.skills["melvorD:Mining"];
   if (mngSkill && mngSkill.masteryActions.length > 0) {
     const mngLvl = skLvl("melvorD:Mining");
-    const mngDbl = effDbl("melvorD:Mining");
     for (const act of mngSkill.masteryActions) {
       if (act.levelReq > mngLvl || act.giveGems === false) continue;
+      const mngDbl = actionDoublingMultiplier(mngSkill, act, mods, 99);
       const intHr = actionHr(mngSkill, act);
       const oreSellGp = act.productId ? (snapshot.items[act.productId]?.sellsForGp ?? 0) : 0;
       const rate = (oreSellGp * Math.max(1, act.productQty) * mngDbl + Math.max(0, avgGemGp * mngDbl - GEM_GLOVES_GP_PER_CHARGE)) / Math.max(1e-6, intHr);
@@ -375,8 +375,8 @@ export function estimateDynamicGpEconomy(params: {
       skLvl("melvorD:Woodcutting") >= logAct.levelReq
     ) {
       const logHr = actionHr(wc, logAct) / Math.max(1, (logAct.productQty || 1) * effDbl("melvorD:Woodcutting"));
-      const oreHr = actionHr(mng, oreAct) / Math.max(1, (oreAct.productQty || 1) * mngDbl);
-      const coalHr = coalAct ? actionHr(mng, coalAct) / Math.max(1, (coalAct.productQty || 1) * mngDbl) : oreHr * 0.5;
+      const oreHr = actionHr(mng, oreAct) / Math.max(1, (oreAct.productQty || 1) * actionDoublingMultiplier(mng, oreAct, mods, 99));
+      const coalHr = coalAct ? actionHr(mng, coalAct) / Math.max(1, (coalAct.productQty || 1) * actionDoublingMultiplier(mng, coalAct, mods, 99)) : oreHr * 0.5;
       const coalScale = Math.max(0, 1 + mods.smithingCoalCostPct / 100);
       const smtPres = effPres("melvorD:Smithing");
       const barInputsHr = barAct.inputs.reduce(
