@@ -180,8 +180,8 @@ function makeFishingSaleSnapshot(): CompletionSnapshot {
     id: fishId,
     name: "Fish",
     levelReq: 1,
-    masteryLevel: 99,
-    masteryXp: 13_034_431,
+    masteryLevel: 1,
+    masteryXp: 0,
     baseIntervalMs: 1000,
     baseXp: 10,
     productId: fishId,
@@ -521,6 +521,7 @@ describe("items-sim", () => {
       remainingMonstersHours: 0,
     }).itemsRng.expectedHours;
 
+    snap.fishingSecretAreaUnlocked = true;
     snap.skillCatalog = {
       ...snap.skillCatalog!,
       fishingAreas: [{ id: "melvorD:SecretArea", name: "Secret", isSecret: true, fishChance: 70, junkChance: 10, specialChance: 20, fishIds: [] }],
@@ -839,6 +840,8 @@ describe("items-sim", () => {
 
     expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });
     bottle.discovered = true;
+    expect(run().bestMethodName).toBe("Mining + Gem Gloves");
+    snapshot.fishingSecretAreaUnlocked = true;
     expect(run().bestMethodName).toBe("Fishing (Fish)");
     gear.equipped = false;
     expect(run()).toMatchObject({ bestMethodName: "Mining + Gem Gloves", activeGpPerHour: 650_000 });

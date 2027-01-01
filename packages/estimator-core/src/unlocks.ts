@@ -1856,10 +1856,14 @@ function buildStaticGearAndFeatureCandidates(
 
   // Ancient Ring of Mastery / Skills: Secret Area geometric expectation from live fishingAreas & fishingSpecialWeights.
   const fish = s.skills[FISHING_SKILL_ID];
-  const bottleOwned =
-    Boolean(s.fishingSecretAreaUnlocked) ||
-    (s.items["melvorD:Message_In_A_Bottle"]?.bankQty ?? 0) > 0 ||
-    Boolean(s.items["melvorD:Message_In_A_Bottle"]?.discovered);
+  const bottleBanked = (s.items["melvorD:Message_In_A_Bottle"]?.bankQty ?? 0) > 0;
+  const secretAreaSteps = s.fishingSecretAreaUnlocked
+    ? ["Fish Seahorse in Secret Area (Lv 15+)"]
+    : [
+        ...(bottleBanked ? [] : ["Obtain Message in a Bottle"]),
+        "Read Message in a Bottle in the Bank",
+        "Fish Seahorse in Secret Area (Lv 15+)",
+      ];
   const secretArea = s.skillCatalog?.fishingAreas?.find((a) => a.isSecret);
   const secretFishActs = (fish?.masteryActions ?? []).filter((a) =>
     secretArea?.fishIds?.includes(a.id)
@@ -1879,7 +1883,7 @@ function buildStaticGearAndFeatureCandidates(
   const aromWeightEntry = s.skillCatalog?.fishingSpecialWeights?.find((w) => w.itemId === "melvorD:Ancient_Ring_Of_Mastery");
   const bottleInvProb = bottleWeightEntry && bottleWeightEntry.weight > 0 ? bottleWeightEntry.totalWeight / bottleWeightEntry.weight : 672.2;
   const ringInvProb = aromWeightEntry && aromWeightEntry.weight > 0 ? aromWeightEntry.totalWeight / aromWeightEntry.weight : 6722;
-  const bottleHrs = bottleOwned
+  const bottleHrs = s.fishingSecretAreaUnlocked || bottleBanked
     ? 0
     // Same per-catch special probability as the ring leg: live Secret Area specialChance (or the 5%
     // fallback) shifted by global modifiers and scaled by the extra-special multiplier.
@@ -1895,11 +1899,7 @@ function buildStaticGearAndFeatureCandidates(
       earlyPenaltyHours: Math.max(1, ringExpectedHrs * 0.25),
       scaleByRemainingFraction: true,
       prepTargetSkillId: FISHING_SKILL_ID,
-      prerequisites: [
-        bottleOwned
-          ? "Fish Seahorse in Secret Area (Lv 15+)"
-          : "Fish Message in a Bottle, then farm Secret Area (Seahorse)",
-      ],
+      prerequisites: secretAreaSteps,
       applyModifiers: (m) => {
         applyItemModifiersOrFallback(s, "melvorD:Ancient_Ring_Of_Mastery", m, (mods) => {
           mods.globalMasteryXpPct += 7;
@@ -1919,9 +1919,7 @@ function buildStaticGearAndFeatureCandidates(
       earlyPenaltyHours: Math.max(1, ringExpectedHrs * 0.25),
       scaleByRemainingFraction: true,
       prepTargetSkillId: FISHING_SKILL_ID,
-      prerequisites: [
-        bottleOwned ? "Fish special-drop Secret Area waters" : "Unlock Secret Area with Message in a Bottle",
-      ],
+      prerequisites: secretAreaSteps,
       applyModifiers: (m) => {
         applyItemModifiersOrFallback(s, "melvorD:Ancient_Ring_Of_Skills", m, (mods) => {
           mods.nonCombatSkillXpPct += 8;

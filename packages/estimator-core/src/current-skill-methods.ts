@@ -17,7 +17,9 @@ import {
   cookingSuccessRatio,
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
-  fishingCatchChances,
+  fishingAreaAccessible,
+  fishingAreaForAction,
+  fishingActionChances,
   masteryFormulaCounts,
   masteryXpPerAction,
   modifyXp,
@@ -307,30 +309,25 @@ export function fishingActionBatch(
   mods: SimModifiers = emptySimModifiers()
 ): SkillingActionBatch | undefined {
   if (skill.id !== FISHING_ID || act.levelReq > skill.level) return undefined;
-  const area = snapshot.skillCatalog?.fishingAreas.find((candidate) => candidate.fishIds.includes(act.id));
+  const area = fishingAreaForAction(snapshot, act);
   let fishChance = 1;
+  let junkChance = 0;
   if (area) {
-    if (area.isSecret) {
-      const unlocked =
-        Boolean(snapshot.fishingSecretAreaUnlocked) ||
-        Boolean(snapshot.items["melvorD:Message_In_A_Bottle"]?.discovered);
-      if (!unlocked) return undefined;
-    }
-    if (area.requiredItemId && !snapshot.items[area.requiredItemId]?.equipped) return undefined;
-    fishChance = fishingCatchChances(
-      area,
-      snapshot.globalModifiers.cannotFishJunk,
-      snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct
-    ).fish;
+    if (!fishingAreaAccessible(snapshot, area)) return undefined;
+    const chances = fishingActionChances(snapshot, skill, act, area,
+      snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+    if (!chances) return undefined;
+    fishChance = chances.fish;
+    junkChance = chances.junk;
   }
-  if (!(fishChance > 0)) return undefined;
   const intervalMs = actionIntervalMs(snapshot, skill, act, mods);
   const outputs: Record<string, number> = {};
   if (act.productId) {
     addQuantity(outputs, act.productId, actionOutputQuantity(skill, act, mods) * fishChance);
   }
   const xp: Record<string, number> = {
-    [skill.id]: actionXp(snapshot, skill, act, mods, 0, fishChance),
+    [skill.id]: actionXp(snapshot, skill, act, mods, 0, 1 - junkChance) +
+      modifyXp(1, skillXpPct(skill, mods), snapshot.globalModifiers.halveSkillXp) * junkChance,
   };
   const strengthXp = STRENGTH_XP_BY_FISH[act.id];
   const strength = snapshot.skills["melvorD:Strength"];

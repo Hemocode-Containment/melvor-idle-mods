@@ -4173,8 +4173,7 @@ export function simulateCombatCompletion(params: {
   const slayerResupplyPrayPerHr = slayerRates.slayerCoinsPerHour * 0.5;
   const skelFishAct = fish?.masteryActions.find((a) => a.id === "melvorD:Raw_Skeleton_Fish" || a.productId === "melvorD:Raw_Skeleton_Fish");
   let skelFishPrayPerHr = 0;
-  const secretFishUnlocked = Boolean(snapshot.fishingSecretAreaUnlocked) || Boolean(snapshot.items["melvorD:Message_In_A_Bottle"]?.discovered);
-  if (skelFishAct && fish && fish.level >= skelFishAct.levelReq && secretFishUnlocked) {
+  if (skelFishAct && fish && fish.level >= skelFishAct.levelReq && snapshot.fishingSecretAreaUnlocked) {
     const skelSec =
       skelFishAct.currentIntervalMs !== undefined
         ? Math.max(0.25, (skelFishAct.currentIntervalMs * (1 + (mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100)) / 1000)

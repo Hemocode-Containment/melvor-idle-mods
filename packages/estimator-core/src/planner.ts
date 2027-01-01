@@ -25,7 +25,9 @@ import {
   DEFAULT_THIEVING_PERCEPTION,
   bestMultiTreeSelection,
   cookingSuccessRatio,
-  fishingCatchChances,
+  fishingActionChances,
+  fishingAreaAccessible,
+  fishingAreaForAction,
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
@@ -92,6 +94,17 @@ function bestActionForLevel(
   let bestScore = -1;
   for (const act of skill.masteryActions) {
     if (act.levelReq > level) continue;
+    let baseExpectedXp = act.baseXp;
+    if (skill.id === "melvorD:Fishing") {
+      const area = fishingAreaForAction(snapshot, act);
+      if (area) {
+        if (!fishingAreaAccessible(snapshot, area)) continue;
+        const chances = fishingActionChances(snapshot, skill, act, area,
+          snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+        if (!chances) continue;
+        baseExpectedXp = act.baseXp * (1 - chances.junk) + chances.junk;
+      }
+    }
     let sec = Math.max(0.25, act.baseIntervalMs / 1000);
     if (skill.id === "melvorD:Thieving") {
       const stealth =
@@ -113,13 +126,13 @@ function bestActionForLevel(
         stunAvoidancePct: snapshot.globalModifiers.thievingStunAvoidancePct ?? 0,
       }).expectedSecondsPerSuccess;
     }
-    const xpPerSec = act.baseXp / sec;
+    const xpPerSec = baseExpectedXp / sec;
     if (xpPerSec > bestScore) {
       bestScore = xpPerSec;
       best = act;
     }
   }
-  return best ?? skill.masteryActions[0];
+  return best ?? (skill.id === "melvorD:Fishing" ? undefined : skill.masteryActions[0]);
 }
 
 function estimateSingleNonCombatSkillHours(
@@ -216,15 +229,10 @@ function estimateSingleNonCombatSkillHours(
       if (skill.id === "melvorD:Cooking") {
         successFactor = Math.max(0.5, cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct));
       } else if (skill.id === "melvorD:Fishing") {
-        const area = snapshot.skillCatalog?.fishingAreas.find((a) => a.fishIds.includes(act.id));
-        if (area && area.fishChance > 0) {
-          const chances = fishingCatchChances(
-            area,
-            snapshot.globalModifiers.cannotFishJunk,
-            snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct
-          );
-          successFactor = Math.max(0.5, Math.min(1, chances.fish));
-        }
+        const area = fishingAreaForAction(snapshot, act);
+        const chances = area && fishingActionChances(snapshot, skill, act, area,
+          snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+        if (chances) successFactor = 1 - chances.junk;
       }
       const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor;
       xpPerHour = (xpPerAct * 3600) / intervalSec;

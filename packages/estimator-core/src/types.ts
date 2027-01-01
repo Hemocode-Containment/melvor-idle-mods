@@ -224,6 +224,8 @@ export interface BaseItemSnapshot {
   discovered: boolean;
   bankQty: number;
   equipped: boolean;
+  /** Owned through an equipment set, but not worn in the selected set. */
+  inactiveSetOnly?: boolean;
   sellsForGp: number;
   type: string;
   category: string;

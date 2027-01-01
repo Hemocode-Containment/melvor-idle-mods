@@ -8,6 +8,9 @@ import {
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
+  fishingActionChances,
+  fishingAreaAccessible,
+  fishingAreaForAction,
   masteryFormulaCounts,
   masteryTokenPoolXpPerAction,
   masteryXpPerAction,
@@ -388,7 +391,7 @@ export function actionDoublingMultiplier(
 ): number {
   const masteryDblBonus =
     skill.id === WOODCUTTING_ID || skill.id === MINING_ID || skill.id === FISHING_ID
-      ? masteryLevel * 0.4
+      ? (skill.id === FISHING_ID && masteryLevel >= 99 ? 0 : masteryLevel * 0.4)
       : skill.id === SMITHING_ID
         ? Math.floor(masteryLevel / 5) * 0.25 + (masteryLevel >= 99 ? 5 : 0)
         : 0;
@@ -397,7 +400,9 @@ export function actionDoublingMultiplier(
     mods.globalDoublingPct +
     (mods.skillDoublingBonusPct[skill.id] ?? 0) +
     masteryDblBonus;
-  return effectiveDoublingMultiplier(dblPct, false) * (mods.skillDoubleItemsFlag[skill.id] ? 2 : 1);
+  return effectiveDoublingMultiplier(dblPct, false) *
+    (skill.id === FISHING_ID && masteryLevel >= 99 ? 2 : 1) *
+    (mods.skillDoubleItemsFlag[skill.id] ? 2 : 1);
 }
 
 /**
@@ -525,7 +530,17 @@ export function computeItemUnitHours(
         const addProd = sumRecord(mods.skillAdditionalProductPct, skill.id) / 100;
         const flatBase = sumRecord(mods.skillFlatBasePrimaryQty, skill.id);
         const flatAdd = sumRecord(mods.skillFlatAdditionalPrimaryQty, skill.id);
-        const h = (intervalH + inputsH) / Math.max(1, (act.productQty + flatBase) * dbl + addProd + flatAdd);
+        let output = Math.max(1, (act.productQty + flatBase) * dbl + addProd + flatAdd);
+        if (skill.id === FISHING_ID) {
+          const area = fishingAreaForAction(snapshot, act);
+          if (area && !fishingAreaAccessible(snapshot, area)) continue;
+          const chances = area && fishingActionChances(snapshot, skill, act, area,
+            snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+          if (area && !chances) continue;
+          output = actionOutputQuantity(skill, act, mods) * (chances?.fish ?? 1);
+          if (!(output > 0)) continue;
+        }
+        const h = (intervalH + inputsH) / output;
         const cur = map.get(act.productId);
         if (cur === undefined || h < cur) {
           if (cur !== undefined && cur > 0) {

@@ -1,5 +1,5 @@
 import type { CombatStyle } from "./combat-sim.ts";
-import type { RngRangeHours, SkillSnapshot } from "./types.ts";
+import type { CompletionSnapshot, MasteryActionSnapshot, RngRangeHours, SkillSnapshot } from "./types.ts";
 
 export const TICK_INTERVAL_MS = 50;
 export const MIN_ACTION_INTERVAL_MS = 250;
@@ -31,6 +31,43 @@ export const FALLBACK_COOKING_SUCCESS_PCT = 70;
 /** Chance a Cooking attempt produces either food outcome. Captured chance includes live bonuses. */
 export function cookingSuccessRatio(capturedPct: number | undefined, extraPct = 0): number {
   return Math.min(1, Math.max(0, ((capturedPct ?? FALLBACK_COOKING_SUCCESS_PCT) + extraPct) / 100));
+}
+
+type FishingArea = NonNullable<CompletionSnapshot["skillCatalog"]>["fishingAreas"][number];
+
+/** A banked or previously discovered item is not an active Fishing unlock. */
+export function fishingAreaAccessible(snapshot: CompletionSnapshot, area: FishingArea): boolean {
+  if (area.isSecret && !snapshot.fishingSecretAreaUnlocked) return false;
+  if (!area.requiredItemId) return true;
+  const gear = snapshot.items[area.requiredItemId];
+  return Boolean(gear?.equipped && !gear.inactiveSetOnly);
+}
+
+/** Match both recipe IDs and product IDs in captured or reconstructed catalogs. */
+export function fishingAreaForAction(snapshot: CompletionSnapshot, act: MasteryActionSnapshot): FishingArea | undefined {
+  return snapshot.skillCatalog?.fishingAreas.find(
+    (area) => area.fishIds.includes(act.id) || (act.productId !== undefined && area.fishIds.includes(act.productId))
+  );
+}
+
+/**
+ * Evaluate a raw area for the selected fish, not the live roll for another selected action.
+ * M50 with junk still possible is unresolved: the wiki does not establish which outcome the
+ * bonus displaces. Do not publish a point estimate for that combination.
+ */
+export function fishingActionChances(
+  snapshot: CompletionSnapshot,
+  skill: SkillSnapshot,
+  act: MasteryActionSnapshot,
+  area: FishingArea,
+  specialShiftPct = 0,
+  masteryLevel = act.masteryLevel,
+  poolXp = skill.masteryPoolXp
+): { fish: number; junk: number; special: number } | undefined {
+  const noJunk = snapshot.globalModifiers.cannotFishJunk || masteryLevel >= 65 ||
+    (skill.baseMasteryPoolCap > 0 && poolXp >= skill.baseMasteryPoolCap * 0.25);
+  if (masteryLevel >= 50 && !noJunk && area.junkChance > 0) return undefined;
+  return fishingCatchChances(area, noJunk, specialShiftPct + (masteryLevel >= 50 ? 3 : 0));
 }
 
 /** The three mutually exclusive outcomes of an area roll, after reassigning junk and shifting specials. */

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createCompletionPlanJob, xpForLevel } from "@melvor-idle-mods/estimator-core";
 import { buildVirtualCombatLoadout } from "../../../estimator-core/src/combat-sim.ts";
 import { emptySimModifiers } from "../../../estimator-core/src/mastery-sim.ts";
+import { fishingActionBatch } from "../../../estimator-core/src/current-skill-methods.ts";
 import { buildSummoningSynergies, type CapeCatalogV2 } from "./catalog-capture.ts";
 import { decodeSave } from "./decode.ts";
 import { buildSnapshotFromSave } from "./game-adapter.ts";
@@ -81,6 +82,24 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     player.equipmentSet = 0;
     expect(buildSnapshotFromSave(save, catalog).combat.dragonBurnChancePct).toBe(10);
   });
+  it("requires Barbarian Gloves in the selected equipment set", () => {
+    const save = createSyntheticParsedSave({
+      skills: { "melvorD:Fishing": { xp: 22_406, unlocked: true } },
+      equipment: [{ slot: "melvorD:Gloves", item: "melvorD:Barbarian_Gloves" }],
+    });
+    const player = save.combat.player;
+    player.equipmentSets.push({ equipment: [], spells: {}, prayers: [] });
+    const catchSalmon = (selected: number) => {
+      player.equipmentSet = selected;
+      const snapshot = buildSnapshotFromSave(save, catalog);
+      const skill = snapshot.skills["melvorD:Fishing"]!;
+      const action = skill.masteryActions.find((a) => a.id === "melvorD:Leaping_Salmon")!;
+      return fishingActionBatch(snapshot, skill, action);
+    };
+    expect(catchSalmon(1)).toBeUndefined();
+    expect(catchSalmon(0)?.outputs["melvorD:Leaping_Salmon"]).toBeGreaterThan(0);
+  });
+
   it("restores committed Fishing area fish IDs and access metadata in the snapshot", () => {
     const snap = buildSnapshotFromSave(createSyntheticParsedSave({}), catalog);
     const areas = snap.skillCatalog?.fishingAreas ?? [];

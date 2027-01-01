@@ -270,8 +270,8 @@ describe("currentSkillMethods", () => {
           "melvorD:Message_In_A_Bottle": {
             id: "melvorD:Message_In_A_Bottle",
             name: "Message in a Bottle",
-            discovered: false,
-            bankQty: 0,
+            discovered: true,
+            bankQty: 1,
             equipped: false,
             sellsForGp: 0,
             type: "Special",
@@ -721,7 +721,40 @@ describe("currentSkillMethods", () => {
     expect(mining.outputs["melvorD:Topaz"]).toBeCloseTo(0.00502, 9);
     const fishing = methods.find((method) => method.id === "skill:melvorD:Fishing:melvorD:Raw_Shrimp")!;
     expect(fishing.outputs["melvorD:Raw_Shrimp"]).toBeCloseTo(0.753, 9);
-    expect(fishing.xp["melvorD:Fishing"]).toBeCloseTo(3.75, 9);
+    expect(fishing.xp["melvorD:Fishing"]).toBeCloseTo(4, 9);
+  });
+
+  it("uses the selected fish mastery and Melvor pool for junk and special XP", () => {
+    const fishId = "melvorD:Raw_Salmon";
+    const skill = makeSkill("melvorD:Fishing", "Fishing", {
+      masteryActions: [makeAction(fishId, "Salmon", { baseXp: 40, productId: fishId })],
+      baseMasteryPoolCap: 20_000_000,
+    });
+    const snapshot = makeSnapshot({ [skill.id]: skill }, {
+      skillCatalog: {
+        fishingAreas: [{ id: "melvorD:LemvorPier", name: "Lemvor Pier", isSecret: false,
+          fishChance: 70, junkChance: 29, specialChance: 1, fishIds: [fishId] }],
+        fishingSpecialWeights: [], miningGemWeights: [], herbloreTierMasteryLevels: [], summoningMarkLevels: [],
+      },
+    });
+    const method = () => [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((entry) => entry.id === `skill:${skill.id}:${fishId}`);
+    expect(method()?.xp[skill.id]).toBeCloseTo(40 * 0.71 + 0.29);
+    skill.masteryPoolXp = 4_999_999;
+    expect(method()?.outputs[fishId]).toBeCloseTo(0.7 * 1.004);
+    skill.masteryPoolXp = 5_000_000;
+    expect(method()?.xp[skill.id]).toBeCloseTo(40);
+    expect(method()?.outputs[fishId]).toBeCloseTo(0.99 * 1.004);
+    skill.masteryPoolXp = 0;
+    skill.masteryActions[0]!.masteryLevel = 64;
+    expect(method()).toBeUndefined();
+    skill.masteryActions[0]!.masteryLevel = 65;
+    expect(method()?.xp[skill.id]).toBeCloseTo(40);
+    expect(method()?.outputs[fishId]).toBeCloseTo(0.96 * 1.26);
+    skill.masteryActions[0]!.masteryLevel = 99;
+    expect(method()?.outputs[fishId]).toBeCloseTo(0.96 * 2);
+    skill.doublingPct = 20;
+    expect(method()?.outputs[fishId]).toBeCloseTo(0.96 * 2 * 1.2);
   });
 
   it("shifts raw fish and both Barbarian Fishing XP rates using live and simulated special chance", () => {
@@ -764,7 +797,7 @@ describe("currentSkillMethods", () => {
     const [method] = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, undefined, mods)];
     // Both shifts come out of the 75% raw catch chance; level 1 mastery adds 0.4% doubling on a catch.
     expect(method?.outputs["melvorD:Leaping_Trout"]).toBeCloseTo(0.6024, 9);
-    expect(method?.xp["melvorD:Fishing"]).toBeCloseTo(12, 9);
+    expect(method?.xp["melvorD:Fishing"]).toBeCloseTo(17.15, 9);
     expect(method?.xp["melvorD:Strength"]).toBeCloseTo(6, 9);
   });
 });

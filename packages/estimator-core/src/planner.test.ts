@@ -2902,15 +2902,15 @@ describe("planner", () => {
     expect(xpResult.reuseContext.finalGpEconomy.activeGpFarmHours).toBeGreaterThan(base.finalGpEconomy.activeGpFarmHours);
   });
 
-  it("projects slower Fishing XP and more mastery credit when specials displace fish", () => {
+  it("keeps Fishing XP unchanged when specials displace fish", () => {
     const fishingId = "melvorD:Fishing";
     const fishId = "melvorD:Raw_Shrimp";
     const remainingXp = 80_000;
     const action = makeAdviceAction(fishId, "Shrimp", {
       baseXp: 100,
       baseIntervalMs: 3600,
-      masteryLevel: 50,
-      masteryXp: xpForLevel(50),
+      masteryLevel: 1,
+      masteryXp: 0,
       productId: fishId,
     });
     const snapshot = makeAdviceSnapshot(true);
@@ -2950,11 +2950,11 @@ describe("planner", () => {
     const hours = (result: typeof fresh, key: "skills" | "mastery") =>
       result.categories.find((category) => category.key === key)!.remainingActiveHours;
 
-    // One thousand attempts per hour; the two 10-point shifts reduce 90% fish to 80%, then 70%.
-    expect(hours(baseline, "skills")).toBeCloseTo(remainingXp / 80_000);
-    expect(hours(fresh, "skills")).toBeCloseTo(remainingXp / 70_000);
+    // Specials and fish award full XP; the 10% junk roll awards 1 XP.
+    expect(hours(baseline, "skills")).toBeCloseTo(remainingXp / 90_100);
+    expect(hours(fresh, "skills")).toBeCloseTo(remainingXp / 90_100);
     expect(hours(reused, "skills")).toBeCloseTo(hours(fresh, "skills"));
-    expect(hours(fresh, "mastery")).toBeLessThan(hours(baseline, "mastery"));
+    expect(hours(fresh, "mastery")).toBeCloseTo(hours(baseline, "mastery"));
     expect(hours(reused, "mastery")).toBeCloseTo(hours(fresh, "mastery"));
   });
 

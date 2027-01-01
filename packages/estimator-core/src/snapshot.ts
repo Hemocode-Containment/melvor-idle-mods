@@ -3282,6 +3282,7 @@ function buildItemsSnapshot(
   gameObj: Game,
   catalog: StaticBaseCatalog,
   anySetEquippedIds: Set<string>,
+  activeSetEquippedItems: readonly EquipmentItem[],
   skills: Record<string, SkillSnapshot>
 ): { items: Record<string, BaseItemSnapshot>; ownedEquipmentIds: string[] } {
   const items: Record<string, BaseItemSnapshot> = {};
@@ -3412,6 +3413,9 @@ function buildItemsSnapshot(
       discovered: findCount > 0,
       bankQty,
       equipped,
+      ...(anySetEquippedIds.has(tpl.id) && !activeSetEquippedItems.some((item) => item.id === tpl.id)
+        ? { inactiveSetOnly: true }
+        : {}),
       sellsForGp: tpl.sellsForGp,
       type: tpl.type,
       category: tpl.category,
@@ -3652,7 +3656,7 @@ export function captureCompletionSnapshot(
   const catalog = catalogOverride ?? getStaticBaseCatalog(gameObj);
   const { anySetEquippedIds, activeSetEquippedItems } = collectAllEquippedSetItemIds(gameObj);
   const skills = buildSkillsSnapshot(gameObj);
-  const { items, ownedEquipmentIds } = buildItemsSnapshot(gameObj, catalog, anySetEquippedIds, skills);
+  const { items, ownedEquipmentIds } = buildItemsSnapshot(gameObj, catalog, anySetEquippedIds, activeSetEquippedItems, skills);
   const { monsters, dungeons } = buildMonstersAndDungeons(gameObj, catalog);
   const pets = buildPetsSnapshot(gameObj, catalog);
   const passiveModifiers = computePassiveCombatModifiers(gameObj, activeSetEquippedItems);

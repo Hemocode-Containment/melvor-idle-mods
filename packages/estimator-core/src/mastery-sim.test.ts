@@ -147,6 +147,33 @@ function bankBudget(snapshot: CompletionSnapshot): Map<string, number> {
 }
 
 describe("simulateSkillMastery", () => {
+  it("prices Fishing products by the active area roll and rejects locked areas", () => {
+    const raw = "melvorD:Raw_Salmon";
+    const secret = "melvorD:Raw_Seahorse";
+    const fish = makeSkill({ id: "melvorD:Fishing", masteryActions: [
+      action({ id: raw, name: "Salmon", productId: raw, baseIntervalMs: 7000 }),
+      action({ id: secret, name: "Seahorse", productId: secret, baseIntervalMs: 6500 }),
+    ] });
+    const snapshot = makeSnapshot([fish]);
+    snapshot.skillCatalog = {
+      fishingAreas: [
+        { id: "melvorD:LemvorPier", name: "Lemvor Pier", isSecret: false,
+          fishChance: 70, junkChance: 29, specialChance: 1, fishIds: [raw] },
+        { id: "melvorD:SecretArea", name: "Secret", isSecret: true,
+          fishChance: 95, junkChance: 0, specialChance: 5, fishIds: [secret] },
+      ],
+      fishingSpecialWeights: [], miningGemWeights: [], herbloreTierMasteryLevels: [], summoningMarkLevels: [],
+    };
+    let prices = computeItemUnitHours(snapshot, emptySimModifiers());
+    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.7 * 1.004));
+    expect(prices.has(secret)).toBe(false);
+    snapshot.fishingSecretAreaUnlocked = true;
+    fish.masteryPoolXp = fish.baseMasteryPoolCap / 4;
+    prices = computeItemUnitHours(snapshot, emptySimModifiers());
+    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.99 * 1.004));
+    expect(prices.get(secret)).toBeCloseTo(6.5 / 3600 / (0.95 * 1.004));
+  });
+
   it("burns Yew before Oak on the live Firemaking save and explains why", () => {
     const skill = fireSkill();
     const snapshot = makeSnapshot([skill]);

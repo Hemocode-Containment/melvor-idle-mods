@@ -677,7 +677,7 @@ describe("currentGpActivities", () => {
       "melvorF:Summoning_Familiar_Octopus": 2,
       "melvorF:Summoning_Familiar_Pig": 1,
     });
-    expect(variant.xp["melvorD:Fishing"]).toBeCloseTo(190 * 0.9, 9);
+    expect(variant.xp["melvorD:Fishing"]).toBeCloseTo(190 * 0.9 + 0.1, 9);
     expect(variant.xp["melvorD:Summoning"]).toBeGreaterThan(0);
     expect(variant.hours).toBeCloseTo(6000 / 3_600_000, 9);
     expect(variant.gp).toBe(0);
