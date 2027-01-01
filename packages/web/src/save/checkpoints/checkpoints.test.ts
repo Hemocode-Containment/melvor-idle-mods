@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
 import { xpToLevel } from "@melvor-idle-mods/save-parser";
 import { computeBankSlotAdvice } from "../../advice/bank-slot.ts";
+import { evaluateBestMonsterFight } from "../../../../estimator-core/src/combat-sim.ts";
+import { emptySimModifiers } from "../../../../estimator-core/src/mastery-sim.ts";
 import type { CapeCatalogV2 } from "../catalog-capture.ts";
 import { decodeSave } from "../decode.ts";
 import { buildSnapshotFromSave } from "../game-adapter.ts";
@@ -109,7 +111,85 @@ function collectFallbackIds(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
+describe("Town Hall save reconstruction", () => {
+  it.each([
+    [0, 0, 0],
+    [1, 10, 189_052],
+    [8, 80, 1_512_420],
+  ])("reconstructs %i fully efficient Halls", (halls, taxRate, gpPerHour) => {
+    const parsed = decodeSave(readCheckpoint("economy"));
+    const specific = parsed.skills["melvorD:Township"]!.skillSpecific as {
+      biomes: Record<string, { buildingsBuilt: Record<string, number>; buildingEfficiency: Record<string, number> }>;
+    };
+    const grasslands = specific.biomes["melvorF:Grasslands"]!;
+    if (halls > 0) {
+      grasslands.buildingsBuilt["melvorF:Town_Hall"] = halls;
+      grasslands.buildingEfficiency["melvorF:Town_Hall"] = 100;
+    }
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.townshipPopulation).toBe(126_035);
+    expect(snapshot.townHallCount).toBe(halls);
+    expect(snapshot.townshipCatalog?.taxRate).toBe(taxRate);
+    expect(snapshot.townshipGpPerHour).toBe(gpPerHour);
+  });
+
+  it("retains Township GP production modifiers for fully efficient Halls", () => {
+    const parsed = decodeSave(readCheckpoint("economy"));
+    const specific = parsed.skills["melvorD:Township"]!.skillSpecific as {
+      townData: { season: string };
+      biomes: Record<string, { buildingsBuilt: Record<string, number>; buildingEfficiency: Record<string, number> }>;
+    };
+    specific.townData.season = "melvorF:Summer";
+    const grasslands = specific.biomes["melvorF:Grasslands"]!;
+    grasslands.buildingsBuilt["melvorF:Town_Hall"] = 1;
+    grasslands.buildingEfficiency["melvorF:Town_Hall"] = 100;
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.townshipCatalog?.taxRate).toBe(10);
+    expect(snapshot.townshipGpPerHour).toBe(Math.floor(snapshot.townshipPopulation! * 1.5 * 1.25));
+  });
+
+  it("does not report a tax or GP rate for a degraded Hall", () => {
+    const parsed = decodeSave(readCheckpoint("economy"));
+    const specific = parsed.skills["melvorD:Township"]!.skillSpecific as {
+      biomes: Record<string, { buildingsBuilt: Record<string, number>; buildingEfficiency: Record<string, number> }>;
+    };
+    const grasslands = specific.biomes["melvorF:Grasslands"]!;
+    grasslands.buildingsBuilt["melvorF:Town_Hall"] = 1;
+    grasslands.buildingEfficiency["melvorF:Town_Hall"] = 50;
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.townHallCount).toBe(1);
+    expect(snapshot.townshipCatalog?.taxRate).toBeUndefined();
+    expect(snapshot.townshipGpPerHour).toBeUndefined();
+  });
+});
+
 describe("real save checkpoints", () => {
+  it("applies unlocked HP pets once for the current and virtual Hitpoints level", () => {
+    const capture = (pet?: string) => {
+      const parsed = decodeSave(readCheckpoint("combat"));
+      for (const tier of ["I", "II", "III"]) parsed.shop.itemsPurchased[`melvorD:Auto_Eat_Tier_${tier}`] = 1;
+      if (pet) parsed.pets.push(pet);
+      return buildSnapshotFromSave(parsed, catalog);
+    };
+    for (const [pet, currentHp, virtualHp] of [
+      [undefined, 990, 1030],
+      ["melvorD:FinnTheCat", 1000, 1040],
+      ["melvorItA:Zon", 1019, 1060],
+    ] as const) {
+      const snapshot = capture(pet);
+      const monster = snapshot.monsters["melvorD:Plant"]!;
+      const fight = (level?: number) => evaluateBestMonsterFight({
+        snapshot, monster, mods: emptySimModifiers(), progressionMode: "owned", forcedStyle: "melee",
+        levelOverrides: level === undefined ? undefined : { "melvorD:Hitpoints": level },
+      });
+      expect(snapshot.combat.maxHitpoints).toBe(currentHp);
+      expect(snapshot.combat.baseMaxHitpoints).toBe(990);
+      expect(fight().autoEatThresholdHp).toBeCloseTo(currentHp * 0.4);
+      expect(fight(99).autoEatThresholdHp).toBeCloseTo(currentHp * 0.4);
+      expect(fight(103).autoEatThresholdHp).toBeCloseTo(virtualHp * 0.4);
+    }
+  });
+
   it.each(CHECKPOINTS)("decodes $name and feeds the fast planner", ({ id, name, gp }) => {
     const parsed = decodeSave(readCheckpoint(id));
     expect(parsed.header).toMatchObject({

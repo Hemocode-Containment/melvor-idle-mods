@@ -971,6 +971,7 @@ describe("snapshot", () => {
       modifiers: {
         getValue: (id: string, q: unknown) => {
           if (id === "melvorD:flatResistance" && q === normalDmgQuery) return 12;
+          if (id === "melvorD:maxHitpoints" && q === normalDmgQuery) return 7;
           if (id === "melvorD:currencyGain" && q === gpQuery) return 15;
           if (id === "melvorD:currencyGain" && q === scQuery) return 8;
           if (id === "melvorD:currencyGain" && q === netQuery) return 35;
@@ -1099,7 +1100,11 @@ describe("snapshot", () => {
             checkForItem: () => false,
             equippedArray: [
               // Armor with equipmentStats resistance=30 and flatResistance mod=2 -> passive DR must be 12 - 2 = 10 (NOT subtracting 30!).
-              { isEmpty: false, providesStats: true, item: { id: "melvorF:Armor", equipmentStats: [{ key: "resistance", value: 30 }], modifiers: [{ modifier: { id: "melvorD:flatResistance" }, value: 2 }] } },
+              { isEmpty: false, providesStats: true, item: { id: "melvorF:Armor", equipmentStats: [{ key: "resistance", value: 30 }], modifiers: [
+                { modifier: { id: "melvorD:flatResistance" }, value: 2 },
+                { modifier: { id: "melvorD:maxHitpoints" }, value: 3 },
+                { modifier: { id: "melvorD:maxHitpoints" }, damageType: { id: "melvorItA:Abyssal" }, value: 50 },
+              ] } },
               // Passive slot item (providesStats: false, occupiedBy: undefined) -> flatResistance mod=3 must also be subtracted -> 12 - 2 - 3 = 7.
               { isEmpty: false, providesStats: false, item: { id: "melvorF:PassiveItem", modifiers: [{ modifier: { id: "melvorD:flatResistance" }, value: 3 }] } },
             ],
@@ -1145,6 +1150,7 @@ describe("snapshot", () => {
     expect(snap.combat.passiveSlotUnlocked).toBe(true);
     expect(snap.combat.prayerPoints).toBe(12_345);
     expect(snap.combat.passiveModifiers?.damageReductionPct).toBe(7);
+    expect(snap.combat.passiveModifiers?.maxHitpointsPct).toBe(4);
     expect(snap.combat.passiveModifiers?.slayerCoinGainPct).toBe(8);
     expect(snap.combat.passiveModifiers?.slayerTaskCurrencyPct).toBe(25);
     expect(snap.activeSummoningSynergyKey).toBe("melvorF:Leprechaun|melvorF:Monkey");

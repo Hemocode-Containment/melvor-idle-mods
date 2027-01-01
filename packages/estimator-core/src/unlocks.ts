@@ -13,6 +13,7 @@ import {
   xpRemaining,
 } from "./rates.ts";
 import { evaluateDetailedDungeonClear } from "./combat-sim.ts";
+import { isAgilityObstaclePenalty } from "./agility.ts";
 import { computeDepletionPenaltyHours, emptySimModifiers, simulateSkillMastery } from "./mastery-sim.ts";
 import type { BankAllocation, SimModifiers } from "./mastery-sim.ts";
 import type {
@@ -1855,10 +1856,14 @@ function buildStaticGearAndFeatureCandidates(
 
   // Ancient Ring of Mastery / Skills: Secret Area geometric expectation from live fishingAreas & fishingSpecialWeights.
   const fish = s.skills[FISHING_SKILL_ID];
-  const bottleOwned =
-    Boolean(s.fishingSecretAreaUnlocked) ||
-    (s.items["melvorD:Message_In_A_Bottle"]?.bankQty ?? 0) > 0 ||
-    Boolean(s.items["melvorD:Message_In_A_Bottle"]?.discovered);
+  const bottleBanked = (s.items["melvorD:Message_In_A_Bottle"]?.bankQty ?? 0) > 0;
+  const secretAreaSteps = s.fishingSecretAreaUnlocked
+    ? ["Fish Seahorse in Secret Area (Lv 15+)"]
+    : [
+        ...(bottleBanked ? [] : ["Obtain Message in a Bottle"]),
+        "Read Message in a Bottle in the Bank",
+        "Fish Seahorse in Secret Area (Lv 15+)",
+      ];
   const secretArea = s.skillCatalog?.fishingAreas?.find((a) => a.isSecret);
   const secretFishActs = (fish?.masteryActions ?? []).filter((a) =>
     secretArea?.fishIds?.includes(a.id)
@@ -1878,7 +1883,7 @@ function buildStaticGearAndFeatureCandidates(
   const aromWeightEntry = s.skillCatalog?.fishingSpecialWeights?.find((w) => w.itemId === "melvorD:Ancient_Ring_Of_Mastery");
   const bottleInvProb = bottleWeightEntry && bottleWeightEntry.weight > 0 ? bottleWeightEntry.totalWeight / bottleWeightEntry.weight : 672.2;
   const ringInvProb = aromWeightEntry && aromWeightEntry.weight > 0 ? aromWeightEntry.totalWeight / aromWeightEntry.weight : 6722;
-  const bottleHrs = bottleOwned
+  const bottleHrs = s.fishingSecretAreaUnlocked || bottleBanked
     ? 0
     // Same per-catch special probability as the ring leg: live Secret Area specialChance (or the 5%
     // fallback) shifted by global modifiers and scaled by the extra-special multiplier.
@@ -1894,11 +1899,7 @@ function buildStaticGearAndFeatureCandidates(
       earlyPenaltyHours: Math.max(1, ringExpectedHrs * 0.25),
       scaleByRemainingFraction: true,
       prepTargetSkillId: FISHING_SKILL_ID,
-      prerequisites: [
-        bottleOwned
-          ? "Fish Seahorse in Secret Area (Lv 15+)"
-          : "Fish Message in a Bottle, then farm Secret Area (Seahorse)",
-      ],
+      prerequisites: secretAreaSteps,
       applyModifiers: (m) => {
         applyItemModifiersOrFallback(s, "melvorD:Ancient_Ring_Of_Mastery", m, (mods) => {
           mods.globalMasteryXpPct += 7;
@@ -1918,9 +1919,7 @@ function buildStaticGearAndFeatureCandidates(
       earlyPenaltyHours: Math.max(1, ringExpectedHrs * 0.25),
       scaleByRemainingFraction: true,
       prepTargetSkillId: FISHING_SKILL_ID,
-      prerequisites: [
-        bottleOwned ? "Fish special-drop Secret Area waters" : "Unlock Secret Area with Message in a Bottle",
-      ],
+      prerequisites: secretAreaSteps,
       applyModifiers: (m) => {
         applyItemModifiersOrFallback(s, "melvorD:Ancient_Ring_Of_Skills", m, (mods) => {
           mods.nonCombatSkillXpPct += 8;
@@ -2853,10 +2852,7 @@ function buildAgilityPresetCandidates(
       let any = false;
       for (const eff of obs.modifiers) {
         // At Obstacle Mastery 99, Melvor halves negative Agility obstacle modifiers.
-        const isNegative =
-          eff.modifierId === "melvorD:skillInterval" || eff.modifierId === "melvorD:flatSkillInterval" || eff.modifierId === "melvorD:attackInterval" || eff.modifierId === "melvorD:flatAttackInterval" || eff.modifierId === "melvorD:thievingStunInterval"
-            ? eff.value > 0
-            : eff.value < 0;
+        const isNegative = isAgilityObstaclePenalty(eff.modifierId, eff.value) === true;
         const scale = sign * (m99 && isNegative ? 0.5 : 1);
         if (applyModEffect(eff, scale, target)) any = true;
       }
@@ -2964,10 +2960,7 @@ function buildAgilityPresetCandidates(
       const m99 = (obsMasteryById.get(obs.id) ?? 0) >= 99;
       let score = 0;
       for (const eff of obs.modifiers) {
-        const isNeg =
-          eff.modifierId === "melvorD:skillInterval" || eff.modifierId === "melvorD:flatSkillInterval" || eff.modifierId === "melvorD:attackInterval" || eff.modifierId === "melvorD:flatAttackInterval" || eff.modifierId === "melvorD:thievingStunInterval"
-            ? eff.value > 0
-            : eff.value < 0;
+        const isNeg = isAgilityObstaclePenalty(eff.modifierId, eff.value) === true;
         const v = eff.value * (m99 && isNeg ? 0.5 : 1);
         const skRem = eff.skillId ? skillRemainingTotal(ctx, eff.skillId) : 0;
         switch (eff.modifierId) {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  actionDoublingMultiplier,
   affectedMasterySkills,
   buildBankAllocations,
   computeDepletionPenaltyHours,
@@ -147,6 +148,120 @@ function bankBudget(snapshot: CompletionSnapshot): Map<string, number> {
 }
 
 describe("simulateSkillMastery", () => {
+  it("applies Mining mastery tiers once on top of skill and route doubling", () => {
+    const rock = action({ id: "melvorD:Copper_Ore", name: "Copper", productId: "melvorD:Copper_Ore" });
+    const skill = makeSkill({ id: "melvorD:Mining", masteryActions: [rock], doublingPct: 5 });
+    const mods = emptySimModifiers();
+    mods.globalDoublingPct = 2;
+    mods.skillDoublingBonusPct[skill.id] = 3;
+    for (const [level, bonus] of [[1, 0], [9, 0], [10, 1], [89, 8], [90, 9], [98, 9], [99, 15]] as const) {
+      expect(actionDoublingMultiplier(skill, rock, mods, level)).toBeCloseTo(1 + (10 + bonus) / 100, 9);
+    }
+    rock.masteryLevel = 90;
+    expect(actionDoublingMultiplier(skill, rock, mods)).toBeCloseTo(1.19, 9);
+    const snapshot = makeSnapshot([skill]);
+    expect(computeItemUnitHours(snapshot, mods).get(rock.productId!)).toBeCloseTo(2 / 3600 / 1.19, 9);
+  });
+
+  it("prices Fishing products by the active area roll and rejects locked areas", () => {
+    const raw = "melvorD:Raw_Salmon";
+    const secret = "melvorD:Raw_Seahorse";
+    const fish = makeSkill({ id: "melvorD:Fishing", masteryActions: [
+      action({ id: raw, name: "Salmon", productId: raw, baseIntervalMs: 7000 }),
+      action({ id: secret, name: "Seahorse", productId: secret, baseIntervalMs: 6500 }),
+    ] });
+    const snapshot = makeSnapshot([fish]);
+    snapshot.skillCatalog = {
+      fishingAreas: [
+        { id: "melvorD:LemvorPier", name: "Lemvor Pier", isSecret: false,
+          fishChance: 70, junkChance: 29, specialChance: 1, fishIds: [raw] },
+        { id: "melvorD:SecretArea", name: "Secret", isSecret: true,
+          fishChance: 95, junkChance: 0, specialChance: 5, fishIds: [secret] },
+      ],
+      fishingSpecialWeights: [], miningGemWeights: [], herbloreTierMasteryLevels: [], summoningMarkLevels: [],
+    };
+    let prices = computeItemUnitHours(snapshot, emptySimModifiers());
+    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.7 * 1.004));
+    expect(prices.has(secret)).toBe(false);
+    snapshot.fishingSecretAreaUnlocked = true;
+    fish.masteryPoolXp = fish.baseMasteryPoolCap / 4;
+    prices = computeItemUnitHours(snapshot, emptySimModifiers());
+    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.99 * 1.004));
+    expect(prices.get(secret)).toBeCloseTo(6.5 / 3600 / (0.95 * 1.004));
+  });
+
+  it("charges the active Pig+Mole tablets and credits only successful food and failure coal", () => {
+    const cook = makeSkill({
+      id: "melvorD:Cooking",
+      masteryActions: [action({
+        id: "melvorD:Salmon", name: "Salmon", productId: "melvorD:Salmon",
+        successChancePct: 75, masteryLevel: 98, masteryXp: xpForLevel(98),
+        inputs: [{ itemId: "melvorD:Raw_Salmon", quantity: 1 }],
+      })],
+    });
+    const sum = makeSkill({
+      id: "melvorD:Summoning",
+      masteryActions: [
+        action({ id: "melvorF:Pig", name: "Pig", levelReq: 25, productId: "melvorF:Summoning_Familiar_Pig" }),
+        action({ id: "melvorF:Mole", name: "Mole", levelReq: 5, productId: "melvorF:Summoning_Familiar_Mole" }),
+      ],
+    });
+    const snapshot = makeSnapshot([cook, sum]);
+    snapshot.activeSummoningSynergyKey = "melvorF:Mole|melvorF:Pig";
+    snapshot.unlockedSummoningSynergies = [snapshot.activeSummoningSynergyKey];
+    const result = simulateSkillMastery({
+      snapshot, skill: cook, mods: emptySimModifiers(), unitHours: new Map(),
+      bankBudget: new Map([
+        ["melvorD:Raw_Salmon", 1e9],
+        ["melvorF:Summoning_Familiar_Pig", 1e9],
+        ["melvorF:Summoning_Familiar_Mole", 1e9],
+      ]),
+    });
+    const mole = result.consumed.get("melvorF:Summoning_Familiar_Mole")!;
+    expect(mole).toBeGreaterThan(0);
+    expect(result.consumed.get("melvorF:Summoning_Familiar_Pig")).toBeCloseTo(2 * mole);
+    expect(result.produced?.get("melvorD:Coal_Ore")).toBeCloseTo(25 * mole);
+    expect(result.produced?.get("melvorD:Salmon")).toBeCloseTo(0.75 * mole);
+  });
+
+  it("accounts for equipped Pig and Monkey dragonhide and tablet use in mastery", () => {
+    const hide = action({
+      id: "melvorF:Red_Dhide_Body",
+      name: "Red Body",
+      category: "melvorF:Dragonhide",
+      masteryLevel: 98,
+      masteryXp: xpForLevel(98),
+      inputs: [{ itemId: "melvorD:Red_Dragonhide", quantity: 3 }],
+    });
+    const craft = makeSkill({ id: "melvorD:Crafting", masteryActions: [hide] });
+    const sum = makeSkill({
+      id: "melvorD:Summoning",
+      masteryActions: [
+        action({ id: "melvorF:Monkey", name: "Monkey", levelReq: 55, productId: "melvorF:Summoning_Familiar_Monkey" }),
+        action({ id: "melvorF:Pig", name: "Pig", levelReq: 25, productId: "melvorF:Summoning_Familiar_Pig" }),
+      ],
+    });
+    const snapshot = makeSnapshot([craft, sum]);
+    snapshot.unlockedSummoningSynergies = ["melvorF:Monkey|melvorF:Pig"];
+    const run = () => simulateSkillMastery({
+      snapshot,
+      skill: craft,
+      mods: emptySimModifiers(),
+      unitHours: new Map(),
+      bankBudget: new Map([
+        ["melvorD:Red_Dragonhide", 100_000_000],
+        ["melvorF:Summoning_Familiar_Monkey", 100_000_000],
+        ["melvorF:Summoning_Familiar_Pig", 100_000_000],
+      ]),
+    });
+    const control = run();
+    snapshot.activeSummoningSynergyKey = "melvorF:Monkey|melvorF:Pig";
+    const active = run();
+    expect(active.consumed.get("melvorD:Red_Dragonhide")!).toBeCloseTo(control.consumed.get("melvorD:Red_Dragonhide")! * 2 / 3, 4);
+    expect(active.consumed.get("melvorF:Summoning_Familiar_Monkey")!).toBeGreaterThan(0);
+    expect(active.consumed.get("melvorF:Summoning_Familiar_Pig")!).toBeCloseTo(active.consumed.get("melvorF:Summoning_Familiar_Monkey")! / 2, 4);
+  });
+
   it("burns Yew before Oak on the live Firemaking save and explains why", () => {
     const skill = fireSkill();
     const snapshot = makeSnapshot([skill]);

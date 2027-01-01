@@ -1,9 +1,10 @@
+import { actionDoublingMultiplier } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import { bleedTick, blockedTurns, dotStarts, dotTick, expectedDotTicks, ignoresCombatEffect, meanRoll, outgoingBleedDps } from "./bleed.ts";
 import {
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
-  FALLBACK_COOKING_SUCCESS_PCT,
+  cookingSuccessRatio,
   MIN_ACTION_INTERVAL_MS,
   NORMAL_RESISTANCE_CAP_PCT,
   NUMBER_MULTIPLIER,
@@ -848,7 +849,7 @@ function selectBestSpell(
     if (!canCastSpell(sp, magicLevel, progressionMode, snapshot, equippedIds)) continue;
     if (requireRenewableRunes && !spellHasRenewableRunes(snapshot, sp, slots)) continue;
     const baseEffHit = sp.allowDamageModifiers
-      ? sp.maxHit * (1 + magicDamageBonus / 100) * (1 + (magicLevel + 1) / 200)
+      ? sp.maxHit * (1 + magicDamageBonus / 100) * (1 + (magicLevel + 6 + 1) / 200)
       : sp.maxHit;
     const specHits = sp.specialAttack ? Math.max(1, sp.specialAttack.attackCount) : 1;
     const cantMissBoost = sp.specialAttack?.cantMiss ? 1.15 : 1;
@@ -1416,7 +1417,7 @@ function assembleLoadoutStats(params: {
   if (potionChargeActive) potionChargesPerHour = 3_600_000 / attackSpeedMs;
 
   // Accuracy calculation matching Character.calculateStandardStat + Player.getAccuracyValues.
-  // Melee uses active sub-style attack bonus (Stab/Slash/Block) + +3 hidden style level bonus.
+  // Stab/Slash/Block each add six hidden levels to their trained skill.
   const attackBonus =
     style === "melee"
       ? meleeSubStyle === "Attack"
@@ -1427,15 +1428,16 @@ function assembleLoadoutStats(params: {
       : style === "ranged"
         ? sumEq((s) => s.rangedAttackBonus)
         : sumEq((s) => s.magicAttackBonus);
-  const meleeAccStyleBonus = style === "melee" && meleeSubStyle === "Attack" ? 3 : 0;
-  const meleeStrStyleBonus = style === "melee" && meleeSubStyle === "Strength" ? 3 : 0;
-  const meleeDefStyleBonus = style === "melee" && meleeSubStyle === "Defence" ? 3 : 0;
+  const meleeAccStyleBonus = style === "melee" && meleeSubStyle === "Attack" ? 6 : 0;
+  const meleeStrStyleBonus = style === "melee" && meleeSubStyle === "Strength" ? 6 : 0;
+  const meleeDefStyleBonus = style === "melee" && meleeSubStyle === "Defence" ? 6 : 0;
+  const magicStyleLevel = effLevels["melvorD:Magic"]! + (style === "magic" ? 6 : 0);
   const effAccLevel =
     style === "melee"
       ? effLevels["melvorD:Attack"]! + meleeAccStyleBonus
       : style === "ranged"
         ? effLevels["melvorD:Ranged"]!
-        : effLevels["melvorD:Magic"]!;
+        : magicStyleLevel;
   let rawAccuracy = calcStdStat(effAccLevel, attackBonus);
   const accPct =
     passive.accuracyPct +
@@ -1469,7 +1471,7 @@ function assembleLoadoutStats(params: {
             numberMultiplier *
               spMax *
               (1 + magDmgBonus / 100) *
-              (1 + (effLevels["melvorD:Magic"]! + 1) / 200)
+              (1 + (magicStyleLevel + 1) / 200)
           )
         )
       : Math.max(10, Math.round(numberMultiplier * spMax));
@@ -1496,7 +1498,7 @@ function assembleLoadoutStats(params: {
 
   // Defence / Evasion / DR% (including equipment evasion % modifiers).
   const defLvl = effLevels["melvorD:Defence"]! + meleeDefStyleBonus;
-  const magLvl = effLevels["melvorD:Magic"]!;
+  const magLvl = magicStyleLevel;
   const evMult = (pct: number): number => Math.max(0.2, 1 + pct / 100);
   const baseEvPct = passive.evasionPct + sumEq((s) => s.evasionPct ?? 0) + sumPray((p) => p.evasionPct);
   const evasionMelee = Math.floor(
@@ -1622,6 +1624,7 @@ export function evaluateDetailedMonsterFight(params: {
   monster: MonsterSnapshot;
   loadout: VirtualCombatLoadout;
   mods: SimModifiers;
+  /** Unmodified level-derived HP in displayed units, before passive and loadout modifiers. */
   maxHpOverride?: number;
   allowManualClears?: boolean;
   onSlayerTask?: boolean;
@@ -1633,12 +1636,16 @@ export function evaluateDetailedMonsterFight(params: {
     additionalAfflictionChance = 0,
   } = params;
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
-  const baseMaxHp = Math.max(100, maxHpOverride ?? snapshot.combat.maxHitpoints);
+  const baseMaxHp = maxHpOverride ?? snapshot.combat.baseMaxHitpoints ?? snapshot.combat.maxHitpoints;
   const maxHp = Math.max(
     100,
-    Math.floor((baseMaxHp + (loadout.flatMaxHitpoints ?? 0)) * (1 + (loadout.maxHitpointsPct ?? 0) / 100))
+    Math.floor((baseMaxHp + numberMultiplier * (loadout.flatMaxHitpoints ?? 0)) * (1 + (loadout.maxHitpointsPct ?? 0) / 100))
   );
-  const autoEatPct = Math.max(0, snapshot.combat.autoEatThresholdPct + mods.autoEatBonusPct);
+  // Live values include the active set's ring; virtual Ring and Passive slots replace it.
+  const virtualWastefulRing = Object.values(loadout.slots).some((item) => item.id === "melvorF:Wasteful_Ring");
+  const wastefulRingDelta = Number(virtualWastefulRing) - Number(snapshot.combat.activeWastefulRing ?? false);
+  const autoEatPct = Math.max(0, snapshot.combat.autoEatThresholdPct + mods.autoEatBonusPct + 5 * wastefulRingDelta);
+  const autoEatEfficiencyPct = snapshot.combat.autoEatEfficiencyPct - 25 * wastefulRingDelta;
   const area = monster.slayerAreaEffect;
   const neg = loadout.slayerAreaNegation;
 
@@ -2651,8 +2658,8 @@ export function evaluateDetailedMonsterFight(params: {
   const regenPerKill = Math.min(remainingDamage, (secondsPerKill / 10) * regenPerTick);
   const foodHpPerKill = remainingDamage - regenPerKill;
   const eatEffMult =
-    snapshot.combat.autoEatEfficiencyPct > 0
-      ? Math.max(0.1, (snapshot.combat.autoEatEfficiencyPct + areaAutoEatEffPct) / 100)
+    autoEatEfficiencyPct > 0
+      ? Math.max(0.1, (autoEatEfficiencyPct + areaAutoEatEffPct) / 100)
       : 1;
   const foodHealBonusMult = Math.max(0.5, 1 + (passiveMods.foodHealingValuePct ?? 0) / 100);
   const netFoodHpPerHour = (foodHpPerKill * 3600) / (effectiveKillSec * eatEffMult * foodHealBonusMult);
@@ -2980,8 +2987,8 @@ export function evaluateBestMonsterFight(params: {
       monster,
       loadout,
       mods,
-      maxHpOverride: effectiveOverrides?.["melvorD:Hitpoints"]
-        ? Math.max(snapshot.combat.maxHitpoints, effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier)
+      maxHpOverride: effectiveOverrides?.["melvorD:Hitpoints"] !== undefined
+        ? effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier
         : undefined,
       allowManualClears,
       onSlayerTask,
@@ -3052,8 +3059,8 @@ export function evaluateBestMonsterFight(params: {
       "melvorD:Slayer": lvl("melvorD:Slayer"),
     };
     const passive = snapshot.combat.passiveModifiers ?? emptyPassive();
-    const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"]
-      ? Math.max(snapshot.combat.maxHitpoints, effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier)
+    const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"] !== undefined
+      ? effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier
       : undefined;
     const consider = (slots: VirtualCombatLoadout["slots"], spell: CombatSpellSnapshot | undefined) => {
       const loadout = assembleLoadoutStats({
@@ -3254,8 +3261,8 @@ export function evaluateDetailedDungeonClear(params: {
     progressionMode === "milestone"
       ? milestoneLevelsForCombatLevel(snapshot, Math.max(boss?.combatLevel ?? 150, d.isGatekeeper ? 260 : 120))
       : undefined;
-  const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"]
-    ? Math.max(snapshot.combat.maxHitpoints, effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier)
+  const maxHpOver = effectiveOverrides?.["melvorD:Hitpoints"] !== undefined
+    ? effectiveOverrides["melvorD:Hitpoints"] * numberMultiplier
     : undefined;
 
   const isMultiStyleEndgame =
@@ -3745,7 +3752,7 @@ export function simulateCombatCompletion(params: {
           monster: target,
           loadout,
           mods,
-          maxHpOverride: Math.max(200, midLvl * numberMultiplier),
+          maxHpOverride: lvlOver["melvorD:Hitpoints"]! * numberMultiplier,
           allowManualClears: true,
         });
         const killsPerHour = 3600 / fight.secondsPerKill;
@@ -4099,9 +4106,10 @@ export function simulateCombatCompletion(params: {
             : Math.max(0.25, (fAct.baseIntervalMs * Math.max(0.25, 1 + (fish.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100)) / 1000);
         rawFishSec = (fSec * rawInp.quantity * (1 - cookPres)) / Math.max(1, (fAct.productQty || 1) * fishDbl);
       }
-      const successFrac = Math.max(
-        0.5,
-        Math.min(1, ((act.successChancePct ?? FALLBACK_COOKING_SUCCESS_PCT) + (mods.successfulCookChancePct ?? 0)) / 100)
+      const successFrac = cookingSuccessRatio(
+        act.successChancePct,
+        mods.successfulCookChancePct ?? 0,
+        snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig"
       );
       const perfFrac = Math.max(0, Math.min(1, ((act.perfectChancePct ?? 0) + (mods.perfectCookChancePct ?? 0)) / 100));
       const effHeal = act.healsFor * numberMultiplier * (1 + 0.1 * perfFrac);
@@ -4125,8 +4133,8 @@ export function simulateCombatCompletion(params: {
         false
       )
     : 0;
-  const mngDbl = 1 + Math.min(100, Math.max(0, (mng?.doublingPct ?? 0) + mods.globalDoublingPct + (mods.skillDoublingBonusPct["melvorD:Mining"] ?? 0))) / 100;
   const essAct = mng?.masteryActions.find((a) => a.id === "melvorD:Rune_Essence" || a.productId === "melvorD:Rune_Essence");
+  const mngDbl = mng && essAct ? actionDoublingMultiplier(mng, essAct, mods) : 1;
   const essIntervalSec = essAct && mng
     ? essAct.currentIntervalMs !== undefined
       ? Math.max(0.25, (essAct.currentIntervalMs * (1 + (mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Mining"] ?? 0)) / 100)) / 1000)
@@ -4167,8 +4175,7 @@ export function simulateCombatCompletion(params: {
   const slayerResupplyPrayPerHr = slayerRates.slayerCoinsPerHour * 0.5;
   const skelFishAct = fish?.masteryActions.find((a) => a.id === "melvorD:Raw_Skeleton_Fish" || a.productId === "melvorD:Raw_Skeleton_Fish");
   let skelFishPrayPerHr = 0;
-  const secretFishUnlocked = Boolean(snapshot.fishingSecretAreaUnlocked) || Boolean(snapshot.items["melvorD:Message_In_A_Bottle"]?.discovered);
-  if (skelFishAct && fish && fish.level >= skelFishAct.levelReq && secretFishUnlocked) {
+  if (skelFishAct && fish && fish.level >= skelFishAct.levelReq && snapshot.fishingSecretAreaUnlocked) {
     const skelSec =
       skelFishAct.currentIntervalMs !== undefined
         ? Math.max(0.25, (skelFishAct.currentIntervalMs * (1 + (mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100)) / 1000)

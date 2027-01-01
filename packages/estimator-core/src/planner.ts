@@ -13,6 +13,8 @@ import { agilityCourseRate } from "./agility.ts";
 import { createGpComparisonJob } from "./current-gp-comparison.ts";
 import type { CurrentGpComparisonJob, CurrentGpResult } from "./current-gp-comparison.ts";
 import { createCurrentMethodsJob } from "./current-methods.ts";
+import { dragonhideInputQuantity, PIG_MONKEY_SYNERGY } from "./dragonhide-cost.ts";
+import { resolveSummoningSynergy } from "./current-summoning-synergy.ts";
 import type { CurrentMethodsJob } from "./current-methods.ts";
 import { estimateDynamicGpEconomy, estimateItemsAndEconomy } from "./items-sim.ts";
 import type { GpEconomySummary, ScEconomySummary } from "./items-sim.ts";
@@ -25,7 +27,9 @@ import {
   DEFAULT_THIEVING_PERCEPTION,
   bestMultiTreeSelection,
   cookingSuccessRatio,
-  fishingCatchChances,
+  fishingActionChances,
+  fishingAreaAccessible,
+  fishingAreaForAction,
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
   evaluateThievingCycleSeconds,
@@ -92,6 +96,17 @@ function bestActionForLevel(
   let bestScore = -1;
   for (const act of skill.masteryActions) {
     if (act.levelReq > level) continue;
+    let baseExpectedXp = act.baseXp;
+    if (skill.id === "melvorD:Fishing") {
+      const area = fishingAreaForAction(snapshot, act);
+      if (area) {
+        if (!fishingAreaAccessible(snapshot, area)) continue;
+        const chances = fishingActionChances(snapshot, skill, act, area,
+          snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+        if (!chances) continue;
+        baseExpectedXp = act.baseXp * (1 - chances.junk) + chances.junk;
+      }
+    }
     let sec = Math.max(0.25, act.baseIntervalMs / 1000);
     if (skill.id === "melvorD:Thieving") {
       const stealth =
@@ -113,13 +128,13 @@ function bestActionForLevel(
         stunAvoidancePct: snapshot.globalModifiers.thievingStunAvoidancePct ?? 0,
       }).expectedSecondsPerSuccess;
     }
-    const xpPerSec = act.baseXp / sec;
+    const xpPerSec = baseExpectedXp / sec;
     if (xpPerSec > bestScore) {
       bestScore = xpPerSec;
       best = act;
     }
   }
-  return best ?? skill.masteryActions[0];
+  return best ?? (skill.id === "melvorD:Fishing" ? undefined : skill.masteryActions[0]);
 }
 
 function estimateSingleNonCombatSkillHours(
@@ -214,19 +229,16 @@ function estimateSingleNonCombatSkillHours(
       }
       let successFactor = 1;
       if (skill.id === "melvorD:Cooking") {
-        successFactor = Math.max(0.5, cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct));
+        successFactor = cookingSuccessRatio(act.successChancePct, mods.successfulCookChancePct, snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig");
       } else if (skill.id === "melvorD:Fishing") {
-        const area = snapshot.skillCatalog?.fishingAreas.find((a) => a.fishIds.includes(act.id));
-        if (area && area.fishChance > 0) {
-          const chances = fishingCatchChances(
-            area,
-            snapshot.globalModifiers.cannotFishJunk,
-            snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct
-          );
-          successFactor = Math.max(0.5, Math.min(1, chances.fish));
-        }
+        const area = fishingAreaForAction(snapshot, act);
+        const chances = area && fishingActionChances(snapshot, skill, act, area,
+          snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+        if (chances) successFactor = 1 - chances.junk;
       }
-      const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor;
+      const xpPerAct = Math.max(1, modifyXp(act.baseXp, effectiveXpPct, snapshot.globalModifiers.halveSkillXp)) * successFactor +
+        ((skill.id === "melvorD:Cooking" || skill.id === "melvorD:Fishing")
+          ? modifyXp(1, effectiveXpPct, snapshot.globalModifiers.halveSkillXp) * (1 - successFactor) : 0);
       xpPerHour = (xpPerAct * 3600) / intervalSec;
     }
     totalHours += segXp / Math.max(1, xpPerHour);
@@ -488,6 +500,8 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
     string,
     { skillId: string; productSellGp: number; productQty: number; inputsSellGp: number }
   >();
+  const pigMonkey = snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY &&
+    !!resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", emptySimModifiers());
   for (const skill of Object.values(snapshot.skills)) {
     if (!skill.hasMastery || skill.id === "melvorD:Farming") continue;
     for (const act of skill.masteryActions) {
@@ -495,7 +509,9 @@ function getDoublingEconomyIndex(snapshot: CompletionSnapshot): DoublingEconomyI
       const productSellGp = snapshot.items[act.productId]?.sellsForGp ?? 0;
       if (productSellGp <= 0) continue;
       const inputsSellGp = act.inputs.reduce(
-        (s, inp) => s + inp.quantity * (snapshot.items[inp.itemId]?.sellsForGp ?? 0),
+        (s, inp) => s + dragonhideInputQuantity(
+          pigMonkey, skill.id, act, inp.itemId, inp.quantity
+        ) * (snapshot.items[inp.itemId]?.sellsForGp ?? 0),
         0
       );
       surplusActionMeta.set(act.id, {

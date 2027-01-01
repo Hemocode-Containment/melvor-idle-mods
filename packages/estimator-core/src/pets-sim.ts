@@ -240,7 +240,7 @@ export function evaluateStrongholdClearWithLoadout(params: {
       monster: m,
       loadout,
       mods,
-      maxHpOverride: params.maxHpOverride ?? Math.max(snapshot.combat.maxHitpoints, 950),
+      maxHpOverride: params.maxHpOverride,
       allowManualClears,
       onSlayerTask,
       additionalAfflictionChance,
@@ -348,6 +348,8 @@ export function evaluateStrongholdClear(params: {
     mods,
     loadout,
     allowManualClears,
+    maxHpOverride: Math.max(snapshot.skills["melvorD:Hitpoints"]?.level ?? 1, 95) *
+      (snapshot.numberMultiplier ?? 10),
   });
   const res: StrongholdClear = {
     seconds: evaluated.seconds,

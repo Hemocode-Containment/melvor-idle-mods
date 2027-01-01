@@ -10,7 +10,7 @@ import {
 import type { CombatGrindCredit, ScheduledFight } from "./combat-sim.ts";
 import { agilityCourseRate } from "./agility.ts";
 import { addCredit, evaluateStrongholdClear } from "./pets-sim.ts";
-import { effectiveActionIntervalMs } from "./mastery-sim.ts";
+import { actionDoublingMultiplier, effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import { createCurrentMethodsJob, indexCurrentMethods, type CurrentMethods } from "./current-methods.ts";
 import { createGpComparisonJob } from "./current-gp-comparison.ts";
@@ -18,7 +18,9 @@ import {
   computeCouponCollectorOpens,
   computeShiftedCouponCollectorOpens,
   effectiveDoublingMultiplier,
-  fishingCatchChances,
+  fishingAreaAccessible,
+  fishingAreaForAction,
+  fishingActionChances,
   sumRngHours,
   thievingGpPerSuccess,
 } from "./rates.ts";
@@ -217,9 +219,9 @@ export function estimateDynamicGpEconomy(params: {
   const mngSkill = snapshot.skills["melvorD:Mining"];
   if (mngSkill && mngSkill.masteryActions.length > 0) {
     const mngLvl = skLvl("melvorD:Mining");
-    const mngDbl = effDbl("melvorD:Mining");
     for (const act of mngSkill.masteryActions) {
       if (act.levelReq > mngLvl || act.giveGems === false) continue;
+      const mngDbl = actionDoublingMultiplier(mngSkill, act, mods, 99);
       const intHr = actionHr(mngSkill, act);
       const oreSellGp = act.productId ? (snapshot.items[act.productId]?.sellsForGp ?? 0) : 0;
       const rate = (oreSellGp * Math.max(1, act.productQty) * mngDbl + Math.max(0, avgGemGp * mngDbl - GEM_GLOVES_GP_PER_CHARGE)) / Math.max(1e-6, intHr);
@@ -373,8 +375,8 @@ export function estimateDynamicGpEconomy(params: {
       skLvl("melvorD:Woodcutting") >= logAct.levelReq
     ) {
       const logHr = actionHr(wc, logAct) / Math.max(1, (logAct.productQty || 1) * effDbl("melvorD:Woodcutting"));
-      const oreHr = actionHr(mng, oreAct) / Math.max(1, (oreAct.productQty || 1) * mngDbl);
-      const coalHr = coalAct ? actionHr(mng, coalAct) / Math.max(1, (coalAct.productQty || 1) * mngDbl) : oreHr * 0.5;
+      const oreHr = actionHr(mng, oreAct) / Math.max(1, (oreAct.productQty || 1) * actionDoublingMultiplier(mng, oreAct, mods, 99));
+      const coalHr = coalAct ? actionHr(mng, coalAct) / Math.max(1, (coalAct.productQty || 1) * actionDoublingMultiplier(mng, coalAct, mods, 99)) : oreHr * 0.5;
       const coalScale = Math.max(0, 1 + mods.smithingCoalCostPct / 100);
       const smtPres = effPres("melvorD:Smithing");
       const barInputsHr = barAct.inputs.reduce(
@@ -409,9 +411,6 @@ export function estimateDynamicGpEconomy(params: {
     const fishDbl = effDbl("melvorD:Fishing");
     const fishLvl = skLvl("melvorD:Fishing");
     const fishingAreas = snapshot.skillCatalog?.fishingAreas;
-    const secretAreaUnlocked =
-      Boolean(snapshot.fishingSecretAreaUnlocked) ||
-      Boolean(snapshot.items["melvorD:Message_In_A_Bottle"]?.discovered);
     const specialShift = snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct;
     const hasPigOctopus = canUseSynergy("melvorF:Octopus|melvorF:Pig");
     const pigOctCost = hasPigOctopus ? tabletOverheadPerAction("melvorF:Octopus", "melvorF:Pig") : null;
@@ -430,14 +429,13 @@ export function estimateDynamicGpEconomy(params: {
     for (const act of fish.masteryActions) {
       const productId = act.productId;
       if (act.levelReq > fishLvl || !productId) continue;
-      const area = fishingAreas?.find((candidate) => candidate.fishIds.includes(act.id) || candidate.fishIds.includes(productId));
-      if (area?.isSecret && !secretAreaUnlocked) continue;
-      if (area?.requiredItemId && !snapshot.items[area.requiredItemId]?.equipped) continue;
+      const area = fishingAreaForAction(snapshot, act);
+      if (area && !fishingAreaAccessible(snapshot, area)) continue;
       const sellGp = snapshot.items[productId]?.sellsForGp ?? 0;
       if (sellGp <= 0) continue;
-      const fishChance = area
-        ? fishingCatchChances(area, snapshot.globalModifiers.cannotFishJunk, specialShift).fish
-        : 1;
+      const chances = area ? fishingActionChances(snapshot, fish, act, area, specialShift) : undefined;
+      if (area && !chances) continue;
+      const fishChance = chances?.fish ?? 1;
       if (fishChance <= 0) continue;
       const actHr = Math.max(1e-6, actionHr(fish, act));
       const rawGp = Math.max(1, act.productQty) * fishDbl * sellGp * fishChance;
@@ -793,13 +791,8 @@ export function estimateItemsAndEconomy(params: {
   let deterministicHours = 0;
 
   const fishingAreas = snapshot.skillCatalog?.fishingAreas ?? [];
-  const secretUnlocked =
-    Boolean(snapshot.fishingSecretAreaUnlocked) ||
-    Boolean(snapshot.items["melvorD:Message_In_A_Bottle"]?.discovered);
-  const eligibleFishAreas = fishingAreas.filter((a) => !a.isSecret || secretUnlocked);
-  const fishAreaPool = eligibleFishAreas.length > 0 ? eligibleFishAreas : fishingAreas;
-  const bestFishArea = fishAreaPool.reduce<{ specialChance: number; fishIds: string[] } | undefined>(
-    (best, area) => (!best || area.specialChance > best.specialChance ? area : best),
+  const bestFishArea = fishingAreas.reduce<(typeof fishingAreas)[number] | undefined>(
+    (best, area) => fishingAreaAccessible(snapshot, area) && (!best || area.specialChance > best.specialChance) ? area : best,
     undefined
   );
   const baseFishSpecialPct = bestFishArea?.specialChance ?? 5;

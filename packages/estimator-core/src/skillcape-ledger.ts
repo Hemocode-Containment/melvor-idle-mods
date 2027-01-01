@@ -651,7 +651,15 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
         if (need > saved && completed >= need) dungeon[id] = Math.max(dungeon[id] ?? 0, need);
       }
     }
-    const owned = [...ownedGates].filter((id) => (state.stock[id] ?? 0) >= 1 && !(snapshot.items[id]?.bankQty || snapshot.items[id]?.equipped)).sort();
+    const owned = [...ownedGates].filter((id) => {
+      if ((state.stock[id] ?? 0) < 1) return false;
+      if (id === BOTTLE) return !snapshot.fishingSecretAreaUnlocked;
+      if (snapshot.skillCatalog?.fishingAreas.some((area) => area.requiredItemId === id)) {
+        const item = snapshot.items[id];
+        return !item?.equipped || Boolean(item.inactiveSetOnly);
+      }
+      return !(snapshot.items[id]?.bankQty || snapshot.items[id]?.equipped);
+    }).sort();
     const newItems = owned.join("|") !== before.owned.join("|");
     const newDungeons = JSON.stringify(sortedRecord(dungeon)) !== JSON.stringify(sortedRecord(before.dungeon));
     const crossedCombatLevel = [...changed].some((id) =>
@@ -738,7 +746,8 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
       const item = snapshot.items[id];
       if (!item) continue;
       const fishingGate = snapshot.skillCatalog?.fishingAreas.some((area) => area.requiredItemId === id);
-      items[id] = { ...item, discovered: true, bankQty: 1, equipped: item.equipped || Boolean(fishingGate) };
+      items[id] = { ...item, discovered: true, bankQty: 1, equipped: item.equipped || Boolean(fishingGate),
+        ...(fishingGate ? { inactiveSetOnly: false } : {}) };
     }
     const dungeons = Object.keys(dungeon).length ? { ...snapshot.dungeons } : snapshot.dungeons;
     for (const [id, completions] of Object.entries(dungeon)) {

@@ -1130,6 +1130,44 @@ describe("current-save supplies", () => {
     }
   });
 
+  it("preserves fractional stocked cycles and their ordered byproduct alternatives", () => {
+    const fuel = "melvorD:Cycle_Fuel";
+    const convert = activity("convert", { inputs: { [coal]: 0.5, [fuel]: 0.25 }, outputs: { [logs]: 1, [ore]: 1 } });
+    const recover = activity("recover", { inputs: { [logs]: 1 }, outputs: { [coal]: 0.5 } });
+    const mine = activity("mine", { hours: 2, outputs: { [coal]: 0.5 } });
+    const gather = activity("gather", { outputs: { [logs]: 1 } });
+    const consumer = activity("consumer", { inputs: { [logs]: 2, [coal]: 0.5 } });
+    const plans = finishSupplySearch(indexCurrentMethods(makeBaseSnapshot(), [convert, recover, mine, gather])
+      .solve(consumer, { stock: { [logs]: 1, [coal]: 0.5, [fuel]: 0.75 }, discrete: true, reserve: new Set([ore]) }));
+    expect(plans.map((plan) => [plan.steps.map(({ method }) => method.id), plan.stock, plan.batchHours])).toEqual([
+      [["convert", "recover", "convert", "recover", "convert", "mine", "consumer"], { [ore]: 3 }, 8],
+      [["convert", "recover", "convert", "mine", "consumer"], { [ore]: 2, [fuel]: 0.25 }, 6],
+      [["convert", "mine", "consumer"], { [ore]: 1, [fuel]: 0.5 }, 4],
+      [["gather", "consumer"], { [fuel]: 0.75 }, 2],
+    ]);
+  });
+
+  it("finishes deep residual demand after a joint supply consumes a filled ingredient", () => {
+    // Only one batch fits initially, so the first conversion must use the ore
+    // breakpoint. Each conversion/recovery pair then gains just one log and one ore.
+    const size = 1536;
+    const convert = activity("convert", { inputs: { [coal]: size }, outputs: { [logs]: size, [ore]: 2 } });
+    const recover = activity("recover", { inputs: { [logs]: size - 1, [ore]: 1 }, outputs: { [coal]: size } });
+    const consumer = activity("consumer", { inputs: { [coal]: size, [logs]: 2 * size + 1, [ore]: 3 } });
+    const methods = indexCurrentMethods(makeBaseSnapshot(), [convert, recover]);
+    const stock = { [logs]: size, [coal]: size, [ore]: 1 };
+    const plans = finishSupplySearch(methods.solve(consumer, { stock, discrete: true }));
+    expect(plans).toHaveLength(1);
+    const plan = plans[0]!;
+    const pairs = size + 1;
+    expect(plan.batchHours).toBe(2 * pairs + 1);
+    expect(plan.stock).toEqual({ [ore]: pairs - 2 });
+    expect(plan.steps).toHaveLength(2 * pairs + 1);
+    expect(plan.steps.every(({ method, batches }, index) =>
+      batches === 1 && method === (index === 2 * pairs ? consumer : index % 2 === 0 ? convert : recover),
+    )).toBe(true);
+  });
+
   it("keeps ordered plans on the economy frontier and preserves distinct stock and XP benefits", () => {
     const woodcutting = "melvorD:Woodcutting";
     const outputs = { [logs]: 1 };
@@ -2902,15 +2940,15 @@ describe("planner", () => {
     expect(xpResult.reuseContext.finalGpEconomy.activeGpFarmHours).toBeGreaterThan(base.finalGpEconomy.activeGpFarmHours);
   });
 
-  it("projects slower Fishing XP and more mastery credit when specials displace fish", () => {
+  it("keeps Fishing XP unchanged when specials displace fish", () => {
     const fishingId = "melvorD:Fishing";
     const fishId = "melvorD:Raw_Shrimp";
     const remainingXp = 80_000;
     const action = makeAdviceAction(fishId, "Shrimp", {
       baseXp: 100,
       baseIntervalMs: 3600,
-      masteryLevel: 50,
-      masteryXp: xpForLevel(50),
+      masteryLevel: 1,
+      masteryXp: 0,
       productId: fishId,
     });
     const snapshot = makeAdviceSnapshot(true);
@@ -2950,11 +2988,11 @@ describe("planner", () => {
     const hours = (result: typeof fresh, key: "skills" | "mastery") =>
       result.categories.find((category) => category.key === key)!.remainingActiveHours;
 
-    // One thousand attempts per hour; the two 10-point shifts reduce 90% fish to 80%, then 70%.
-    expect(hours(baseline, "skills")).toBeCloseTo(remainingXp / 80_000);
-    expect(hours(fresh, "skills")).toBeCloseTo(remainingXp / 70_000);
+    // Specials and fish award full XP; the 10% junk roll awards 1 XP.
+    expect(hours(baseline, "skills")).toBeCloseTo(remainingXp / 90_100);
+    expect(hours(fresh, "skills")).toBeCloseTo(remainingXp / 90_100);
     expect(hours(reused, "skills")).toBeCloseTo(hours(fresh, "skills"));
-    expect(hours(fresh, "mastery")).toBeLessThan(hours(baseline, "mastery"));
+    expect(hours(fresh, "mastery")).toBeCloseTo(hours(baseline, "mastery"));
     expect(hours(reused, "mastery")).toBeCloseTo(hours(fresh, "mastery"));
   });
 

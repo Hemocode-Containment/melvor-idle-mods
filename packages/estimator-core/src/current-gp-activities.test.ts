@@ -677,7 +677,7 @@ describe("currentGpActivities", () => {
       "melvorF:Summoning_Familiar_Octopus": 2,
       "melvorF:Summoning_Familiar_Pig": 1,
     });
-    expect(variant.xp["melvorD:Fishing"]).toBeCloseTo(190 * 0.9, 9);
+    expect(variant.xp["melvorD:Fishing"]).toBeCloseTo(190 * 0.9 + 0.1, 9);
     expect(variant.xp["melvorD:Summoning"]).toBeGreaterThan(0);
     expect(variant.hours).toBeCloseTo(6000 / 3_600_000, 9);
     expect(variant.gp).toBe(0);
@@ -800,7 +800,7 @@ describe("currentGpActivities", () => {
       "skill:melvorD:Mining:melvorD:Dragonite_Ore:gem-gloves",
     ]);
     const variant = methods[0]!;
-    const doubling = 1.004;
+    const doubling = 1;
     expect(variant.outputs["melvorD:Dragonite_Ore"]).toBeCloseTo(doubling, 9);
     expect(variant.outputs["melvorD:Topaz"]).toBeCloseTo(0.5 * doubling, 9);
     expect(variant.outputs["melvorD:Sapphire"]).toBeCloseTo(0.175 * doubling, 9);

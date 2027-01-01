@@ -13,6 +13,7 @@ import {
   type CurrentMethod,
   type CurrentSupplyOptions,
   type CurrentSupplyPlan,
+  type CurrentMethodStep,
   type Quantities,
 } from "./current-method-model.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
@@ -72,7 +73,7 @@ function rememberSupplyPlans(
 ): void {
   let size = 1;
   for (const plan of plans) {
-    size += 1 + plan.steps.length + Object.keys(plan.stock).length + Object.keys(plan.xp).length;
+    size += 1 + (stepsLink(plan)?.length ?? 0) + Object.keys(plan.stock).length + Object.keys(plan.xp).length;
   }
   if (size > capacity) return;
   for (const [oldKey, old] of memo.entries) {
@@ -156,13 +157,58 @@ function* transformations(snapshot: CompletionSnapshot): Generator<CurrentMethod
   yield* methods.values();
 }
 
+// Keep prefixes shared while residual search suspends alternative supply paths.
+interface StepLink {
+  readonly step: CurrentMethodStep;
+  readonly previous?: StepLink;
+  readonly length: number;
+}
+
+const stepLinks = new WeakMap<CurrentSupplyPlan, StepLink | null>();
+
+function stepsLink(plan: CurrentSupplyPlan): StepLink | undefined {
+  const known = stepLinks.get(plan);
+  if (known !== undefined) return known ?? undefined;
+  let tail: StepLink | undefined;
+  for (const step of plan.steps) tail = { step, previous: tail, length: (tail?.length ?? 0) + 1 };
+  stepLinks.set(plan, tail ?? null);
+  return tail;
+}
+
+function appendSteps(plan: CurrentSupplyPlan, steps: Iterable<CurrentMethodStep>): StepLink | undefined {
+  let tail = stepsLink(plan);
+  for (const step of steps) tail = { step, previous: tail, length: (tail?.length ?? 0) + 1 };
+  return tail;
+}
+
+function withSteps(plan: Omit<CurrentSupplyPlan, "steps">, tail: StepLink | undefined): CurrentSupplyPlan {
+  let materialized: readonly CurrentMethodStep[] | undefined;
+  const result: CurrentSupplyPlan = {
+    get steps() {
+      if (!materialized) {
+        const steps = new Array<CurrentMethodStep>(tail?.length ?? 0);
+        for (let link = tail; link; link = link.previous) steps[link.length - 1] = link.step;
+        materialized = steps;
+      }
+      return materialized;
+    },
+    ...plan,
+  };
+  stepLinks.set(result, tail ?? null);
+  return result;
+}
+
 function compareSteps(a: CurrentSupplyPlan, b: CurrentSupplyPlan): number {
-  const count = a.steps.length - b.steps.length;
+  let left = stepsLink(a);
+  let right = stepsLink(b);
+  const count = (left?.length ?? 0) - (right?.length ?? 0);
   if (count) return count;
-  for (let i = a.steps.length - 1; i >= 0; i--) {
-    const aid = a.steps[i]!.method.id;
-    const bid = b.steps[i]!.method.id;
+  while (left && right) {
+    const aid = left.step.method.id;
+    const bid = right.step.method.id;
     if (aid !== bid) return aid < bid ? -1 : 1;
+    left = left.previous;
+    right = right.previous;
   }
   return 0;
 }
@@ -706,7 +752,7 @@ function createIndex(snapshot: CompletionSnapshot): {
         if (options.discrete) for (const id in target.firstBatchInputs) {
           if (!(id in demand)) demand[id] = target.firstBatchInputs![id]!;
         }
-        states = yield* prepare(demand, from, keep, new Map(), new Map(), anchoredProduct);
+        states = yield* prepare(demand, from, keep, anchoredProduct);
       }
       for (let i = 0; i < states.length; i++) {
         const state = states[i]!;
@@ -716,8 +762,7 @@ function createIndex(snapshot: CompletionSnapshot): {
         const active = target.lane === "active" ? target.hours : (target.activityHours ?? 0);
         const xp = { ...state.xp };
         addQuantities(xp, target.xp, count);
-        states[i] = {
-          steps: [...state.steps, { method: target, batches: count }],
+        states[i] = withSteps({
           activeHours: state.activeHours + active * count,
           passiveHours: state.passiveHours + (target.lane === "passive" ? target.hours * count : 0),
           batchHours: state.batchHours + target.hours * count,
@@ -730,19 +775,52 @@ function createIndex(snapshot: CompletionSnapshot): {
           stock,
           xp,
           idleSafe: state.idleSafe && target.idleSafe,
-        };
+        }, appendSteps(state, [{ method: target, batches: count }]));
       }
       return states;
     }
+
+    // A supplier can consume a previously filled ingredient thousands of times.
+    // Keep the suspended sibling loops here rather than in a chain of yield* calls.
+    type ResidualSearch = Generator<void | CurrentSupplyPlan, CurrentSupplyPlan[], CurrentSupplyPlan[]>;
 
     function* prepare(
       demand: Quantities,
       from: CurrentSupplyPlan,
       keep: ReadonlySet<string>,
-      seen: Map<string, CurrentSupplyPlan[]>,
-      onPath: Map<string, readonly CurrentSupplyPlan[]>,
       anchoredProduct?: string,
     ): Generator<void, CurrentSupplyPlan[]> {
+      const seen = new Map<string, CurrentSupplyPlan[]>();
+      const onPath = new Map<string, CurrentSupplyPlan[]>();
+      const parents: ResidualSearch[] = [];
+      let frame = prepareResidual(demand, from, keep, seen, onPath, anchoredProduct);
+      let step = frame.next();
+      for (;;) {
+        if (step.done) {
+          const parent = parents.pop();
+          if (!parent) return step.value;
+          frame = parent;
+          step = frame.next(step.value);
+        } else if (step.value) {
+          parents.push(frame);
+          frame = prepareResidual(demand, step.value, keep, seen, onPath, anchoredProduct);
+          step = frame.next();
+        } else {
+          // Only run's cooperative work signals escape the residual traversal.
+          yield;
+          step = frame.next();
+        }
+      }
+    }
+
+    function* prepareResidual(
+      demand: Quantities,
+      from: CurrentSupplyPlan,
+      keep: ReadonlySet<string>,
+      seen: Map<string, CurrentSupplyPlan[]>,
+      onPath: Map<string, CurrentSupplyPlan[]>,
+      anchoredProduct?: string,
+    ): ResidualSearch {
       const missing = Object.keys(demand).filter((id) => demand[id]! > (from.stock[id] ?? 0) + SUPPLY_EPSILON);
       const first = missing[0];
       if (!first) return [from];
@@ -774,7 +852,8 @@ function createIndex(snapshot: CompletionSnapshot): {
       if (frontier) {
         if (!keepPlan(frontier, from, useful, options)) return [];
       } else seen.set(progress, [from]);
-      onPath.set(progress, [...old, from]);
+      if (!old.length) onPath.set(progress, old);
+      old.push(from);
 
       const solutions: CurrentSupplyPlan[] = [];
       const firstItem = new Set([first]);
@@ -807,18 +886,16 @@ function createIndex(snapshot: CompletionSnapshot): {
         }
         const paths = yield* acquire(id, demand[id]!, from, preserve);
         for (const path of paths) {
-          for (const full of yield* prepare(demand, path, keep, seen, onPath, anchoredProduct)) {
-            keepPlan(solutions, full, keep, options);
-          }
+          const prepared = yield path;
+          for (const full of prepared) keepPlan(solutions, full, keep, options);
         }
         if (missing.length > 1) for (const path of yield* jointSupplies(id, demand, missing, from, preserve)) {
-          for (const full of yield* prepare(demand, path, keep, seen, onPath, anchoredProduct)) {
-            keepPlan(solutions, full, keep, options);
-          }
+          const prepared = yield path;
+          for (const full of prepared) keepPlan(solutions, full, keep, options);
         }
       }
-      if (old.length) onPath.set(progress, old);
-      else onPath.delete(progress);
+      old.pop();
+      if (!old.length) onPath.delete(progress);
       return solutions;
     }
 
@@ -902,10 +979,7 @@ function createIndex(snapshot: CompletionSnapshot): {
         addQuantities(stock, unit.stock, scale);
         const xp = { ...from.xp };
         addQuantities(xp, unit.xp, scale);
-        return {
-          steps: [...from.steps, ...(scale === 1 ? unit.steps : unit.steps.map(
-            ({ method, batches }) => ({ method, batches: batches * scale }),
-          ))],
+        return withSteps({
           activeHours: from.activeHours + unit.activeHours * scale,
           passiveHours: from.passiveHours + unit.passiveHours * scale,
           batchHours: from.batchHours + unit.batchHours * scale,
@@ -915,7 +989,9 @@ function createIndex(snapshot: CompletionSnapshot): {
           stock,
           xp,
           idleSafe: from.idleSafe && unit.idleSafe,
-        };
+        }, appendSteps(from, scale === 1 ? unit.steps : unit.steps.map(
+          ({ method, batches }) => ({ method, batches: batches * scale }),
+        )));
       });
     }
 

@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { createCompletionPlanJob } from "@melvor-idle-mods/estimator-core";
+import { createCompletionPlanJob, xpForLevel } from "@melvor-idle-mods/estimator-core";
 import { buildVirtualCombatLoadout } from "../../../estimator-core/src/combat-sim.ts";
 import { emptySimModifiers } from "../../../estimator-core/src/mastery-sim.ts";
+import { fishingActionBatch } from "../../../estimator-core/src/current-skill-methods.ts";
 import { buildSummoningSynergies, type CapeCatalogV2 } from "./catalog-capture.ts";
 import { decodeSave } from "./decode.ts";
 import { buildSnapshotFromSave } from "./game-adapter.ts";
@@ -81,6 +82,24 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     player.equipmentSet = 0;
     expect(buildSnapshotFromSave(save, catalog).combat.dragonBurnChancePct).toBe(10);
   });
+  it("requires Barbarian Gloves in the selected equipment set", () => {
+    const save = createSyntheticParsedSave({
+      skills: { "melvorD:Fishing": { xp: 22_406, unlocked: true } },
+      equipment: [{ slot: "melvorD:Gloves", item: "melvorD:Barbarian_Gloves" }],
+    });
+    const player = save.combat.player;
+    player.equipmentSets.push({ equipment: [], spells: {}, prayers: [] });
+    const catchSalmon = (selected: number) => {
+      player.equipmentSet = selected;
+      const snapshot = buildSnapshotFromSave(save, catalog);
+      const skill = snapshot.skills["melvorD:Fishing"]!;
+      const action = skill.masteryActions.find((a) => a.id === "melvorD:Leaping_Salmon")!;
+      return fishingActionBatch(snapshot, skill, action);
+    };
+    expect(catchSalmon(1)).toBeUndefined();
+    expect(catchSalmon(0)?.outputs["melvorD:Leaping_Salmon"]).toBeGreaterThan(0);
+  });
+
   it("restores committed Fishing area fish IDs and access metadata in the snapshot", () => {
     const snap = buildSnapshotFromSave(createSyntheticParsedSave({}), catalog);
     const areas = snap.skillCatalog?.fishingAreas ?? [];
@@ -300,8 +319,8 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     expect(both.agilityBuiltPillarId).toBe("melvorF:PillarofGenerosity");
     expect(abyssOnly.agilityBuiltObstacleIds).toEqual([]);
     expect(abyssOnly.agilityBuiltPillarId).toBeUndefined();
-    // Cargo Net and the Pillar of Generosity add 3% and 10% global GP respectively.
-    expect(both.globalModifiers.currencyGainPct - abyssOnly.globalModifiers.currencyGainPct).toBe(13);
+    // Cargo Net is active; the built pillar is inactive until the first ten slots are filled.
+    expect(both.globalModifiers.currencyGainPct - abyssOnly.globalModifiers.currencyGainPct).toBe(3);
 
     const skill = both.skills["melvorD:Agility"]!;
     const empty = abyssOnly.skills["melvorD:Agility"]!;
@@ -313,6 +332,95 @@ describe("buildSnapshotFromSave (synthetic fixtures)", () => {
     const emptyCargo = empty.masteryActions.find((a) => a.id === "melvorF:CargoNet")!;
     expect(cargo.agilityGpGainPct! - emptyCargo.agilityGpGainPct!).toBe(10);
     expect(both.agilityCatalog?.obstacles.find((o) => o.id === "melvorF:CargoNet")?.gpReward).toBe(6);
+  });
+
+  it.each([false, true])("halves only the mastered obstacle's debuffs (fallback catalog: %s)", (fallback) => {
+    const ids = ["CargoNet", "MonkeyBars", "PitJump", "GapJump", "CliffBalance", "TreeHop",
+      "WaterTrap", "SpikeJump", "CaveMaze", "BoulderMove"].map((id) => `melvorF:${id}`);
+    const agilityCatalog = fallback
+      ? { ...catalog, allAgilityObstacleModifiers: {} }
+      : catalog;
+    const capture = (masteryXp: number) => {
+      const save = createSyntheticParsedSave({
+        skills: {
+          "melvorD:Agility": {
+            xp: xpForLevel(99),
+            mastery: { actionMastery: Object.fromEntries([ids[2], ids[4], ids[8]].map((id) => [id!, masteryXp])) },
+            skillSpecific: { courses: { "melvorD:Melvor": {
+              builtObstacles: Object.fromEntries(ids.map((id, index) => [index, id])),
+              builtPillars: { 0: "melvorF:PillarofGenerosity" },
+            } } },
+          },
+        },
+      });
+      return collectActiveModifiers(save, agilityCatalog);
+    };
+    const at98 = capture(xpForLevel(99) - 1);
+    const at99 = capture(xpForLevel(99));
+    const value = (entries: typeof at99, source: string, modifierId: string, skillId?: string) =>
+      entries.find((entry) => entry.source === source && entry.effect.modifierId === modifierId
+        && entry.effect.skillId === skillId)?.effect.value;
+    expect(value(at98, `agility:${ids[2]}`, "melvorD:skillXP", "melvorD:Agility")).toBe(-4);
+    expect(value(at99, `agility:${ids[2]}`, "melvorD:skillXP", "melvorD:Agility")).toBe(-2);
+    expect(value(at99, `agility:${ids[2]}`, "melvorD:skillXP")).toBe(3);
+    expect(value(at98, `agility:${ids[4]}`, "melvorD:flatPrayerPointCost")).toBe(2);
+    expect(value(at99, `agility:${ids[4]}`, "melvorD:flatPrayerPointCost")).toBe(1);
+    expect(value(at99, `agility:${ids[8]}`, "melvorD:flatPrayerPointCost")).toBe(-1);
+    expect(value(at99, `agility:${ids[1]}`, "melvorD:skillInterval", "melvorD:Firemaking")).toBe(-4);
+    expect(value(at99, "pillar:melvorF:PillarofGenerosity", "melvorD:currencyGain")).toBe(10);
+    expect(value(at99, `agility:${ids[6]}`, "melvorD:skillXP")).toBe(-6);
+  });
+
+  it("halves positive interval penalties and fractional negative effects at mastery 99", () => {
+    const ids = ["CargoNet", "RopeJump", "PitJump", "GapJump", "CliffBalance", "TreeHop",
+      "WaterTrap", "SpikeJump", "CaveMaze", "BoulderMove", "PipeMaze", "BoulderBalance", "BalanceTrap"]
+      .map((id, i) => `melvor${i >= 10 ? "TotH" : "F"}:${id}`);
+    const capture = (last: string) => collectActiveModifiers(createSyntheticParsedSave({ skills: {
+      "melvorD:Agility": {
+        xp: xpForLevel(120),
+        mastery: { actionMastery: {
+          [ids[10]!]: xpForLevel(99), [last]: xpForLevel(99),
+        } },
+        skillSpecific: { courses: { "melvorD:Melvor": {
+          builtObstacles: Object.fromEntries(ids.map((id, index) => [index, index === 12 ? last : id])),
+        } } },
+      },
+    } }), catalog);
+    const active = capture(ids[12]!);
+    expect(active.find((entry) => entry.source === `agility:${ids[12]}`
+      && entry.effect.modifierId === "melvorD:skillInterval")?.effect.value).toBe(5);
+    expect(active.find((entry) => entry.source === `agility:${ids[12]}`
+      && entry.effect.modifierId === "melvorD:globalItemDoublingChance")?.effect.value).toBe(5);
+    expect(active.find((entry) => entry.source === `agility:${ids[10]}`
+      && entry.effect.modifierId === "melvorD:combatLootDoublingChance")?.effect.value).toBe(-10);
+    expect(capture("melvorTotH:CaveTrap").find((entry) => entry.source === "agility:melvorTotH:CaveTrap"
+      && entry.effect.modifierId === "melvorD:flatMaxHitpoints")?.effect.value).toBe(-2.5);
+  });
+
+  it("keeps built obstacle and pillar ownership while disabling effects after a course gap", () => {
+    const ids = ["CargoNet", "RopeJump", "PitJump", "GapJump", "CliffBalance", "TreeHop",
+      "WaterTrap", "SpikeJump", "CaveMaze", "BoulderMove"].map((id) => `melvorF:${id}`);
+    const capture = (gap: boolean) => {
+      const built = Object.fromEntries(ids.map((id, index) => [index, id]));
+      if (gap) delete built[1];
+      return createSyntheticParsedSave({ skills: { "melvorD:Agility": {
+        xp: xpForLevel(99),
+        skillSpecific: { courses: { "melvorD:Melvor": {
+          builtObstacles: built, builtPillars: { 0: "melvorF:PillarofGenerosity" },
+        } } },
+      } } });
+    };
+    const intact = capture(false);
+    const gap = capture(true);
+    const all = collectActiveModifiers(intact, catalog);
+    const partial = collectActiveModifiers(gap, catalog);
+    expect(all.some((entry) => entry.source === `agility:${ids[2]}`)).toBe(true);
+    expect(partial.some((entry) => entry.source === `agility:${ids[0]}`)).toBe(true);
+    expect(partial.some((entry) => entry.source === `agility:${ids[2]}`)).toBe(false);
+    expect(partial.some((entry) => entry.source === "pillar:melvorF:PillarofGenerosity")).toBe(false);
+    const snapshot = buildSnapshotFromSave(gap, catalog);
+    expect(snapshot.agilityBuiltObstacleIds).toContain(ids[2]);
+    expect(snapshot.agilityBuiltPillarId).toBe("melvorF:PillarofGenerosity");
   });
 
   it("applies Traps Potion GP only to Agility obstacles with a penalty", () => {

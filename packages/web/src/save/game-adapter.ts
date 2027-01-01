@@ -1,5 +1,6 @@
 import {
   captureCompletionSnapshot,
+  isAgilityObstaclePenalty,
   modifyInterval,
   xpForLevel,
   xpToLevel,
@@ -183,27 +184,6 @@ function buildVirtualAction(template: SkillActionStaticTemplate, realm: { id: st
   };
 }
 
-// Polarity of modifiers in the base obstacle catalog, from v1.3.1 melvorDemo definitions.
-// Other modifiers require their own game-provided polarity; their numeric sign is not sufficient.
-const obstacleModifierInverted: Record<string, boolean> = Object.fromEntries([
-  "ammoPreservationChance", "autoEatEfficiency", "basePrimaryProductQuantity",
-  "combatLootDoublingChance", "currencyGain", "damageDealtToAllMonsters",
-  "damageDealtToMonstersInArea", "damageDealtToSlayerTasks", "flatBasePrimaryProductQuantity",
-  "flatMaxHitpoints", "flatMiningNodeHP", "flatResistance", "flatSlayerAreaEffectNegation",
-  "foodHealingValue", "globalItemDoublingChance", "magicAccuracyRating", "magicMaxHit",
-  "masteryXP", "meleeAccuracyRating", "meleeEvasion", "meleeMaxHit",
-  "noMiningNodeDamageChance", "prayerPointPreservationChance", "rangedAccuracyRating",
-  "rangedMaxHit", "runePreservationChance", "skillItemDoublingChance",
-  "skillPreservationChance", "skillXP", "slayerTaskLength", "successfulCookChance",
-  "summoningChargePreservationChance", "thievingStealth",
-].map((id) => [`melvorD:${id}`, false]));
-Object.assign(obstacleModifierInverted, {
-  "melvorD:skillInterval": true,
-  "melvorD:flatSkillInterval": true,
-  "melvorD:flatMonsterRespawnInterval": true,
-  "melvorD:flatPrayerPointCost": true,
-});
-
 function buildVirtualSkills(
   parsed: ParsedSaveFile,
   catalog: CapeCatalogV2,
@@ -324,10 +304,8 @@ function buildVirtualSkills(
         if (!traps) return gain;
         const effects = catalog.allAgilityObstacleModifiers?.[obstacle.id]
           ?? catalog.data.agilityObstacles.find((o) => o.base.id === obstacle.id)?.base.modifiers;
-        return effects?.some((effect) => {
-          const inverted = obstacleModifierInverted[effect.modifierId];
-          return inverted !== undefined && inverted !== (effect.value < 0);
-        }) ? gain + traps : gain;
+        return effects?.some((effect) => isAgilityObstaclePenalty(effect.modifierId, effect.value) === true)
+          ? gain + traps : gain;
       };
     }
     const ctor = function SkillCtor(): void {};
@@ -600,15 +578,21 @@ function buildTownship(
     (populationRaw + get("melvorD:flatTownshipPopulation")) * (1 + happiness / 100)
   );
   const currentPopulation = Math.floor((townPopulation * health) / 100);
-  const taxRate = Math.min(catalog.townshipBaseTaxRate + get("melvorD:townshipTaxPerCitizen"), 80);
-  const gpGainRate = Math.floor(
+  const hallBuilding = { id: "melvorF:Town_Hall" };
+  const hallsFullyEfficient = Object.values(specific?.biomes ?? {}).every(
+    (biome) => !((biome.buildingsBuilt?.[hallBuilding.id] ?? 0) > 0) ||
+      biome.buildingEfficiency?.[hallBuilding.id] === 100
+  );
+  const taxRate = hallsFullyEfficient
+    ? Math.min(catalog.townshipBaseTaxRate + get("melvorD:townshipTaxPerCitizen") +
+        (buildingCounts.get(hallBuilding.id) ?? 0) * 10, 80)
+    : undefined;
+  const gpGainRate = taxRate === undefined ? undefined : Math.floor(
     currentPopulation *
       catalog.townshipGpPerCitizen *
       (taxRate / 100) *
       (1 + get("melvorD:townshipGPProduction") / 100)
   );
-
-  const hallBuilding = { id: "melvorF:Town_Hall" };
   return {
     townData: { health },
     currentPopulation,
@@ -617,7 +601,7 @@ function buildTownship(
     taxRate,
     baseXPRate: currentPopulation,
     chanceForPet: catalog.townshipChanceForPet,
-    getGPGainRate: () => gpGainRate,
+    ...(gpGainRate !== undefined ? { getGPGainRate: () => gpGainRate } : {}),
     tasks: {
       completedTasks,
       tasksCompleted: completed.size,

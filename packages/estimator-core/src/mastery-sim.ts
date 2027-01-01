@@ -1,4 +1,6 @@
 import { simulateFarmingMastery } from "./farming-township-sim.ts";
+import { resolveSummoningSynergy, summoningSynergyUse } from "./current-summoning-synergy.ts";
+import { dragonhideInputQuantity, isDragonhideCraft, PIG_MONKEY_SYNERGY } from "./dragonhide-cost.ts";
 import {
   BASE_GAME_MASTERY_CAP,
   BASE_GAME_SKILL_CAP,
@@ -7,7 +9,11 @@ import {
   LEVEL_99_XP,
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
+  cookingSuccessRatio,
   evaluateThievingCycleSeconds,
+  fishingActionChances,
+  fishingAreaAccessible,
+  fishingAreaForAction,
   masteryFormulaCounts,
   masteryTokenPoolXpPerAction,
   masteryXpPerAction,
@@ -387,17 +393,21 @@ export function actionDoublingMultiplier(
   masteryLevel: number = act.masteryLevel
 ): number {
   const masteryDblBonus =
-    skill.id === WOODCUTTING_ID || skill.id === MINING_ID || skill.id === FISHING_ID
-      ? masteryLevel * 0.4
-      : skill.id === SMITHING_ID
-        ? Math.floor(masteryLevel / 5) * 0.25 + (masteryLevel >= 99 ? 5 : 0)
-        : 0;
+    skill.id === MINING_ID
+      ? Math.floor(Math.min(masteryLevel, 90) / 10) + (masteryLevel >= 99 ? 6 : 0)
+      : skill.id === WOODCUTTING_ID || skill.id === FISHING_ID
+        ? (skill.id === FISHING_ID && masteryLevel >= 99 ? 0 : masteryLevel * 0.4)
+        : skill.id === SMITHING_ID
+          ? Math.floor(masteryLevel / 5) * 0.25 + (masteryLevel >= 99 ? 5 : 0)
+          : 0;
   const dblPct =
     skill.doublingPct +
     mods.globalDoublingPct +
     (mods.skillDoublingBonusPct[skill.id] ?? 0) +
     masteryDblBonus;
-  return effectiveDoublingMultiplier(dblPct, false) * (mods.skillDoubleItemsFlag[skill.id] ? 2 : 1);
+  return effectiveDoublingMultiplier(dblPct, false) *
+    (skill.id === FISHING_ID && masteryLevel >= 99 ? 2 : 1) *
+    (mods.skillDoubleItemsFlag[skill.id] ? 2 : 1);
 }
 
 /**
@@ -518,14 +528,34 @@ export function computeItemUnitHours(
         const intervalH = actIntMs / 3_600_000;
         let inputsH = 0;
         const coalScale = skill.id === SMITHING_ID ? Math.max(0, 1 + mods.smithingCoalCostPct / 100) : 1;
+        const pigMonkey = skill.id === "melvorD:Crafting" && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY && isDragonhideCraft(act)
+          ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", mods)
+          : undefined;
         for (const inp of act.inputs) {
-          const qty = inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * coalScale : inp.quantity;
+          const base = inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * coalScale : inp.quantity;
+          const qty = dragonhideInputQuantity(!!pigMonkey, skill.id, act, inp.itemId, base);
           inputsH += (map.get(inp.itemId) ?? DEFAULT_UNIT_HOURS) * qty * (1 - pres);
+        }
+        if (pigMonkey) {
+          const use = summoningSynergyUse(snapshot, pigMonkey, actIntMs, 2, 1, mods);
+          for (const id in use.inputs) inputsH += (map.get(id) ?? DEFAULT_UNIT_HOURS) * use.inputs[id]!;
         }
         const addProd = sumRecord(mods.skillAdditionalProductPct, skill.id) / 100;
         const flatBase = sumRecord(mods.skillFlatBasePrimaryQty, skill.id);
         const flatAdd = sumRecord(mods.skillFlatAdditionalPrimaryQty, skill.id);
-        const h = (intervalH + inputsH) / Math.max(1, (act.productQty + flatBase) * dbl + addProd + flatAdd);
+        let output = Math.max(1, (act.productQty + flatBase) * dbl + addProd + flatAdd);
+        if (skill.id === MINING_ID) {
+          output = actionOutputQuantity(skill, act, mods);
+        } else if (skill.id === FISHING_ID) {
+          const area = fishingAreaForAction(snapshot, act);
+          if (area && !fishingAreaAccessible(snapshot, area)) continue;
+          const chances = area && fishingActionChances(snapshot, skill, act, area,
+            snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct);
+          if (area && !chances) continue;
+          output = actionOutputQuantity(skill, act, mods) * (chances?.fish ?? 1);
+          if (!(output > 0)) continue;
+        }
+        const h = (intervalH + inputsH) / output;
         const cur = map.get(act.productId);
         if (cur === undefined || h < cur) {
           if (cur !== undefined && cur > 0) {
@@ -574,8 +604,17 @@ export function buildBankAllocations(
     const src = item.sources.find((s) => s.kind === "skill" && s.inputs && s.inputs.length > 0);
     if (!src?.inputs) continue;
     const crafts = Math.min(25, 1 / Math.max(0.04, src.probability));
+    const action = src.sourceId === "melvorD:Crafting"
+      ? snapshot.skills[src.sourceId]?.masteryActions.find((candidate) => candidate.productId === item.id)
+      : undefined;
+    const pigMonkey = action && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY
+      ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", _mods)
+      : undefined;
     for (const inp of src.inputs) {
-      demand.set(inp.itemId, (demand.get(inp.itemId) ?? 0) + inp.quantity * crafts);
+      const quantity = action
+        ? dragonhideInputQuantity(!!pigMonkey, src.sourceId, action, inp.itemId, inp.quantity)
+        : inp.quantity;
+      demand.set(inp.itemId, (demand.get(inp.itemId) ?? 0) + quantity * crafts);
     }
   }
   const reserved = new Map<string, number>();
@@ -887,8 +926,12 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
         skill.id === SUMMONING_ID
           ? Math.min(5, Math.floor(s.level / 20) + (s.level >= 10 ? 1 : 0)) - Math.min(0, mods.flatSummoningShardCost ?? 0)
           : 0;
+      const pigMonkey = skill.id === "melvorD:Crafting" && snapshot.activeSummoningSynergyKey === PIG_MONKEY_SYNERGY && isDragonhideCraft(s.act)
+        ? resolveSummoningSynergy(snapshot, PIG_MONKEY_SYNERGY, "melvorF:Monkey", "melvorF:Pig", mods)
+        : undefined;
       const units = s.act.inputs.map((inp) => {
         let qty = inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * smithCoalScale : inp.quantity;
+        qty = dragonhideInputQuantity(!!pigMonkey, skill.id, s.act, inp.itemId, qty);
         if (summShardDisc > 0 && inp.itemId.includes("Summoning_Shard")) {
           qty = Math.max(1, qty - summShardDisc);
         }
@@ -897,6 +940,17 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
           units: qty * (1 - presForAct),
         };
       });
+      if (pigMonkey) {
+        const use = summoningSynergyUse(snapshot, pigMonkey, 1000, 2, 1, mods);
+        for (const id in use.inputs) units.push({ itemId: id, units: use.inputs[id]! });
+      }
+      if (skill.id === COOKING_ID && snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig") {
+        const synergy = resolveSummoningSynergy(snapshot, "melvorF:Mole|melvorF:Pig", "melvorF:Pig", "melvorF:Mole", mods);
+        if (synergy) {
+          const use = summoningSynergyUse(snapshot, synergy, 1000, 2, 1, mods);
+          for (const [itemId, quantity] of Object.entries(use.inputs)) units.push({ itemId, units: quantity });
+        }
+      }
       let gatherH = 0;
       for (const u of units) {
         gatherH += u.units * (unitHours.get(u.itemId) ?? DEFAULT_UNIT_HOURS);
@@ -914,6 +968,19 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     mods.globalSkillXpPct +
     mods.nonCombatSkillXpPct +
     (mods.skillXpBonusPct[skill.id] ?? 0);
+
+  const pigMole = snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig";
+  const cookingSuccess = (s: ActState): number => cookingSuccessRatio(
+    s.act.successChancePct,
+    (mods.successfulCookChancePct ?? 0) + 0.6 * (s.level - s.act.masteryLevel),
+    pigMole
+  );
+  const skillXpPerAction = (s: ActState): number => {
+    const successXp = Math.max(1, modifyXp(s.act.baseXp, skillXpModPct, snapshot.globalModifiers.halveSkillXp));
+    if (skill.id !== COOKING_ID) return successXp;
+    const success = cookingSuccess(s);
+    return success * successXp + (1 - success) * modifyXp(1, skillXpModPct, snapshot.globalModifiers.halveSkillXp);
+  };
 
   const rates = (s: ActState, intervalOverrideMs?: number): Rates => {
     let rawMs: number;
@@ -1202,9 +1269,7 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     for (const tg of targets) {
       poolPerSec += tg.r.poolPerSec;
       if (need(tg.s) > 0) usefulMxpPerSec += tg.r.mxpPerSec;
-      skillXpPerSec +=
-        Math.max(1, modifyXp(tg.s.act.baseXp, skillXpModPct, snapshot.globalModifiers.halveSkillXp)) /
-        tg.r.intervalSec;
+      skillXpPerSec += skillXpPerAction(tg.s) / tg.r.intervalSec;
     }
     for (const tg of targets) {
       if (tg.s.level < BASE_GAME_MASTERY_CAP && tg.r.mxpPerSec > 0) {
@@ -1270,9 +1335,8 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
     for (const tg of targets) {
       const actions = t / tg.r.intervalSec;
       if (tg === primary) actionsCount = Math.round(actions);
-      currentSkillXp +=
-        actions *
-        Math.max(1, modifyXp(tg.s.act.baseXp, skillXpModPct, snapshot.globalModifiers.halveSkillXp));
+      const cookingChance = skill.id === COOKING_ID ? cookingSuccess(tg.s) : 1;
+      currentSkillXp += actions * skillXpPerAction(tg.s);
       const fromLevel = tg.s.level;
       tg.s.xp = Math.min(target99Xp, tg.s.xp + tg.r.mxp * actions);
       const maxPoolForChunk =
@@ -1285,7 +1349,7 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
       const coveredNow = covered(tg.r);
       if (tg.s.act.productId) {
         const outUnits =
-          actions *
+          actions * cookingChance *
           actionOutputQuantity(
             skill,
             tg.s.act,
@@ -1295,6 +1359,9 @@ export function simulateSkillMastery(params: SimulateSkillParams): SimulateSkill
         if (outUnits > 0) {
           produced.set(tg.s.act.productId, (produced.get(tg.s.act.productId) ?? 0) + outUnits);
         }
+      }
+      if (skill.id === COOKING_ID && pigMole) {
+        produced.set("melvorD:Coal_Ore", (produced.get("melvorD:Coal_Ore") ?? 0) + 100 * (1 - cookingChance) * actions);
       }
       for (const u of tg.r.unitsPerAction) {
         const units = u.units * actions;

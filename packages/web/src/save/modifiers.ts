@@ -1,4 +1,5 @@
-import { xpToLevel } from "@melvor-idle-mods/estimator-core";
+import { isAgilityObstaclePenalty, xpToLevel } from "@melvor-idle-mods/estimator-core";
+import { activeAgilityObstacleIds, agilityPillarRequiredSlots } from "@melvor-idle-mods/save-parser";
 import type { ModEffectSpec } from "@melvor-idle-mods/estimator-core";
 import type { CapeCatalogV2, ItemConditionStatic, ItemEquipmentStatic } from "./catalog-capture.ts";
 import type { ParsedSaveFile } from "./decode.ts";
@@ -304,16 +305,19 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
     | { courses?: Record<string, { builtObstacles?: Record<string, string>; builtPillars?: Record<string, string> }> }
     | undefined;
   const course = agilitySpecific?.courses?.[DEFAULT_REALM_ID];
-  for (const obstacleId of Object.values(course?.builtObstacles ?? {})) {
-    const allMods = catalog.allAgilityObstacleModifiers?.[obstacleId];
-    if (allMods) {
-      addEffects(out, `agility:${obstacleId}`, allMods);
-    } else {
-      const template = catalog.data.agilityObstacles.find((o) => o.base.id === obstacleId);
-      addEffects(out, `agility:${obstacleId}`, template?.base.modifiers);
+  const activeObstacles = activeAgilityObstacleIds(course?.builtObstacles);
+  for (const obstacleId of activeObstacles) {
+    const effects = catalog.allAgilityObstacleModifiers?.[obstacleId]
+      ?? catalog.data.agilityObstacles.find((o) => o.base.id === obstacleId)?.base.modifiers;
+    const mastered = xpToLevel(parsed.skills["melvorD:Agility"]?.mastery?.actionMastery?.[obstacleId] ?? 0) >= 99;
+    for (const effect of effects ?? []) {
+      const halve = mastered && isAgilityObstaclePenalty(effect.modifierId, effect.value) === true;
+      addEffects(out, `agility:${obstacleId}`, [effect], halve ? 0.5 : 1);
     }
   }
   for (const pillarId of Object.values(course?.builtPillars ?? {})) {
+    const required = agilityPillarRequiredSlots(pillarId);
+    if (required === undefined || activeObstacles.length < required) continue;
     const allMods = catalog.allAgilityPillarModifiers?.[pillarId];
     if (allMods) {
       addEffects(out, `pillar:${pillarId}`, allMods);

@@ -14,7 +14,6 @@ import {
 import {
   NORMAL_RESISTANCE_CAP_PCT,
   modifyXp,
-  summoningTabletUseXp,
   thievingGpPerSuccess,
 } from "./rates.ts";
 import {
@@ -27,6 +26,7 @@ import {
   miningGemDropTable,
 } from "./current-skill-methods.ts";
 import { addQuantities, SUPPLY_EPSILON, type CurrentMethod, type Quantities } from "./current-method-model.ts";
+import { resolveSummoningSynergy, summoningSynergyUse } from "./current-summoning-synergy.ts";
 import type {
   CompletionSnapshot,
   EstimatorConfig,
@@ -89,18 +89,6 @@ interface ThievingLootEntry extends LootDrop {
   isCommon: boolean;
 }
 
-interface FamiliarInfo {
-  action: MasteryActionSnapshot;
-  productId: string;
-  level: number;
-}
-
-interface SynergyInfo {
-  primary: FamiliarInfo;
-  secondary: FamiliarInfo;
-  minimumLevel: number;
-}
-
 function indexThievingLoot(snapshot: CompletionSnapshot): ThievingLootIndex {
   const common = new Map<string, LootDrop[]>();
   const unique = new Map<string, LootDrop[]>();
@@ -134,77 +122,6 @@ function indexThievingLoot(snapshot: CompletionSnapshot): ThievingLootIndex {
     }
   }
   return { common, unique, area, general };
-}
-
-function summoningFamiliar(snapshot: CompletionSnapshot, id: string): FamiliarInfo | undefined {
-  const sum = snapshot.skills[SUMMONING_ID];
-  if (!sum?.unlocked) return undefined;
-  const suffix = id.split(":")[1] ?? id;
-  const action = sum.masteryActions.find(
-    (candidate) =>
-      candidate.id === id ||
-      candidate.productId === id ||
-      candidate.id.endsWith(`:${suffix}`)
-  );
-  if (!action) return undefined;
-  const productId =
-    action.productId ??
-    `melvorF:Summoning_Familiar_${action.name.replace(/[^A-Za-z0-9]/g, "_")}`;
-  return { action, productId, level: action.levelReq };
-}
-
-function resolveSummoningSynergy(
-  snapshot: CompletionSnapshot,
-  key: string,
-  primaryId: string,
-  secondaryId: string,
-  mods: SimModifiers
-): SynergyInfo | undefined {
-  const sum = snapshot.skills[SUMMONING_ID];
-  if (!sum?.unlocked) return undefined;
-  const unlocked =
-    (snapshot.unlockedSummoningSynergies ?? []).includes(key) ||
-    (mods.unlockedSynergyKeys?.has(key) ?? false);
-  if (!unlocked) return undefined;
-  const primary = summoningFamiliar(snapshot, primaryId);
-  const secondary = summoningFamiliar(snapshot, secondaryId);
-  if (!primary || !secondary) return undefined;
-  const minimumLevel = Math.max(primary.level, secondary.level);
-  if (minimumLevel > sum.level) return undefined;
-  return { primary, secondary, minimumLevel };
-}
-
-function summoningSynergyUse(
-  snapshot: CompletionSnapshot,
-  synergy: SynergyInfo,
-  intervalMs: number,
-  primaryCharges: number,
-  secondaryCharges: number,
-  mods: SimModifiers
-): { inputs: Quantities; xp: number } {
-  const sum = snapshot.skills[SUMMONING_ID];
-  if (!sum) return { inputs: {}, xp: 0 };
-  const preservePct =
-    (snapshot.globalModifiers.summoningChargePreservationPct ?? 0) +
-    (mods.summoningChargePreservationPct ?? 0);
-  const preserved = Math.min(0.8, Math.max(0, preservePct / 100));
-  const primaryUsed = primaryCharges * (1 - preserved);
-  const secondaryUsed = secondaryCharges * (1 - preserved);
-  const inputs: Record<string, number> = {};
-  addQuantities(inputs, { [synergy.primary.productId]: primaryUsed }, 1);
-  addQuantities(inputs, { [synergy.secondary.productId]: secondaryUsed }, 1);
-  const baseXp =
-    summoningTabletUseXp(synergy.primary.level, intervalMs) * primaryUsed +
-    summoningTabletUseXp(synergy.secondary.level, intervalMs) * secondaryUsed;
-  const xpPct =
-    sum.xpModPct +
-    mods.globalSkillXpPct +
-    mods.nonCombatSkillXpPct +
-    (mods.skillXpBonusPct[SUMMONING_ID] ?? 0);
-  return {
-    inputs,
-    xp: modifyXp(baseXp, xpPct, snapshot.globalModifiers.halveSkillXp),
-  };
 }
 
 function thievingBaseXp(
