@@ -39,6 +39,8 @@ Read this file when estimating Base Game Thieving per-NPC time, safety, or loot.
 - Thieving item doubling chance is `min(1, Stealth / (4 * Perception))`, additive with other Thieving/global doubling up to `100%`, multiplicative with the Leprechaun + Devil 4x outcome.
 - Common loot rolls at `75%` (`thieving.itemChance`). Successful pickpocketing can also roll NPC unique, area unique, and a generic rare in the same action.
 
+[Timed Fisherman controls](./fisherman-discovery.md) verify reward acceptance, actual Auto Eat use and the final stun tick shared with the next attempt when Thieving continues automatically.
+
 ## Melvor Realm Areas → NPCs
 
 Low Town (`Man`, `Woman`), Golbin Village (`Golbin`, `Golbin Chief`), Bandit Hideout (`Bandit Thug`, `Marauder`), Farmer's Market (`Merchant`, `Bob the Farmer`), Banquet (`Assistant Cook`, `Chef`), Port of Lemvor (`Dock Hand`, `Fisherman`), Cave of Giants (`Troll`, `Cyclops`), Outskirts (`Lumberjack`, `Miner`), Fort (`Squire`, `Knight`), Wizard Tower (`Acolyte`, `Wizard`), Royal Castle (`Court Jester`, `Princess`, `King`).
