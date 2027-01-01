@@ -9,6 +9,7 @@ import {
   evaluateBestMonsterFight,
   evaluateDetailedMonsterFight,
   simulateCombatCompletion,
+  slayerCoinsPerFight,
 } from "./combat-sim.ts";
 import { computeHitChance, xpForLevel, xpRemaining } from "./rates.ts";
 import { emptyPassive, monsterCoinGp } from "./combat-sim.ts";
@@ -27,32 +28,7 @@ import type {
   SkillSnapshot,
   SpecialAttackSpec,
 } from "./types.ts";
-import type { CombatXpSegment, DetailedMonsterFightResult } from "./combat-sim.ts";
-
-const STYLE_SKILL_IDS = [
-  "melvorD:Attack",
-  "melvorD:Strength",
-  "melvorD:Defence",
-  "melvorD:Ranged",
-  "melvorD:Magic",
-] as const;
-
-function styleXpOf(seg: CombatXpSegment, skillId: string): number {
-  switch (skillId) {
-    case "melvorD:Attack":
-      return seg.attackXp;
-    case "melvorD:Strength":
-      return seg.strengthXp;
-    case "melvorD:Defence":
-      return seg.defenceXp;
-    case "melvorD:Ranged":
-      return seg.rangedXp;
-    case "melvorD:Magic":
-      return seg.magicXp;
-    default:
-      return 0;
-  }
-}
+import type { DetailedMonsterFightResult } from "./combat-sim.ts";
 
 function makeSkill(id: string, name: string, level: number, xp: number, isCombat = true): SkillSnapshot {
   return {
@@ -378,7 +354,7 @@ function makeCombatSnapshot(): CompletionSnapshot {
       skillLevelsCurrent: 2200,
       skillLevelsMax: 2376,
       masteryCurrent: 45_000,
-      masteryMax: 55_044,
+      masteryMax: 54_945,
       itemsCurrent: 1100,
       itemsMax: 1281,
       monstersCurrent: 140,
@@ -402,6 +378,106 @@ const coinSpecial = (overrides: Partial<SpecialAttackSpec> = {}): SpecialAttackS
   healPct: 0,
   damageEntries: [],
   ...overrides,
+});
+
+describe("combat food upkeep", () => {
+  function setup() {
+    const snapshot = makeCombatSnapshot();
+    snapshot.numberMultiplier = 10;
+    snapshot.combat.baseMaxHitpoints = 990;
+    const mods = emptySimModifiers();
+    const base = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
+    const loadout = {
+      ...base, attackSpeedMs: 2000, damageReductionPct: 32, evasionMelee: 0,
+      flatMaxHitpoints: 0, maxHitpointsPct: 0, lifestealPct: 0, summonDps: 0,
+      protectFromStyle: undefined,
+      slots: { "melvorD:Weapon": makeGear("test:Weapon", "melvorD:Weapon") },
+    };
+    const fixed = (id: string, value: number, count: number, chance: number, dragon = false) => coinSpecial({
+      id, chance, attackCount: count, attackIntervalMs: count === 30 ? 100 : 200,
+      cantMiss: true, isDragonbreath: dragon,
+      damageEntries: [{ kind: "Fixed", fixedValue: value, minPct: 0, maxPct: value, roll: false, character: "Attacker" }],
+    });
+    const monster: MonsterSnapshot = {
+      ...snapshot.monsters["melvorF:Aeris"]!, id: "melvorD:MalcsTheGuardianOfMelvor",
+      attackType: "melee", maxHitpoints: 100_000, maxHit: 982, attackIntervalMs: 3000,
+      evasionMelee: 0, specialSummary: undefined,
+      specialAttacks: [fixed("melvorD:Dragonbreath", 6, 30, 100, true)],
+    };
+    const fight = () => evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods });
+    return { snapshot, monster, loadout, fixed, fight };
+  }
+
+  it("withholds Spores repeat upkeep even when the Sleep peak is below the threshold", () => {
+    const { monster, fixed, fight } = setup();
+    const spores = {
+      ...fixed("melvorF:Spores", 15, 1, 10), stunChance: 100, stunTurns: 1, cantMiss: false,
+    };
+    monster.maxHit = 120;
+    monster.specialAttacks = [spores];
+    const sleeping = fight();
+    expect(sleeping.enemyMaxHitAfterDr).toBeLessThan(sleeping.autoEatThresholdHp);
+    expect(sleeping.eligibility).toBe("unresolved");
+    expect(sleeping.safetyReason).toContain("Drowsy");
+    monster.specialAttacks = [{ ...spores, chance: 0 }];
+    expect(fight().eligibility).toBe("idle");
+    monster.specialAttacks = [{ ...spores, damageEntries: [
+      { kind: "Fixed", fixedValue: 60, minPct: 0, maxPct: 60, roll: false, character: "Attacker" },
+    ] }];
+    expect(fight().eligibility).toBe("unsafe");
+  });
+
+  it("prices each fixed Dragonbreath strike after resistance and rounds before summing", () => {
+    const { snapshot, monster, fixed, fight } = setup();
+    snapshot.gamemodeId = "melvorF:Hardcore";
+    snapshot.isHardcore = true;
+    const breath = fight();
+    const active = breath.secondsPerKill - snapshot.combat.monsterRespawnMs / 1000;
+    // Thirty hits of floor(60 × .68) = 1,200; the channel adds 2.9 seconds.
+    expect(breath.foodHpPerHour * breath.secondsPerKill / 3600 / active).toBeCloseTo(1200 / 5.9);
+    expect(breath.coinEvents.regenTicks).toBe(0);
+    expect(breath.coinEvents.regenHealing).toBe(0);
+    monster.specialAttacks = [fixed("melvorD:RazorSharpClaws", 52, 2, 100)];
+    const claws = fight();
+    const clawsActive = claws.secondsPerKill - snapshot.combat.monsterRespawnMs / 1000;
+    expect(claws.foodHpPerHour * claws.secondsPerKill / 3600 / clawsActive).toBeCloseTo(706 / 3.2);
+  });
+
+  it("does not credit passive regeneration or regeneration GP in Hardcore", () => {
+    const { snapshot, monster, fight } = setup();
+    monster.specialAttacks = undefined;
+    monster.minHit = monster.maxHit = 100;
+    const standard = fight();
+    snapshot.gamemodeId = "melvorF:Hardcore";
+    snapshot.isHardcore = true;
+    const hardcore = fight();
+    expect(standard.coinEvents.regenHealing).toBeGreaterThan(0);
+    expect(hardcore.coinEvents.regenHealing).toBe(0);
+    expect(hardcore.coinEvents.regenTicks).toBe(0);
+    expect(hardcore.foodHpPerHour).toBeGreaterThan(standard.foodHpPerHour);
+    snapshot.combatGp = { regenPct: 100, flatPerReward: 7 };
+    expect(monsterCoinGp({ snapshot, extraPct: 0, kills: {}, fights: [{ monster, count: 1, fight: hardcore }] })).toBe(0);
+  });
+
+  it("floors default regeneration per tick and applies the mitigated area penalty", () => {
+    const { monster, loadout, fight } = setup();
+    monster.specialAttacks = undefined;
+    monster.minHit = monster.maxHit = 100;
+    const standard = fight();
+    expect(standard.coinEvents.regenHealing / standard.coinEvents.regenTicks).toBeCloseTo(0.9);
+    monster.slayerAreaEffect = {
+      accuracyPct: 0, evasionPct: 0, magicEvasionIfNotMagicPct: 0, attackIntervalPct: 0,
+      prayerCostPct: 0, autoEatEfficiencyPct: 0, hpRegenPct: -100,
+    };
+    const blocked = fight();
+    expect(blocked.coinEvents.regenTicks).toBe(0);
+    expect(blocked.coinEvents.regenHealing).toBe(0);
+    expect(blocked.foodHpPerHour).toBeGreaterThan(standard.foodHpPerHour);
+    loadout.slayerAreaNegation = 50;
+    const mitigated = fight();
+    expect(mitigated.coinEvents.regenHealing / mitigated.coinEvents.regenTicks).toBeCloseTo(0.4);
+    expect(mitigated.foodHpPerHour).toBeLessThan(blocked.foodHpPerHour);
+  });
 });
 
 describe("weapon special combos", () => {
@@ -1009,6 +1085,9 @@ describe("combat-sim", () => {
       expect(fight().enemyMaxHitAfterDr).toBe(35);
       expect(fight().isIdleSafe).toBe(false);
       snapshot.combat.autoEatThresholdPct = 35;
+      expect(fight().eligibility).toBe("unresolved");
+      expect(fight().safetyReason).toContain("Auto Eat ordering");
+      snapshot.combat.autoEatThresholdPct = 100;
       expect(fight().isIdleSafe).toBe(true);
       monster.specialAttacks[0]!.chance = 0;
       expect(fight().enemyMaxHitAfterDr).toBe(30);
@@ -1103,10 +1182,11 @@ describe("combat-sim", () => {
       // floor((215 + 180) × 1.3 × 0.8 × 0.95) = 390. Using the mean roll of 130 gives only 306.
       expect(fight()).toMatchObject({ enemyMaxHitAfterDr: 390, autoEatThresholdHp: 350, isIdleSafe: false });
       snapshot.combat.autoEatThresholdPct = 39;
-      expect(fight()).toMatchObject({ autoEatThresholdHp: 390, isIdleSafe: true });
+      expect(fight()).toMatchObject({ autoEatThresholdHp: 390, eligibility: "unresolved" });
+      expect(fight().safetyReason).toContain("Attack damage or effects");
       snapshot.combat.autoEatThresholdPct = 35;
       monster.specialAttacks[1]!.id = "plain";
-      expect(fight()).toMatchObject({ enemyMaxHitAfterDr: 279, isIdleSafe: true });
+      expect(fight()).toMatchObject({ enemyMaxHitAfterDr: 279, eligibility: "unresolved" });
     });
 
     it("includes the conditional Savage Spike bonus but not two separately timed strikes in one hit", () => {
@@ -1400,6 +1480,9 @@ describe("combat-sim", () => {
       expect(unsafe.enemyMaxHitAfterDr).toBe(2_000);
       expect(unsafe.isIdleSafe).toBe(false);
       snapshot.combat.autoEatThresholdPct = 2;
+      expect(fight().eligibility).toBe("unresolved");
+      expect(fight().safetyReason).toContain("Auto Eat ordering");
+      snapshot.combat.autoEatThresholdPct = 5;
       expect(fight().isIdleSafe).toBe(true);
     });
 
@@ -1565,6 +1648,34 @@ describe("combat-sim", () => {
     expect(fight("melvorF:Shield_Of_Melee_Power").secondsPerKill).toBeLessThan(plain.secondsPerKill * 0.95);
   });
 
+  it("updates effects when the same preset changes task, consumable or potion charges", () => {
+    const snapshot = makeCombatSnapshot();
+    const mods = emptySimModifiers();
+    const loadout = buildVirtualCombatLoadout({ snapshot, style: "melee", mods });
+    const slot = "melvorD:Consumable";
+    loadout.slots = { [slot]: makeGear("melvorF:Slayer_Binding_Scroll", slot) };
+    loadout.protectFromStyle = undefined;
+    loadout.lifestealPct = 0;
+    loadout.potionChargesPerHour = 0;
+    const monster = {
+      ...snapshot.monsters["melvorF:Aeris"]!, attackType: "melee" as const,
+      accuracy: loadout.evasionMelee, evasionMelee: loadout.accuracy, maxHitpoints: 100_000,
+      specialAttacks: undefined, specialSummary: undefined,
+    };
+    const fight = (onSlayerTask = false) =>
+      evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods, onSlayerTask });
+    const plain = fight();
+    expect(fight(true).foodHpPerHour).toBeLessThan(plain.foodHpPerHour);
+    loadout.slots[slot] = makeGear("melvorF:Melee_Hinder_Scroll", slot);
+    const hindered = fight(true);
+    expect(hindered.hitChance).toBeGreaterThan(plain.hitChance);
+    const potion = { itemId: "melvorF:Lethal_Toxins_Potion_IV", charges: 1 };
+    snapshot.activePotions = { "melvorD:Combat": potion };
+    expect(fight(true).playerDps).toBeGreaterThan(hindered.playerDps);
+    potion.charges = 0;
+    expect(fight(true).playerDps).toBe(hindered.playerDps);
+  });
+
   it("treats Frostburn as damage over time, not a stun", () => {
     const snap = makeCombatSnapshot();
     const monster = snap.monsters["melvorF:Aeris"]!;
@@ -1652,6 +1763,9 @@ describe("combat-sim", () => {
     expect(fight().enemyMaxHitAfterDr).toBe(peak);
     expect(fight().isIdleSafe).toBe(false);
     snapshot.combat.autoEatThresholdPct = (peak + 0.5) / 9.9;
+    expect(fight().eligibility).toBe("unresolved");
+    expect(fight().safetyReason).toContain("Auto Eat ordering");
+    snapshot.combat.autoEatThresholdPct = (2 * peak + 1) / 9.9;
     expect(fight().isIdleSafe).toBe(true);
     special.chance = 0;
     expect(fight().enemyMaxHitAfterDr).toBe(5);
@@ -1942,8 +2056,9 @@ describe("combat-sim", () => {
     };
     const mods = emptySimModifiers();
     mods.slayerCoinGainPct = projected;
-    const rate = estimateSlayerCoinsPerHour(snap, mods, 99);
-    const { fight, count } = rate.fightsPerHour[0]!;
+    const fight = evaluateBestMonsterFight({
+      snapshot: snap, monster, mods, progressionMode: "milestone", onSlayerTask: true, forcedStyle: "magic",
+    });
     const { hits, damage, lifestealHits, lifestealHealing } = fight.coinEvents;
     expect(fight.style).toBe("magic");
     expect(lifestealHits).toBeGreaterThan(0);
@@ -1957,7 +2072,7 @@ describe("combat-sim", () => {
     const hitCoins = hits * Math.floor(monster.damageReductionPct * gain);
     expect(healingCoins).toBeGreaterThan(0);
     expect(damageCoins).toBeGreaterThan(0);
-    expect(rate.slayerCoinsPerHour / count).toBeCloseTo(reward + healingCoins + damageCoins + hitCoins);
+    expect(slayerCoinsPerFight(snap, mods, monster, fight, 10)).toBeCloseTo(reward + healingCoins + damageCoins + hitCoins);
   });
 
   it("does not pool sub-coin lifesteal payments across hits", () => {
@@ -1965,21 +2080,27 @@ describe("combat-sim", () => {
     const monster = snap.monsters["melvorF:DarkKnight"]!;
     monster.attackType = "melee";
     snap.combat.passiveModifiers = { ...emptyPassive(), lifestealPct: 2, slayerCoinLifestealPct: 50 };
-    const rate = estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
-    const { fight, count } = rate.fightsPerHour[0]!;
+    const mods = emptySimModifiers();
+    const fight = evaluateBestMonsterFight({
+      snapshot: snap, monster, mods, progressionMode: "milestone", onSlayerTask: true,
+    });
     const { lifestealHits, lifestealHealing } = fight.coinEvents;
     expect(lifestealHits).toBeGreaterThan(1);
     expect(lifestealHealing * 0.5).toBeGreaterThanOrEqual(1);
     expect((lifestealHealing / lifestealHits) * 0.5).toBeLessThan(1);
-    expect(rate.slayerCoinsPerHour / count).toBeCloseTo(Math.floor(monster.maxHitpoints / (snap.numberMultiplier ?? 10)));
+    expect(slayerCoinsPerFight(snap, mods, monster, fight, 10)).toBeCloseTo(Math.floor(monster.maxHitpoints / (snap.numberMultiplier ?? 10)));
   });
 
   it("pays resistance-based Slayer Coins but no magic damage bonus on melee tasks", () => {
     const rate = (slayerCoinMagicTaskDamagePct: number, slayerCoinPerTaskHitPerResistance = 0) => {
-      const snap = makeCombatSnapshot();
-      snap.monsters["melvorF:Aeris"] = { ...snap.monsters["melvorF:Aeris"]!, damageReductionPct: 10 };
+      const snap = makeZeroUpkeepSlayerSnapshot();
+      snap.monsters["melvorF:DarkKnight"]!.damageReductionPct = 10;
+      snap.combatCatalog!.equipment = Object.fromEntries(
+        Object.entries(snap.combatCatalog!.equipment).filter(([, gear]) => !gear.attackType || gear.attackType === "melee")
+      );
+      snap.combatCatalog!.spells = [];
       snap.combatCatalog!.slayerCategories = [
-        { id: "melvorF:SlayerEasy", name: "Easy", levelReq: 1, currencyPercent: 10, monsterIds: ["melvorF:Aeris"] },
+        { id: "melvorF:SlayerEasy", name: "Easy", levelReq: 1, currencyPercent: 10, monsterIds: ["melvorF:DarkKnight"] },
       ];
       snap.globalModifiers = { ...snap.globalModifiers, currencyGainPct: 0 };
       snap.combat.passiveModifiers = { ...emptyPassive(), slayerCoinMagicTaskDamagePct, slayerCoinPerTaskHitPerResistance };
@@ -2003,11 +2124,15 @@ describe("combat-sim", () => {
 
     const rate = (slayerCoinMagicTaskDamagePct: number) => {
       snap.combat.passiveModifiers = { ...emptyPassive(), slayerTaskCurrencyPct: 25, slayerCoinMagicTaskDamagePct };
-      return estimateSlayerCoinsPerHour(snap, emptySimModifiers(), 99);
+      const mods = emptySimModifiers();
+      const fight = evaluateBestMonsterFight({
+        snapshot: snap, monster, mods, progressionMode: "milestone", onSlayerTask: true, forcedStyle: "magic",
+      });
+      return { fight, count: 1, slayerCoinsPerHour: slayerCoinsPerFight(snap, mods, monster, fight, 10) };
     };
     const base = rate(0);
     const boosted = rate(40);
-    const { fight, count } = boosted.fightsPerHour[0]!;
+    const { fight, count } = boosted;
     const startingHp = hp / (snap.numberMultiplier ?? 10);
     const { damage, hits, summonDamage } = fight.coinEvents;
     expect(fight.style).toBe("magic");
@@ -2024,7 +2149,7 @@ describe("combat-sim", () => {
   });
 
   it("uses live Slayer Coin gain rather than GP gain for task rewards and combat payouts", () => {
-    const snap = makeCombatSnapshot();
+    const snap = makeZeroUpkeepSlayerSnapshot();
     const rate = (slayerCoinGainPct: number, gpGainPct: number) => {
       snap.globalModifiers = { ...snap.globalModifiers, currencyGainPct: gpGainPct };
       snap.combat.passiveModifiers = { ...emptyPassive(), slayerCoinGainPct, slayerCoinPerTaskHitPerResistance: 1 };
@@ -2091,13 +2216,17 @@ describe("combat-sim", () => {
       slots: { ...base.slots, "melvorD:Amulet": makeGear("melvorF:Gold_Sapphire_Necklace", "melvorD:Amulet", {}) },
     };
     snapshot.combat.autoEatThresholdPct = 40;
-    const monster = { ...snapshot.monsters["melvorF:Aeris"]!, attackType: "random" as const };
-    const fight = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods, maxHpOverride: 1150 });
+    const monster = {
+      ...snapshot.monsters["melvorF:Aeris"]!, attackType: "random" as const, maxHit: 600, specialSummary: undefined,
+    };
+    snapshot.combat.maxHitpoints = 1150;
+    const fight = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods });
     // Magic leaves 41% × 0.75 = 30.75% DR. Only the final hit is floored.
     expect(fight.enemyMaxHitAfterDr).toBe(415);
     expect(fight.isIdleSafe).toBe(true); // Auto-eat at 460 HP.
 
-    const lowerHp = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods, maxHpOverride: 1035 });
+    snapshot.combat.maxHitpoints = 1035;
+    const lowerHp = evaluateDetailedMonsterFight({ snapshot, monster, loadout, mods });
     expect(lowerHp.isIdleSafe).toBe(false); // Auto-eat at 414 HP.
   });
 
@@ -2146,7 +2275,21 @@ describe("combat-sim", () => {
     const fDragon = evaluateBestMonsterFight({ snapshot: snap, monster: dragon, mods, progressionMode: "owned" });
     expect(fDragon.loadout.slots["melvorD:Shield"]?.id).toBe("melvorD:Dragonfire_Shield");
     expect(fDragon.loadout.slots["melvorD:Weapon"]?.id).toBe("melvorD:Sunset_Rapier");
-    expect(fDragon.isIdleSafe).toBe(true);
+    // A captured aggregate summary is not proof of Dragonbreath's full sequence.
+    expect(fDragon.eligibility).toBe("unresolved");
+    expect(fDragon.safetyReason).toContain("Attack summary");
+  });
+
+  it("does not borrow a Dragonfire Shield when no one-handed replacement is owned", () => {
+    const snap = makeCombatSnapshot();
+    const catalog = snap.combatCatalog!;
+    catalog.ownedEquipmentIds = ["melvorF:Ultima_Godsword", "melvorD:Dragonfire_Shield"];
+    const loadout = buildVirtualCombatLoadout({
+      snapshot: snap, style: "melee", mods: emptySimModifiers(), progressionMode: "owned",
+      preferDefense: true, preferDragonbreathShield: true,
+    });
+    expect(loadout.slots["melvorD:Weapon"]?.id).toBe("melvorF:Ultima_Godsword");
+    expect(loadout.slots["melvorD:Shield"]).toBeUndefined();
   });
 
   it("credits all five Impending Darkness cycles but only the last Bane drops coins", () => {
@@ -2195,8 +2338,8 @@ describe("combat-sim", () => {
     expect(credit.killsByMonster).toEqual({ [boss]: 1.5 });
   });
 
-  it("deducts Combat/HP/Prayer/Slayer XP from dungeon/monster grinds instead of double-counting", () => {
-    const snap = makeCombatSnapshot();
+  it("does not spend expected grind XP as actual combat awards", () => {
+    const snap = makeZeroUpkeepSlayerSnapshot();
     const mods = emptySimModifiers();
 
     const baseSim = simulateCombatCompletion({ snapshot: snap, mods });
@@ -2221,14 +2364,28 @@ describe("combat-sim", () => {
         fights: [],
       },
     });
-    expect(withHugeGrindCredit.combatSkillsHours).toBeLessThan(baseSim.combatSkillsHours * 0.35);
+    expect(withHugeGrindCredit.remainingXpBySkill).toEqual(baseSim.remainingXpBySkill);
+    expect(withHugeGrindCredit.trainingFights).toEqual([]);
+    expect(withHugeGrindCredit.xpSegments).toEqual([]);
+    expect(withHugeGrindCredit.blockers).toContain("Combat XP bracket crossings and final awards are not verified.");
 
     const sc = estimateSlayerCoinsPerHour(snap, mods, 90);
     expect(sc.slayerCoinsPerHour).toBeGreaterThan(20_000);
   });
 
-  function makeHpTrainingSnapshot(): CompletionSnapshot {
+  function makeZeroUpkeepSlayerSnapshot(): CompletionSnapshot {
     const snap = makeCombatSnapshot();
+    const monster = snap.monsters["melvorF:DarkKnight"]!;
+    monster.minHit = 0;
+    monster.maxHit = 0;
+    monster.specialSummary = undefined;
+    snap.combatCatalog!.prayers = [];
+    for (const spell of snap.combatCatalog!.spells) spell.runesPerCast = [];
+    return snap;
+  }
+
+  function makeHpTrainingSnapshot(): CompletionSnapshot {
+    const snap = makeZeroUpkeepSlayerSnapshot();
     for (const skill of Object.values(snap.skills)) {
       if (skill.id !== "melvorD:Hitpoints") snap.skills[skill.id] = makeSkill(skill.id, skill.name, 99, xpForLevel(99));
     }
@@ -2241,7 +2398,11 @@ describe("combat-sim", () => {
     ["magic", 6],
     ["random", 3],
   ] as const)("uses the %s enemy's style for the flat Slayer task reward", (attackType, bonus) => {
-    const snap = makeCombatSnapshot();
+    const snap = makeZeroUpkeepSlayerSnapshot();
+    snap.combatCatalog!.equipment = Object.fromEntries(
+      Object.entries(snap.combatCatalog!.equipment).filter(([, gear]) => !gear.attackType || gear.attackType === "melee")
+    );
+    snap.combatCatalog!.spells = [];
     const monster = snap.monsters["melvorF:DarkKnight"]!;
     monster.attackType = attackType;
     snap.combat.passiveModifiers = {
@@ -2256,75 +2417,19 @@ describe("combat-sim", () => {
     );
   });
 
-  it("credits the eligible Slayer task mix when only Hitpoints remains", () => {
-    const snap = makeHpTrainingSnapshot();
-    const mods = emptySimModifiers();
-    const knight = snap.monsters["melvorF:DarkKnight"]!;
-    const second = { ...knight, id: "test:SecondTask", maxHitpoints: 2500 };
-    snap.monsters[second.id] = second;
-    snap.combatCatalog!.slayerCategories[0]!.monsterIds.push(second.id);
-    const sim = simulateCombatCompletion({ snapshot: snap, mods });
-    const hours = sim.bySkillHours["melvorD:Hitpoints"]!;
-    expect(hours).toBeGreaterThan(0);
-    snap.combatGp = { killPerCombatLevel: 1 };
-    const gp = monsterCoinGp({ snapshot: snap, extraPct: 0, kills: {}, fights: sim.trainingFights });
-    expect(gp).toBeCloseTo(knight.combatLevel * (sim.killsByMonster[knight.id]! + sim.killsByMonster[second.id]!));
-    for (const monster of [knight, second]) {
-      const fight = evaluateBestMonsterFight({
-        snapshot: snap, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true,
-      });
-      expect(sim.killsByMonster[monster.id]).toBeCloseTo((hours / 2) * 3600 / fight.secondsPerKill, 6);
-      expect(sim.onTaskKillsByMonster[monster.id]).toBeCloseTo(sim.killsByMonster[monster.id]!, 6);
-    }
-  });
-
-  it("pays melee rather than magic damage GP for Attack training against a melee target", () => {
+  it("does not turn expected training rates into scheduled kills or GP", () => {
     const snap = makeHpTrainingSnapshot();
     const knight = snap.monsters["melvorF:DarkKnight"]!;
-    knight.attackType = "melee";
-    knight.maxHit = 1;
-    snap.monsters = { [knight.id]: knight };
-    snap.skills["melvorD:Attack"] = makeSkill("melvorD:Attack", "Attack", 98, xpForLevel(98));
-    snap.skills["melvorD:Hitpoints"] = makeSkill("melvorD:Hitpoints", "Hitpoints", 99, xpForLevel(99));
-    const mods = emptySimModifiers();
-    const sim = simulateCombatCompletion({ snapshot: snap, mods });
-    const price = () => monsterCoinGp({
-      snapshot: snap, extraPct: 0, kills: sim.killsByMonster, fights: sim.trainingFights,
-    });
-    const drops = price();
-    snap.combatGp = { magicDamagePct: 100 };
-    expect(price()).toBeCloseTo(drops);
-    snap.combatGp = { meleeDamagePct: 100 };
-    const kills = xpRemaining(xpForLevel(98), 99) / 1800;
-    expect(sim.trainingFights.reduce((sum, entry) => sum + entry.count, 0)).toBeCloseTo(kills);
-    const damagePerKill = knight.maxHitpoints / (snap.numberMultiplier ?? 10);
-    const expected = sim.trainingFights.reduce((sum, { count, fight }) => {
-      const { hits } = fight.coinEvents;
-      return sum + count * hits * Math.floor(damagePerKill / hits);
-    }, 0);
-    expect(price() - drops).toBeCloseTo(expected);
-  });
-
-  it.each([95, 98])("credits only additional kills on the faster Attack target at Hitpoints level %i", (hpLevel) => {
-    const snap = makeHpTrainingSnapshot();
-    const knight = snap.monsters["melvorF:DarkKnight"]!;
-    const task = { ...knight, id: "test:LowHpTask", combatLevel: 5, maxHitpoints: 30, slayerLevelReq: 1 };
-    snap.monsters[task.id] = task;
-    snap.combatCatalog!.slayerCategories = [
-      { id: "test:Easy", name: "Easy", levelReq: 1, currencyPercent: 10, monsterIds: [task.id] },
-    ];
-    snap.skills["melvorD:Attack"] = makeSkill("melvorD:Attack", "Attack", 98, xpForLevel(98));
-    const hpXp = hpLevel === 95 ? xpForLevel(95) : xpForLevel(99) - 100;
-    snap.skills["melvorD:Hitpoints"] = makeSkill("melvorD:Hitpoints", "Hitpoints", hpLevel, hpXp);
-
+    snap.monsters["test:SecondTask"] = { ...knight, id: "test:SecondTask", maxHitpoints: 2500 };
+    snap.combatCatalog!.slayerCategories[0]!.monsterIds.push("test:SecondTask");
     const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
-    expect(sim.bySkillHours["melvorD:Hitpoints"]! > 0).toBe(hpLevel === 95);
-    // Each knight gives both 1,800 Attack XP and 598.5 HP XP during Attack training.
-    const attackKills = xpRemaining(xpForLevel(98), 99) / 1800;
-    const hpKills = xpRemaining(hpXp, 99) / 598.5;
-    expect(sim.killsByMonster[knight.id]).toBeCloseTo(Math.max(attackKills, hpKills), 6);
-    expect(sim.killsByMonster[task.id]).toBeUndefined();
+    expect(sim.blockers).toContain("Combat XP bracket crossings and final awards are not verified.");
+    expect(sim.bySkillHours["melvorD:Hitpoints"]).toBeUndefined();
+    expect(sim.trainingFights).toEqual([]);
+    expect(sim.killsByMonster).toEqual({});
     expect(sim.onTaskKillsByMonster).toEqual({});
+    snap.combatGp = { killPerCombatLevel: 1 };
+    expect(monsterCoinGp({ snapshot: snap, extraPct: 0, kills: sim.killsByMonster, fights: sim.trainingFights })).toBe(0);
   });
 
   it("extracts real monster equipmentStats and multi-set owned gear in captureCompletionSnapshot", () => {
@@ -2438,7 +2543,54 @@ describe("combat-sim", () => {
     expect(fight60.xpPerKill.defence).toBe(0);
   });
 
-  it("derives combat upkeep hours from live Cooking, Runecrafting, and Slayer Resupply rates", () => {
+  it("prices Skeleton Fish prayer upkeep only for accessible, verified fish catches", () => {
+    const snap = makeCombatSnapshot();
+    for (const skill of Object.values(snap.skills)) skill.xp = xpForLevel(99);
+    snap.skills["melvorD:Magic"]!.level = 1;
+    snap.monsters = {};
+    const fishId = "melvorD:Raw_Skeleton_Fish";
+    const fish = {
+      ...makeSkill("melvorD:Fishing", "Fishing", 90, xpForLevel(99), false),
+      masteryPoolXp: 0, baseMasteryPoolCap: 20_000_000, effectiveMasteryPoolCap: 20_000_000,
+      masteryActions: [{ id: fishId, name: "Skeleton Fish", levelReq: 45, masteryLevel: 50,
+        masteryXp: xpForLevel(50), baseIntervalMs: 250, baseXp: 40, productId: fishId, productQty: 1, inputs: [] }],
+    };
+    snap.skills[fish.id] = fish;
+    snap.skillCatalog = {
+      fishingAreas: [{ id: "melvorD:SecretArea", name: "Secret", isSecret: true,
+        fishChance: 70, junkChance: 29, specialChance: 1, fishIds: [fishId] }],
+      fishingSpecialWeights: [], miningGemWeights: [], herbloreTierMasteryLevels: [], summoningMarkLevels: [],
+    };
+    const credit = { ...emptyCombatGrindCredit(), prayerPointsUsed: 300_000 };
+    const run = () => simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers(), grindCredit: credit });
+    const locked = run();
+    snap.fishingSecretAreaUnlocked = true;
+    const below = run();
+    fish.masteryPoolXp = 5_000_000;
+    const above = run();
+    expect(below.upkeepHours).toBeCloseTo(300_000 / (3 * 1.2 * 0.7 * 3600 / 0.25), 9);
+    expect(above.upkeepHours).toBeCloseTo(300_000 / (3 * 1.2 * 0.96 * 3600 / 0.25), 9);
+    expect(locked.upkeepHours).toBeGreaterThan(below.upkeepHours);
+    expect(below.blockers).toContain("Combat food, rune and prayer resupply rates are not individually verified.");
+    fish.masteryActions[0]!.masteryLevel = 65;
+    fish.masteryPoolXp = 0;
+    expect(run().upkeepHours).toBeCloseTo(300_000 / (3 * 1.26 * 0.96 * 3600 / 0.25), 9);
+    fish.masteryActions[0]!.masteryLevel = 50;
+    fish.level = 44;
+    expect(run().upkeepHours).toBeCloseTo(locked.upkeepHours, 9);
+    fish.level = 90;
+    snap.globalModifiers.fishingSpecialShiftPct = 5;
+    const shifted = run();
+    expect(shifted.upkeepHours).toBeCloseTo(300_000 / (3 * 1.2 * 0.65 * 3600 / 0.25), 9);
+    expect(shifted.blockers).toContain("Combat food, rune and prayer resupply rates are not individually verified.");
+    snap.globalModifiers.fishingSpecialShiftPct = 0;
+    snap.skillCatalog!.fishingAreas[0]!.requiredItemId = "test:Required_Gloves";
+    expect(run().upkeepHours).toBeCloseTo(locked.upkeepHours, 9);
+    snap.skillCatalog!.fishingAreas = [];
+    expect(run().upkeepHours).toBeCloseTo(locked.upkeepHours, 9);
+  });
+
+  it("keeps diagnostic upkeep sensitive to verified cooking and doubling while reporting its blocker", () => {
     const snap = makeCombatSnapshot();
     snap.skills["melvorD:Cooking"] = {
       ...makeSkill("melvorD:Cooking", "Cooking", 95, 9_000_000, false),
@@ -2456,6 +2608,7 @@ describe("combat-sim", () => {
           productQty: 1,
           healsFor: 48,
           perfectChancePct: 50,
+          successChancePct: 90,
           inputs: [{ itemId: "melvorD:Raw_Whale", quantity: 1 }],
         },
       ],
@@ -2478,11 +2631,13 @@ describe("combat-sim", () => {
         },
       ],
     };
-    const baseSim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
-    const scBoostMods = emptySimModifiers();
-    scBoostMods.slayerCoinGainPct = 50;
-    const boostedSim = simulateCombatCompletion({ snapshot: snap, mods: scBoostMods });
+    const grindCredit = { ...emptyCombatGrindCredit(), foodHpUsed: 1_000_000, runesUsed: 10_000 };
+    const baseSim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers(), grindCredit });
+    const boostedMods = emptySimModifiers();
+    boostedMods.globalDoublingPct = 50;
+    const boostedSim = simulateCombatCompletion({ snapshot: snap, mods: boostedMods, grindCredit });
 
+    expect(baseSim.blockers).toContain("Combat food, rune and prayer resupply rates are not individually verified.");
     expect(baseSim.upkeepHours).toBeGreaterThan(0);
     expect(boostedSim.upkeepHours).toBeLessThan(baseSim.upkeepHours);
   });
@@ -2610,7 +2765,8 @@ describe("combat-sim", () => {
     expect(highTier.slots["melvorD:Platebody"]?.id).toBe("melvorF:God_Plate");
 
     // Banked food, runes, and prayer points reduce combat upkeepHours cleanly.
-    const upkeepBase = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() }).upkeepHours;
+    const grindCredit = { ...emptyCombatGrindCredit(), foodHpUsed: 100_000, runesUsed: 1000, prayerPointsUsed: 1000 };
+    const upkeepBase = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers(), grindCredit }).upkeepHours;
     snap.combat.prayerPoints = 50_000_000;
     snap.skills["melvorD:Cooking"] = {
       ...makeSkill("melvorD:Cooking", "Cooking", 95, 9_000_000, false),
@@ -2653,157 +2809,97 @@ describe("combat-sim", () => {
       category: "Runecrafting",
       sources: [],
     };
-    const upkeepCovered = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() }).upkeepHours;
+    const upkeepCovered = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers(), grindCredit }).upkeepHours;
     expect(upkeepBase).toBeGreaterThan(0);
     expect(upkeepCovered).toBe(0);
   });
 
-  it("prices Prayer/Hitpoints/Slayer arrival on concurrent combat XP instead of residual-only hours", () => {
+  it.each([
+    [1145.9, "does not cross"],
+    [1146, "may or may not cross"],
+    [1146.1, "crosses"],
+    [1153.6, "crosses"],
+    [1154, "crosses"],
+  ] as const)("bounds per-hit Stab awards after a Plant kill from %s XP", (xp, expected) => {
     const snap = makeCombatSnapshot();
-    snap.skills["melvorD:Prayer"] = makeSkill("melvorD:Prayer", "Prayer", 52, xpForLevel(52));
+    snap.skills["melvorD:Attack"] = makeSkill("melvorD:Attack", "Attack", 9, xp);
+    snap.monsters["melvorD:Plant"] = {
+      ...snap.monsters["melvorF:DarkKnight"]!, id: "melvorD:Plant", name: "Plant", maxHitpoints: 20,
+    };
     const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
-    expect(sim.xpSegments.length).toBeGreaterThan(0);
-
-    const arrival = combatSkillArrival(sim, snap, "melvorD:Prayer", 99);
-    expect(arrival.hours).toBeGreaterThan(0);
-
-    // Independent re-derivation from the exposed segment stream.
-    const need = xpRemaining(snap.skills["melvorD:Prayer"]!.xp, 99);
-    let accXp = 0;
-    let accHours = 0;
-    let walked = -1;
-    for (const seg of sim.xpSegments) {
-      if (seg.prayerXp > 0 && accXp + seg.prayerXp >= need) {
-        walked = accHours + seg.hours * ((need - accXp) / seg.prayerXp);
-        break;
-      }
-      accXp += seg.prayerXp;
-      accHours += seg.hours;
-    }
-    if (walked < 0) walked = accHours;
-    expect(arrival.hours).toBeCloseTo(walked, 6);
-
-    // Solo residual Prayer training means the target is not reached during combat.
-    const concurrentHours = sim.xpSegments.filter((seg) => seg.concurrent).reduce((s, seg) => s + seg.hours, 0);
-    if ((sim.bySkillHours["melvorD:Prayer"] ?? 0) > 0) {
-      expect(arrival.duringCombat).toBe(false);
-      expect(arrival.hours).toBeGreaterThan(concurrentHours);
-    } else {
-      expect(arrival.duringCombat).toBe(true);
-      expect(arrival.hours).toBeLessThanOrEqual(concurrentHours);
-    }
-
-    // Residual totals stay residual-only: arrival never shrinks the combat total below its own sequence.
-    const totalSegmentHours = sim.xpSegments.reduce((s, seg) => s + seg.hours, 0);
-    expect(arrival.hours).toBeLessThanOrEqual(totalSegmentHours + 1e-6);
-
-    const slayer90 = combatSkillArrival(sim, snap, "melvorD:Slayer", 90);
-    const slayer99 = combatSkillArrival(sim, snap, "melvorD:Slayer", 99);
-    expect(slayer90.hours).toBeLessThanOrEqual(slayer99.hours);
-
-    for (const skillId of ["melvorD:Prayer", "melvorD:Hitpoints"]) {
-      let prev = 0;
-      for (const lvl of [60, 70, 80, 90, 95, 99]) {
-        const hours = combatSkillArrival(sim, snap, skillId, lvl).hours;
-        expect(hours).toBeGreaterThanOrEqual(prev);
-        prev = hours;
-      }
-    }
-  });
-
-  it("carries each combat style's own XP on the segments that train it", () => {
-    const snap = makeCombatSnapshot();
-    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
-
-    // Every style segment grants exactly the XP that style still needs after the grind credit.
-    for (const skillId of STYLE_SKILL_IDS) {
-      const segmentTotal = sim.xpSegments.reduce((sum, seg) => sum + styleXpOf(seg, skillId), 0);
-      expect(segmentTotal).toBeCloseTo(sim.remainingXpBySkill[skillId] ?? 0, 6);
-    }
-
-    // A segment trains at most one style, and only the style it is labelled with.
-    for (const seg of sim.xpSegments) {
-      const trained = STYLE_SKILL_IDS.filter((skillId) => styleXpOf(seg, skillId) > 0);
-      expect(trained.length).toBeLessThanOrEqual(1);
-      if (trained.length === 1) expect(trained[0]).toBe(seg.label);
-    }
-  });
-
-  it("keeps the style XP invariant when the grind credit covers a style completely", () => {
-    const snap = makeCombatSnapshot();
-    const sim = simulateCombatCompletion({
-      snapshot: snap,
-      mods: emptySimModifiers(),
-      grindCredit: {
-        earnedXp: {
-          attack: 20_000_000,
-          strength: 0,
-          defence: 0,
-          hitpoints: 0,
-          ranged: 0,
-          magic: 0,
-          prayer: 0,
-          slayer: 0,
-        },
-        foodHpUsed: 0,
-        prayerPointsUsed: 0,
-        runesUsed: 0,
-        killsByMonster: {},
-        fights: [],
-      },
-    });
-
-    expect(sim.remainingXpBySkill["melvorD:Attack"]).toBe(0);
-    const attackXp = sim.xpSegments.reduce((sum, seg) => sum + seg.attackXp, 0);
-    expect(attackXp).toBeCloseTo(0, 6);
-    for (const skillId of STYLE_SKILL_IDS) {
-      const segmentTotal = sim.xpSegments.reduce((sum, seg) => sum + styleXpOf(seg, skillId), 0);
-      expect(segmentTotal).toBeCloseTo(sim.remainingXpBySkill[skillId] ?? 0, 6);
-    }
-  });
-
-  it("prices combat style arrival from the style XP carried by the combat sequence", () => {
-    const snap = makeCombatSnapshot();
-    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
-
-    const arrival = combatSkillArrival(sim, snap, "melvorD:Attack", 99);
-    expect(arrival.hours).toBeGreaterThan(0);
-    expect(arrival.duringCombat).toBe(true);
-
-    // Independent re-derivation from the exposed segment stream.
-    const need = xpRemaining(snap.skills["melvorD:Attack"]!.xp, 99);
-    let accXp = 0;
-    let accHours = 0;
-    let walked = -1;
-    for (const seg of sim.xpSegments) {
-      if (seg.attackXp > 0 && accXp + seg.attackXp >= need) {
-        walked = accHours + seg.hours * ((need - accXp) / seg.attackXp);
-        break;
-      }
-      accXp += seg.attackXp;
-      accHours += seg.hours;
-    }
-    if (walked < 0) walked = accHours;
-    expect(arrival.hours).toBeCloseTo(walked, 6);
-
-    // The arrival never outruns the sequence that produces it.
-    const totalSegmentHours = sim.xpSegments.reduce((s, seg) => s + seg.hours, 0);
-    expect(arrival.hours).toBeLessThanOrEqual(totalSegmentHours + 1e-6);
-  });
-
-  it("keeps combat style arrival monotonic in the target level", () => {
-    const snap = makeCombatSnapshot();
-    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
-
-    let prev = 0;
-    for (const lvl of [90, 93, 95, 97, 99]) {
-      const hours = combatSkillArrival(sim, snap, "melvorD:Attack", lvl).hours;
-      expect(hours).toBeGreaterThanOrEqual(prev);
-      prev = hours;
-    }
-    expect(combatSkillArrival(sim, snap, "melvorD:Attack", 95).hours).toBeGreaterThan(
-      combatSkillArrival(sim, snap, "melvorD:Attack", 93).hours
+    expect(sim.blockers).toContain(
+      `If unboosted Stab alone removes a fresh Plant's 20 HP without healing, Attack ${expected} level 10 by kill end.`
     );
+    expect(sim.trainingFights).toEqual([]);
+    expect(combatSkillArrival(sim, snap, "melvorD:Attack", 10)).toBeUndefined();
+    snap.monsters["melvorD:Plant"]!.maxHitpoints = 21;
+    expect(simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() }).blockers.some(
+      (blocker) => blocker.startsWith("If unboosted Stab")
+    )).toBe(false);
+  });
+
+  it("does not infer Prayer arrival from interpolated segments or expected grind XP", () => {
+    const snap = makeZeroUpkeepSlayerSnapshot();
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+    expect(sim.xpSegments).toEqual([]);
+    const need = xpRemaining(snap.skills["melvorD:Prayer"]!.xp, 99);
+    const artificial = {
+      ...sim,
+      xpSegments: [{
+        label: "melvorD:Prayer", hours: 10, concurrent: true,
+        attackXp: 0, strengthXp: 0, defenceXp: 0, rangedXp: 0, magicXp: 0,
+        prayerXp: need * 2, hitpointsXp: 0, slayerXp: 0,
+      }],
+      remainingXpBySkill: { ...sim.remainingXpBySkill, "melvorD:Prayer": 0 },
+    };
+    expect(combatSkillArrival(artificial, snap, "melvorD:Prayer", 99, 90)).toBeUndefined();
+    expect(combatSkillArrival(artificial, snap, "melvorD:Prayer", 95, 90)).toBeUndefined();
+  });
+
+  it("does not claim a combat level at exact tabulated XP or exact credited XP", () => {
+    const snap = makeZeroUpkeepSlayerSnapshot();
+    const threshold = xpForLevel(99);
+    snap.skills["melvorD:Prayer"] = makeSkill("melvorD:Prayer", "Prayer", 98, threshold);
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+    expect(sim.blockers).toContain("Combat XP bracket crossings and final awards are not verified.");
+    expect(combatSkillArrival(sim, snap, "melvorD:Prayer", 99)).toBeUndefined();
+
+    snap.skills["melvorD:Prayer"]!.xp = threshold - 1;
+    const exactSegment = {
+      ...sim,
+      xpSegments: [{
+        label: "melvorD:Prayer", hours: 1, concurrent: true,
+        attackXp: 0, strengthXp: 0, defenceXp: 0, rangedXp: 0, magicXp: 0,
+        prayerXp: 1, hitpointsXp: 0, slayerXp: 0,
+      }],
+    };
+    expect(combatSkillArrival(exactSegment, snap, "melvorD:Prayer", 99)).toBeUndefined();
+    const exactGrind = {
+      ...sim,
+      xpSegments: [],
+      remainingXpBySkill: { ...sim.remainingXpBySkill, "melvorD:Prayer": 0 },
+    };
+    expect(combatSkillArrival(exactGrind, snap, "melvorD:Prayer", 99, 1)).toBeUndefined();
+    snap.skills["melvorD:Prayer"]!.xp = threshold + 0.25;
+    snap.skills["melvorD:Prayer"]!.level = 99;
+    expect(combatSkillArrival(sim, snap, "melvorD:Prayer", 99)).toEqual({ hours: 0, duringCombat: true });
+  });
+
+  it("keeps a completed combat target at zero even without a training rate", () => {
+    const snap = makeZeroUpkeepSlayerSnapshot();
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+    expect(combatSkillArrival(sim, snap, "melvorD:Prayer", 90)).toEqual({ hours: 0, duringCombat: true });
+  });
+
+  it("withholds future Hitpoints, Slayer and style arrivals without actual hit timing", () => {
+    const snap = makeZeroUpkeepSlayerSnapshot();
+    snap.skills["melvorD:Hitpoints"] = makeSkill("melvorD:Hitpoints", "Hitpoints", 52, xpForLevel(52));
+    const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
+    for (const [skill, level] of [["Hitpoints", 60], ["Slayer", 95], ["Attack", 98]] as const) {
+      expect(combatSkillArrival(sim, snap, `melvorD:${skill}`, level, 100)).toBeUndefined();
+    }
+    expect(sim.xpSegments).toEqual([]);
+    expect(sim.bySkillHours).toEqual({});
   });
 
   it("reports no arrival for skill ids that are not combat skills", () => {
@@ -2811,12 +2907,12 @@ describe("combat-sim", () => {
     snap.skills["melvorD:Mining"] = makeSkill("melvorD:Mining", "Mining", 50, xpForLevel(50), false);
     const sim = simulateCombatCompletion({ snapshot: snap, mods: emptySimModifiers() });
 
-    expect(combatSkillArrival(sim, snap, "melvorD:Mining", 99)).toEqual({ hours: 0, duringCombat: false });
-    expect(combatSkillArrival(sim, snap, "melvorD:NotASkill", 99)).toEqual({ hours: 0, duringCombat: false });
+    expect(combatSkillArrival(sim, snap, "melvorD:Mining", 99)).toBeUndefined();
+    expect(combatSkillArrival(sim, snap, "melvorD:NotASkill", 99)).toBeUndefined();
   });
 
-  it("prices grind-credited Prayer XP over the grind hours instead of treating it as instantly available", () => {
-    const snap = makeCombatSnapshot();
+  it("does not turn expected Prayer grind XP into an arrival", () => {
+    const snap = makeZeroUpkeepSlayerSnapshot();
     snap.skills["melvorD:Prayer"] = makeSkill("melvorD:Prayer", "Prayer", 52, xpForLevel(52));
     const sim = simulateCombatCompletion({
       snapshot: snap,
@@ -2839,15 +2935,11 @@ describe("combat-sim", () => {
         fights: [],
       },
     });
-    // The simulation credits every remaining Prayer XP to the monster grinds, so nothing is left to train solo.
-    expect(sim.remainingXpBySkill["melvorD:Prayer"]).toBe(0);
+    expect(sim.remainingXpBySkill["melvorD:Prayer"]).toBe(xpRemaining(snap.skills["melvorD:Prayer"]!.xp, 99));
 
-    const withoutGrindHours = combatSkillArrival(sim, snap, "melvorD:Prayer", 99, 0);
-    const arrival = combatSkillArrival(sim, snap, "melvorD:Prayer", 99, 100);
-    expect(withoutGrindHours.hours).toBeGreaterThan(0);
-    expect(arrival.duringCombat).toBe(true);
-    expect(arrival.hours).toBeGreaterThanOrEqual(withoutGrindHours.hours);
-    expect(arrival.hours).toBeLessThanOrEqual(withoutGrindHours.hours + 100 + 1e-6);
+    expect(combatSkillArrival(sim, snap, "melvorD:Prayer", 99, 0)).toBeUndefined();
+    // Expected grind XP does not locate the crossing hit.
+    expect(combatSkillArrival(sim, snap, "melvorD:Prayer", 99, 100)).toBeUndefined();
   });
 
   it("keeps Prayer XP on base point cost while cost modifiers still drain points", () => {
@@ -3114,6 +3206,8 @@ describe("combat-sim", () => {
     snap.dungeons = {};
     snap.strongholds = {};
     snap.monsters = { "melvorF:Aeris": snap.monsters["melvorF:Aeris"]! };
+    snap.monsters["melvorF:Aeris"]!.maxHit = 300;
+    snap.monsters["melvorF:Aeris"]!.specialSummary = undefined;
     snap.monsters["melvorF:Aeris"]!.gpDrop = { min: 100, max: 100 };
     snap.monsters["melvorF:Aeris"]!.dropItems = [
       { itemId: "melvorF:Test_Drop", probability: 0.5, quantity: 2 },
@@ -3199,7 +3293,11 @@ describe("combat-sim", () => {
     expect(attack).toBeDefined();
     expect(attack!.hours).toBeGreaterThan(0);
     expect(attack!.setup.length).toBeGreaterThan(0);
+    expect(attack!.requiredEquipmentIds).toBeDefined();
+    expect(attack!.requiredEquipmentIds!.length).toBeGreaterThan(0);
+    expect(attack!.requiredEquipmentIds!.every((id) => snap.combatCatalog!.ownedEquipmentIds.includes(id))).toBe(true);
     expect(attack!.xp["melvorD:Attack"]).toBeGreaterThan(0);
+    expect(attack!.xpTransitionBlocker).toMatch(/hit award or time/);
     expect(attack!.xp["melvorD:Strength"]).toBeUndefined();
     const attackRolls = attack!.skillPetRolls ?? [];
     expect(attackRolls.some((roll) => roll.skillId === "melvorD:Attack" && roll.rolls > 0)).toBe(true);
@@ -3214,7 +3312,7 @@ describe("combat-sim", () => {
     expect(attack!.xp["melvorD:Summoning"]).toBeGreaterThan(0);
     expect(
       monsterMethods.some((method) => (method.inputs["melvorF:Diamond_Luck_Potion_IV"] ?? 0) > 0)
-    ).toBe(true);
+    ).toBe(false);
 
     const ranged = monsterMethods.find((method) => method.id.includes(":ranged:"));
     expect(ranged?.inputs["melvorD:Ancient_Arrows"]).toBeGreaterThan(0);
@@ -3337,11 +3435,9 @@ describe("combat-sim", () => {
     snap.monsters["melvorF:Aeris"] = {
       ...snap.monsters["melvorF:Aeris"]!,
       maxHit: 300,
-      specialSummary: {
-        ...snap.monsters["melvorF:Aeris"]!.specialSummary!,
-        peakRawHit: 300,
-      },
+      specialSummary: undefined,
     };
+    for (const action of snap.skills["melvorD:Cooking"]!.masteryActions) action.successChancePct = 90;
     const methods = [...currentCombatMethods(snap, DEFAULT_ESTIMATOR_CONFIG)].filter(
       (method) => method.sourceKind === "monster" && method.sourceId === "melvorF:Aeris"
     );
@@ -3369,7 +3465,8 @@ describe("combat-sim", () => {
     );
     expect(optimized).toBeDefined();
     expect(optimized!.inputs["melvorD:Bones"]).toBeGreaterThan(0);
-    expect(optimized!.inputs["melvorF:Diamond_Luck_Potion_IV"]).toBeGreaterThan(0);
+    expect(optimized!.inputs["melvorF:Diamond_Luck_Potion_IV"]).toBeUndefined();
+    expect(optimized!.setup.some((line) => line.startsWith("Potion:"))).toBe(false);
     expect(optimized!.inputs["melvorF:Summoning_Familiar_Minotaur"]).toBeGreaterThan(0);
 
     const baseline = methods.find(
@@ -3675,6 +3772,11 @@ describe("combat-sim", () => {
 
     state.xp["melvorD:Runecrafting"] = xpForLevel(10);
     for (const _ of factory.refresh(state, undefined, false)) {
+      // Equality does not unlock level 10.
+    }
+    expect(state.rate.methods.candidates.find((method) => method.id === basicId)).toBeUndefined();
+    state.xp["melvorD:Runecrafting"] += 0.25;
+    for (const _ of factory.refresh(state, undefined, false)) {
       // Resume the current-methods job until completion.
     }
     const basic = state.rate.methods.candidates.find((method) => method.id === basicId);
@@ -3685,7 +3787,7 @@ describe("combat-sim", () => {
     expect(state.rate.levels["melvorD:Runecrafting"]).toBe(10);
 
     const combatBefore = state.rate.methods.candidates.find((method) => method.id === basicId);
-    state.xp["melvorD:Smithing"] = xpForLevel(99);
+    state.xp["melvorD:Smithing"] = xpForLevel(99) + 0.25;
     for (const _ of factory.refresh(state, undefined, false)) {
       // Resume the current-methods job until completion.
     }
@@ -3786,7 +3888,7 @@ describe("combat-sim", () => {
     expect(state.rate.snapshot.dungeons["melvorD:Volcanic_Cave"]?.completions).toBe(2);
   });
 
-  it("keeps unknown positive food consumption out of free inputs", () => {
+  it("does not offer repeat combat with unknown food upkeep", () => {
     const snap = makeCombatSnapshot();
     snap.dungeons = {};
     snap.strongholds = {};
@@ -3798,21 +3900,24 @@ describe("combat-sim", () => {
     snap.monsters = {
       "melvorF:Aeris": {
         ...monster,
-        maxHit: 700,
-        specialSummary: { ...monster.specialSummary!, peakRawHit: 700 },
+        maxHit: 30,
+        specialSummary: undefined,
       },
     };
+    const fight = evaluateBestMonsterFight({
+      snapshot: snap, monster: snap.monsters["melvorF:Aeris"]!, mods: emptySimModifiers(),
+      progressionMode: "owned", forcedStyle: "melee",
+    });
+    expect(fight.isIdleSafe).toBe(true);
+    expect(fight.foodHpPerHour).toBeGreaterThan(0);
     const methods = [...currentCombatMethods(snap, { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true })];
-    const attack = methods.find(
+    expect(methods.some(
       (method) => method.sourceId === "melvorF:Aeris" && method.id.includes(":attack:")
-    );
-    expect(attack).toBeDefined();
-    expect(attack!.inputs["unresolved:foodHp"]).toBeGreaterThan(0);
-    expect(Object.values(attack!.inputs).some((quantity) => quantity > 0)).toBe(true);
+    )).toBe(false);
   });
 
-  it("emits distinct idle-safe and viable manual owned variants for the same source", () => {
-    const snap = makeCombatSnapshot();
+  it("offers an idle-safe repeat variant but not a viable manual variant", () => {
+    const snap = makeSafeTargetSnapshot();
     snap.dungeons = {};
     snap.strongholds = {};
     snap.combatCatalog!.equipment = {
@@ -3841,7 +3946,7 @@ describe("combat-sim", () => {
       "melvorD:Defense_Blade",
       "melvorD:Defense_Board",
     ];
-    const monster = snap.monsters["melvorF:Aeris"]!;
+    const monster = snap.monsters["melvorF:Target"]!;
     snap.monsters = {
       "melvorF:TestFoe": {
         ...monster,
@@ -3865,15 +3970,18 @@ describe("combat-sim", () => {
         dropItems: [],
       },
     };
+    const mods = emptySimModifiers();
+    const offense = buildVirtualCombatLoadout({ snapshot: snap, style: "melee", mods, progressionMode: "owned" });
+    const manualFight = evaluateDetailedMonsterFight({ snapshot: snap, monster: snap.monsters["melvorF:TestFoe"]!, loadout: offense, mods });
+    expect(offense.slots["melvorD:Weapon"]?.id).toBe("melvorD:Offense_Blade");
+    expect(manualFight.isViable).toBe(true);
+    expect(manualFight.isIdleSafe).toBe(false);
     const variants = [...currentCombatMethods(snap, { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true })]
       .filter((method) => method.sourceId === "melvorF:TestFoe" && method.id.includes(":attack:"));
     const safe = variants.find((method) => method.idleSafe);
     const manual = variants.find((method) => !method.idleSafe);
     expect(safe).toBeDefined();
-    expect(manual).toBeDefined();
-    expect(manual!.manualReason).toBeTruthy();
-    expect(manual!.id).not.toBe(safe!.id);
-    expect(manual!.hours).toBeLessThan(safe!.hours);
+    expect(manual).toBeUndefined();
     expect(
       [...currentCombatMethods(snap, { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: false })]
         .some((method) => method.sourceId === "melvorF:TestFoe" && !method.idleSafe)
@@ -3881,9 +3989,9 @@ describe("combat-sim", () => {
   });
 
   it("matches dungeon and stronghold source ids to drops, pet lookup and verified gates", () => {
-    const snap = makeCombatSnapshot();
+    const snap = makeSafeTargetSnapshot();
     snap.strongholds = {};
-    const monster = snap.monsters["melvorF:Aeris"]!;
+    const monster = snap.monsters["melvorF:Target"]!;
     snap.monsters = {
       "melvorF:Foe": {
         ...monster,
@@ -3898,13 +4006,7 @@ describe("combat-sim", () => {
         evasionRanged: 4000,
         evasionMagic: 4000,
         accuracy: 6000,
-        specialSummary: {
-          expectedDamageMultiplier: 1,
-          peakRawHit: 120,
-          hasDragonbreath: false,
-          healPerTurnPct: 0,
-          playerSkipRatio: 0,
-        },
+        specialSummary: undefined,
         dungeonId: "melvorD:Test_Dungeon",
         dropItems: [],
       },
@@ -3931,6 +4033,7 @@ describe("combat-sim", () => {
         id: "melvorF:Test_Stronghold",
         name: "Test Stronghold",
         monsterIds: ["melvorF:Foe"],
+        superiorPassives: [{ modifierId: "melvorD:maxHit", value: 20 }],
         tierRequiredItems: {
           standard: [],
           augmented: [],
@@ -4035,10 +4138,10 @@ describe("combat-sim", () => {
   });
 
   it("gates Slayer area requirements and excludes lethal manual fights", () => {
-    const snap = makeCombatSnapshot();
+    const snap = makeSafeTargetSnapshot();
     snap.dungeons = {};
     snap.strongholds = {};
-    const baseMonster = snap.monsters["melvorF:Aeris"]!;
+    const baseMonster = snap.monsters["melvorF:Target"]!;
     snap.monsters = {
       "melvorF:SlayerFoe": {
         ...baseMonster,
@@ -4091,11 +4194,11 @@ describe("combat-sim", () => {
   });
 
   it("enumerates Slayer task tiers as random-target distributions with on-task XP, coins, costs and pet rolls", () => {
-    const snap = makeCombatSnapshot();
+    const snap = makeSafeTargetSnapshot();
     snap.dungeons = {};
     snap.strongholds = {};
     snap.skills["melvorD:Slayer"] = makeSkill("melvorD:Slayer", "Slayer", 60, xpForLevel(60));
-    const baseMonster = snap.monsters["melvorF:Aeris"]!;
+    const baseMonster = snap.monsters["melvorF:Target"]!;
     const taskMonster = (id: string, name: string, hp: number): MonsterSnapshot => ({
       ...baseMonster,
       id,
@@ -4181,6 +4284,7 @@ describe("combat-sim", () => {
     expect(base!.inputs["melvorD:SlayerCoins"]).toBeUndefined();
     expect(base!.outputs["melvorD:SlayerCoins"]).toBeCloseTo(42600, 4);
     expect(base!.xp["melvorD:Slayer"]).toBeCloseTo(42600, 4);
+    expect(base!.xpTransitionBlocker).toMatch(/Random Slayer tasks/);
     expect(base!.outputs["melvorF:TaskDrop"]).toBeCloseTo(142, 4);
     expect(base!.skillPetRolls?.some((roll) => roll.skillId === "melvorD:Slayer" && roll.rolls > 0)).toBe(
       true
@@ -4203,7 +4307,7 @@ describe("combat-sim", () => {
     ).toBe(true);
   });
 
-  it("uses the flat cooking success fallback regardless of recipe mastery and honours a captured chance", () => {
+  it("blocks unknown cooking success and prices captured success rates diagnostically", () => {
     const cookingSnap = (masteryLevel: number, successChancePct?: number): CompletionSnapshot => {
       const s = makeCombatSnapshot();
       s.skills["melvorD:Cooking"] = {
@@ -4230,13 +4334,13 @@ describe("combat-sim", () => {
       return s;
     };
     const mods = emptySimModifiers();
-    const lowMastery = simulateCombatCompletion({ snapshot: cookingSnap(1), mods });
-    const highMastery = simulateCombatCompletion({ snapshot: cookingSnap(99), mods });
-    expect(lowMastery.upkeepHours).toBeGreaterThan(0);
-    expect(highMastery.upkeepHours).toBe(lowMastery.upkeepHours);
-
-    const guaranteed = simulateCombatCompletion({ snapshot: cookingSnap(1, 100), mods });
-    expect(guaranteed.upkeepHours).toBeLessThan(lowMastery.upkeepHours);
+    const grindCredit = { ...emptyCombatGrindCredit(), foodHpUsed: 1_000_000 };
+    const unknown = simulateCombatCompletion({ snapshot: cookingSnap(1), mods, grindCredit });
+    const low = simulateCombatCompletion({ snapshot: cookingSnap(1, 50), mods, grindCredit });
+    const high = simulateCombatCompletion({ snapshot: cookingSnap(1, 90), mods, grindCredit });
+    expect(unknown.blockers).toContain("Combat food, rune and prayer resupply rates are not individually verified.");
+    expect(low.upkeepHours).toBeGreaterThan(0);
+    expect(high.upkeepHours).toBeLessThan(low.upkeepHours);
   });
 });
 
@@ -4426,7 +4530,6 @@ describe("best-fight DOT candidates", () => {
   });
   const ring = makeGear("melvorF:Poison_Virulence_Ring", "melvorD:Ring", {
     validSlots: ["melvorD:Ring", "melvorD:Passive"], rangedAttackBonus: 17, rangedStrengthBonus: 17,
-    flatMaxHitpoints: -3,
   });
   const fighter = makeGear("melvorF:Fighter_Ring", "melvorD:Ring", {
     slashAttackBonus: 18, meleeStrengthBonus: 18,
@@ -4450,7 +4553,10 @@ describe("best-fight DOT candidates", () => {
     maxHit: 200,
     attackIntervalMs: 2100,
     specialSummary: undefined,
-    specialAttacks: [coinSpecial({ id: "melvorD:Venom", chance: 40, attackCount: 1, cantMiss: false })],
+    specialAttacks: [coinSpecial({
+      id: "melvorD:Venom", chance: 40, attackCount: 1, cantMiss: false,
+      damageEntries: [{ kind: "MaxHit", minPct: 0, maxPct: 100, fixedValue: 0, roll: true, character: "Attacker" }],
+    })],
   });
   const withGear = (gear: CombatEquipmentItemSnapshot[]) => {
     const snapshot = makeCombatSnapshot();
@@ -4482,7 +4588,7 @@ describe("best-fight DOT candidates", () => {
     const run = (snap: CompletionSnapshot) => evaluateBestMonsterFight({
       snapshot: snap, monster: target, mods: emptySimModifiers(), progressionMode, forcedStyle: "melee",
       levelOverrides: { "melvorD:Attack": 92, "melvorD:Strength": 92, "melvorD:Defence": 90,
-        "melvorD:Hitpoints": 95, "melvorD:Ranged": 92, "melvorD:Magic": 92, "melvorD:Prayer": 90,
+        "melvorD:Hitpoints": 99, "melvorD:Ranged": 92, "melvorD:Magic": 92, "melvorD:Prayer": 90,
         "melvorD:Slayer": 1 },
     });
     const control = run(baseline);
@@ -4518,8 +4624,8 @@ describe("best-fight DOT candidates", () => {
     });
     // Isolate Burn's value over direct damage; Frostbite would also introduce a stun.
     const ordinary = {
-      id: "test:OrdinarySpell", name: "Ordinary spell", level: 90, maxHit: 75, allowDamageModifiers: false,
-      specialAttack: fixed("test:OrdinaryHit", 75), runesPerCast: [],
+      id: "melvorD:OrdinarySpell", name: "Ordinary spell", level: 90, maxHit: 150, allowDamageModifiers: false,
+      runesPerCast: [],
     };
     const ignite = {
       id: "melvorF:Ignite", name: "Ignite", level: 82, maxHit: 68, allowDamageModifiers: false,
@@ -4549,7 +4655,10 @@ describe("best-fight DOT candidates", () => {
     const bow = makeGear("melvorF:Poisoned_Shortbow", "melvorD:Weapon", {
       attackType: "ranged", attackSpeedMs: 2600, ammoTypeRequired: 0, is2H: true,
       occupiesSlots: ["melvorD:Shield"], rangedAttackBonus: 68, rangedStrengthBonus: 50,
-      specialAttacks: [coinSpecial({ id: "melvorF:PoisonedHit", attackCount: 1, cantMiss: false })],
+      specialAttacks: [coinSpecial({
+        id: "melvorF:PoisonedHit", attackCount: 1, cantMiss: false,
+        damageEntries: [{ kind: "Normal", minPct: 90, maxPct: 90, fixedValue: 0, roll: true, character: "Attacker" }],
+      })],
     });
     const bolts = makeGear("melvorF:Topaz_Bolts", "melvorD:Quiver", { ammoType: 1, rangedStrengthBonus: 65 });
     const arrows = makeGear("melvorD:Dragon_Arrows", "melvorD:Quiver", { ammoType: 0, rangedStrengthBonus: 60 });
@@ -4863,9 +4972,10 @@ describe("combat status and resistance boundaries", () => {
     expect(affliction.enemyMaxHitAfterDr).toBe(100);
     expect(control.enemyMaxHitAfterDr).toBe(100);
     expect(affliction.isIdleSafe).toBe(false);
-    expect(control.isIdleSafe).toBe(true);
+    expect(control.eligibility).toBe("unresolved");
+    expect(control.safetyReason).toContain("Attack damage or effects");
     expect(affliction.foodHpPerHour).toBeLessThan(control.foodHpPerHour);
-    expect(affliction.coinEvents.regenHealing / control.coinEvents.regenHealing).toBeCloseTo(0.75, 3);
+    expect(affliction.coinEvents.regenHealing / control.coinEvents.regenHealing).toBeCloseTo(0.7, 3);
   });
 });
 
@@ -4877,6 +4987,7 @@ describe("Unknown Threat affliction bounds", () => {
     withUnknownThreat?: boolean;
   }) => {
     const snapshot = makeCombatSnapshot();
+    snapshot.combat.maxHitpoints = 1000;
     snapshot.combat.autoEatThresholdPct = 15;
     const mods = emptySimModifiers();
     const built = buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" });
@@ -4918,7 +5029,7 @@ describe("Unknown Threat affliction bounds", () => {
       specialSummary: undefined,
     };
     return evaluateDetailedMonsterFight({
-      snapshot, monster, loadout, mods, maxHpOverride: 1000,
+      snapshot, monster, loadout, mods,
     });
   };
 

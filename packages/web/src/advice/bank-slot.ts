@@ -32,30 +32,23 @@ export interface BankSlotSource {
   progressLabel?: string;
   /** Optional guidance note (such as saving tokens for VeryHard0). */
   note?: string;
-  ratePct?: number;
   taskId?: string;
   milestoneLevel?: number;
-  /** Expected active hours to obtain this step's bank slots. */
-  hoursEstimate: number;
-  /** Expected active hours per single bank slot gained. */
-  hoursPerSlot: number;
+  /** Expected active hours; zero for immediate claims, absent for completed or unpriced sources. */
+  hoursEstimate?: number;
+  /** Expected active hours per slot, when the source is priced. */
+  hoursPerSlot?: number;
 }
+
+type ShopSlot<Cost extends "costGp" | "costAp"> =
+  | ({ available: true; atHardcoreCap: false; hoursEstimate?: number } & Record<Cost, number>)
+  | ({ available: false; atHardcoreCap: true; hoursEstimate?: never } & Partial<Record<Cost, never>>);
 
 export interface BankSlotRecommendation {
   current: BankCapacityEstimate;
-  nextShopSlot: {
-    available: boolean;
-    costGp: number;
-    atHardcoreCap: boolean;
-    hoursEstimate?: number;
-  };
-  nextAbyssalShopSlot?: {
-    available: boolean;
-    costAp: number;
-    atHardcoreCap: boolean;
-    hoursEstimate?: number;
-  };
-  /** Ranked uncompleted sources for gaining additional bank space (non-token and token paths). */
+  nextShopSlot: ShopSlot<"costGp">;
+  nextAbyssalShopSlot?: ShopSlot<"costAp">;
+  /** Ranked uncompleted sources, followed by unpriced options in listing order. */
   tokenSources: BankSlotSource[];
   /** One-time sources already claimed, built, or completed in this save. */
   completedSources: BankSlotSource[];
@@ -73,8 +66,6 @@ export interface BankSlotAdviceOptions {
   nextShopSlotCostGp?: number;
   /** Active GP/h from the completion plan's economy model (used to time a single shop slot). */
   activeGpPerHour?: number;
-  /** Passive GP/h from Township (added to active GP/h when timing a single shop slot). */
-  passiveGpPerHour?: number;
   /** Override current GP (defaults to `parsed.header.gp`). */
   currentGp?: number;
   /** Optional static Cartography POI coordinate lookup (used to detect surveyed-but-undiscovered POIs). */
@@ -83,15 +74,8 @@ export interface BankSlotAdviceOptions {
 
 const HARDCORE_GP_SHOP_CAP = 88;
 const ABYSSAL_SLOT_COST_AP = 5_000_000;
-const ABYSSAL_AP_PER_HOUR_FALLBACK = 500_000;
 const CARTOGRAPHY_HEX_MASTERED_SURVEYS = 864;
 const CARTOGRAPHY_SURVEY_ORDER_UNSET = 65535;
-const ELEMENTAL_GOD_DUNGEON_CHEST_HOURS_ESTIMATE = 0.5;
-const ELEMENTAL_GOD_DUNGEON_TOKEN_RATE_PCT = 1.25;
-const MUSEUM_DONATION_HOURS_EACH = 0.35;
-const CARTOGRAPHY_HEX_MASTERY_HOURS_EACH = 0.6;
-const CARTOGRAPHY_POI_HOURS_EACH = 0.18;
-const CARTOGRAPHY_POI_TRAVEL_HOURS_EACH = 0.01;
 
 const ROSANIYA_SLOT_INDEX = 1;
 const ROSANIYA_COSTS = [50, 100, 200, 400, 800] as const;
@@ -140,8 +124,8 @@ interface TownshipTokenTaskDef {
   label: string;
   netSlots: number;
   goal:
-    | { type: "item"; itemId: string; qty: number; unitLabel: string; baseHours: number }
-    | { type: "monster"; monsterId: string; qty: number; unitLabel: string; baseHours: number }
+    | { type: "item"; itemId: string; qty: number; unitLabel: string }
+    | { type: "monster"; monsterId: string; qty: number; unitLabel: string }
     | { type: "melvorPois"; qty: number };
 }
 
@@ -151,49 +135,49 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
     namespace: "melvorF",
     label: "VeryHard0 · Trade 5 Bank Slot Tokens for 10",
     netSlots: 5,
-    goal: { type: "item", itemId: "melvorF:Bank_Slot_Token", qty: 5, unitLabel: "tokens", baseHours: 200 },
+    goal: { type: "item", itemId: "melvorF:Bank_Slot_Token", qty: 5, unitLabel: "tokens" },
   },
   {
     taskId: "melvorF:Elite5",
     namespace: "melvorF",
     label: "Elite5 · 1x Max Skillcape",
     netSlots: 8,
-    goal: { type: "item", itemId: "melvorF:Max_Skillcape", qty: 1, unitLabel: "Max Skillcape", baseHours: 180 },
+    goal: { type: "item", itemId: "melvorF:Max_Skillcape", qty: 1, unitLabel: "Max Skillcape" },
   },
   {
     taskId: "melvorF:Elite17",
     namespace: "melvorF",
     label: "Elite17 · 5x Ahrenia kills",
     netSlots: 3,
-    goal: { type: "monster", monsterId: "melvorF:Ahrenia", qty: 5, unitLabel: "kills", baseHours: 12 },
+    goal: { type: "monster", monsterId: "melvorF:Ahrenia", qty: 5, unitLabel: "kills" },
   },
   {
     taskId: "melvorF:Elite18",
     namespace: "melvorF",
     label: "Elite18 · 1,000,000x Bird Nests",
     netSlots: 80,
-    goal: { type: "item", itemId: "melvorD:Bird_Nest", qty: 1_000_000, unitLabel: "Bird Nests", baseHours: 250 },
+    goal: { type: "item", itemId: "melvorD:Bird_Nest", qty: 1_000_000, unitLabel: "Bird Nests" },
   },
   {
     taskId: "melvorF:Elite19",
     namespace: "melvorF",
     label: "Elite19 · 1x Bane, Instrument of Fear kill",
     netSlots: 8,
-    goal: { type: "monster", monsterId: "melvorF:BaneInstrumentOfFear", qty: 1, unitLabel: "kill", baseHours: 10 },
+    goal: { type: "monster", monsterId: "melvorF:BaneInstrumentOfFear", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorF:Elite20",
     namespace: "melvorF",
     label: "Elite20 · 500x Malcs, the Leader of Dragons kills",
     netSlots: 20,
-    goal: { type: "monster", monsterId: "melvorF:MalcsTheLeaderOfDragons", qty: 500, unitLabel: "kills", baseHours: 25 },
+    goal: { type: "monster", monsterId: "melvorF:MalcsTheLeaderOfDragons", qty: 500, unitLabel: "kills" },
   },
   {
     taskId: "melvorTotH:TotH19",
     namespace: "melvorTotH",
     label: "TotH19 · 1x The Herald (Phase 3) kill",
     netSlots: 169,
-    goal: { type: "monster", monsterId: "melvorTotH:TheHeraldPhase3", qty: 1, unitLabel: "kill", baseHours: 60 },
+    goal: { type: "monster", monsterId: "melvorTotH:TheHeraldPhase3", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorAoD:AoD11",
@@ -207,7 +191,7 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
     namespace: "melvorAoD",
     label: "AoD16 · 100x Nagaia kills",
     netSlots: 20,
-    goal: { type: "monster", monsterId: "melvorAoD:Nagaia", qty: 100, unitLabel: "kills", baseHours: 18 },
+    goal: { type: "monster", monsterId: "melvorAoD:Nagaia", qty: 100, unitLabel: "kills" },
   },
   {
     taskId: "melvorAoD:AoD17",
@@ -228,7 +212,7 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
     namespace: "melvorItA",
     label: "ItA8 · 1x Abyssara kill",
     netSlots: 3,
-    goal: { type: "monster", monsterId: "melvorItA:Abyssara", qty: 1, unitLabel: "kill", baseHours: 15 },
+    goal: { type: "monster", monsterId: "melvorItA:Abyssara", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorItA:ItA17",
@@ -240,7 +224,6 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
       itemId: "melvorItA:Blighted_Enhancement_Superior",
       qty: 1,
       unitLabel: "enhancement",
-      baseHours: 25,
     },
   },
   {
@@ -248,14 +231,14 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
     namespace: "melvorItA",
     label: "ItA19 · 1x Felth kill",
     netSlots: 3,
-    goal: { type: "monster", monsterId: "melvorItA:Felth", qty: 1, unitLabel: "kill", baseHours: 20 },
+    goal: { type: "monster", monsterId: "melvorItA:Felth", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorItA:ItA29",
     namespace: "melvorItA",
     label: "ItA29 · 1x Karn kill",
     netSlots: 3,
-    goal: { type: "monster", monsterId: "melvorItA:Karn", qty: 1, unitLabel: "kill", baseHours: 25 },
+    goal: { type: "monster", monsterId: "melvorItA:Karn", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorItA:ItA39",
@@ -267,7 +250,6 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
       itemId: "melvorItA:Fear_Enhancement_Superior",
       qty: 1,
       unitLabel: "enhancement",
-      baseHours: 35,
     },
   },
   {
@@ -275,14 +257,14 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
     namespace: "melvorItA",
     label: "ItA40 · 1x Vruul kill",
     netSlots: 3,
-    goal: { type: "monster", monsterId: "melvorItA:Vruul", qty: 1, unitLabel: "kill", baseHours: 35 },
+    goal: { type: "monster", monsterId: "melvorItA:Vruul", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorItA:ItA50",
     namespace: "melvorItA",
     label: "ItA50 · 1x Anketh kill",
     netSlots: 3,
-    goal: { type: "monster", monsterId: "melvorItA:Anketh", qty: 1, unitLabel: "kill", baseHours: 45 },
+    goal: { type: "monster", monsterId: "melvorItA:Anketh", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorItA:ItA59",
@@ -294,7 +276,6 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
       itemId: "melvorItA:Nightmare_Enhancement_Superior",
       qty: 1,
       unitLabel: "enhancement",
-      baseHours: 50,
     },
   },
   {
@@ -302,7 +283,7 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
     namespace: "melvorItA",
     label: "ItA60 · 1x ZaKul kill",
     netSlots: 3,
-    goal: { type: "monster", monsterId: "melvorItA:ZaKul", qty: 1, unitLabel: "kill", baseHours: 55 },
+    goal: { type: "monster", monsterId: "melvorItA:ZaKul", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorItA:ItA70",
@@ -314,7 +295,6 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
       itemId: "melvorItA:Overlords_Enhancement_Superior",
       qty: 1,
       unitLabel: "enhancement",
-      baseHours: 65,
     },
   },
   {
@@ -322,14 +302,14 @@ const TOWNSHIP_TOKEN_TASKS: readonly TownshipTokenTaskDef[] = [
     namespace: "melvorItA",
     label: "ItA71 · 1x Nhilus kill",
     netSlots: 3,
-    goal: { type: "monster", monsterId: "melvorItA:Nhilus", qty: 1, unitLabel: "kill", baseHours: 70 },
+    goal: { type: "monster", monsterId: "melvorItA:Nhilus", qty: 1, unitLabel: "kill" },
   },
   {
     taskId: "melvorItA:ItA72",
     namespace: "melvorItA",
     label: "ItA72 · 1x Xon (Phase 3) kill",
     netSlots: 69,
-    goal: { type: "monster", monsterId: "melvorItA:Xon3", qty: 1, unitLabel: "kill", baseHours: 90 },
+    goal: { type: "monster", monsterId: "melvorItA:Xon3", qty: 1, unitLabel: "kill" },
   },
 ];
 
@@ -396,11 +376,12 @@ function formatCompact(n: number): string {
 }
 
 function makeSource(
-  base: Omit<BankSlotSource, "hoursPerSlot">
+  base: Omit<BankSlotSource, "hoursEstimate" | "hoursPerSlot">,
+  fundingHours?: number
 ): BankSlotSource {
-  const hoursPerSlot =
-    base.hoursEstimate / Math.max(1, base.slotsGranted);
-  return { ...base, hoursPerSlot };
+  const hoursEstimate = base.claimableNow ? 0 : fundingHours;
+  if (hoursEstimate === undefined) return base;
+  return { ...base, hoursEstimate, hoursPerSlot: hoursEstimate / base.slotsGranted };
 }
 
 function readMuseumState(parsed: ParsedMelvorSave): {
@@ -514,7 +495,6 @@ function evaluateAllSources(
   const completedTasks = readCompletedTownshipTasks(parsed);
   const builtPillars = readBuiltPillars(parsed);
   const currentGp = options.currentGp ?? parsed.header?.gp ?? 0;
-  const totalGpPerHour = Math.max(0, (options.activeGpPerHour ?? 0) + (options.passiveGpPerHour ?? 0));
   const currentAp = parsed.currencies?.["melvorItA:AbyssalPieces"]?.quantity ?? 0;
 
   const all: BankSlotSource[] = [];
@@ -540,24 +520,30 @@ function evaluateAllSources(
                   : "Consider saving up to 5 tokens for Township VeryHard0 (returns 10 tokens).",
             }
           : {}),
-        hoursEstimate: 0,
       })
     );
   }
 
   // 2. Base / Full GP Shop slot (`melvorD:Extra_Bank_Slot`).
-  const shopAvailable = !cap.atHardcoreShopCap;
-  const costGp = options.nextShopSlotCostGp ?? bankSlotNextCostGp(cap.shopSlotsPurchased);
-  const gpDeficit = Math.max(0, costGp - currentGp);
-  const shopHours =
-    gpDeficit === 0 ? 0 : totalGpPerHour > 0 ? gpDeficit / totalGpPerHour : Number.POSITIVE_INFINITY;
-  const nextShopSlot: BankSlotRecommendation["nextShopSlot"] = {
-    available: shopAvailable,
-    costGp: shopAvailable ? costGp : 0,
-    atHardcoreCap: cap.atHardcoreShopCap,
-    ...(shopAvailable && Number.isFinite(shopHours) ? { hoursEstimate: shopHours } : {}),
-  };
-  if (shopAvailable) {
+  let nextShopSlot: BankSlotRecommendation["nextShopSlot"];
+  if (cap.atHardcoreShopCap) {
+    nextShopSlot = { available: false, atHardcoreCap: true };
+  } else {
+    const costGp = options.nextShopSlotCostGp ?? bankSlotNextCostGp(cap.shopSlotsPurchased);
+    const gpDeficit = Math.max(0, costGp - currentGp);
+    const rate = options.activeGpPerHour;
+    let shopHours: number | undefined;
+    if (gpDeficit === 0) shopHours = 0;
+    else if (rate !== undefined && rate > 0 && Number.isFinite(rate)) {
+      const hours = gpDeficit / rate;
+      if (Number.isFinite(hours)) shopHours = hours;
+    }
+    nextShopSlot = {
+      available: true,
+      atHardcoreCap: false,
+      costGp,
+      ...(shopHours !== undefined ? { hoursEstimate: shopHours } : {}),
+    };
     all.push(
       makeSource({
         id: "melvorD:Extra_Bank_Slot",
@@ -570,24 +556,24 @@ function evaluateAllSources(
           gpDeficit === 0
             ? `${formatCompact(currentGp)} / ${formatCompact(costGp)} GP (affordable now)`
             : `${formatCompact(currentGp)} / ${formatCompact(costGp)} GP (${cap.shopSlotsPurchased}${cap.isHardcore ? `/${HARDCORE_GP_SHOP_CAP}` : ""} bought)`,
-        hoursEstimate: shopHours,
-      })
+        ...(shopHours === undefined ? { note: "No verified active GP rate for the remaining cost." } : {}),
+      }, shopHours)
     );
   }
 
   // 3. Into the Abyss AP Shop slot (`melvorItA:Extra_Bank_Slot`).
   let nextAbyssalShopSlot: BankSlotRecommendation["nextAbyssalShopSlot"];
   if (hasItA) {
-    const abyssalAvailable = !cap.atAbyssalHardcoreShopCap;
-    const apDeficit = Math.max(0, ABYSSAL_SLOT_COST_AP - currentAp);
-    const abyssalHours = apDeficit === 0 ? 0 : apDeficit / ABYSSAL_AP_PER_HOUR_FALLBACK;
-    nextAbyssalShopSlot = {
-      available: abyssalAvailable,
-      costAp: abyssalAvailable ? ABYSSAL_SLOT_COST_AP : 0,
-      atHardcoreCap: cap.atAbyssalHardcoreShopCap,
-      ...(abyssalAvailable ? { hoursEstimate: abyssalHours } : {}),
-    };
-    if (abyssalAvailable) {
+    if (cap.atAbyssalHardcoreShopCap) {
+      nextAbyssalShopSlot = { available: false, atHardcoreCap: true };
+    } else {
+      const affordable = currentAp >= ABYSSAL_SLOT_COST_AP;
+      nextAbyssalShopSlot = {
+        available: true,
+        atHardcoreCap: false,
+        costAp: ABYSSAL_SLOT_COST_AP,
+        ...(affordable ? { hoursEstimate: 0 } : {}),
+      };
       all.push(
         makeSource({
           id: "melvorItA:Extra_Bank_Slot",
@@ -595,12 +581,11 @@ function evaluateAllSources(
           kind: "abyssalShop",
           slotsGranted: 1,
           claimed: false,
-          claimableNow: apDeficit === 0,
-          progressLabel:
-            apDeficit === 0
-              ? `${formatCompact(currentAp)} / 5.0M AP (affordable now)`
-              : `${formatCompact(currentAp)} / 5.0M AP (${cap.abyssalShopSlotsPurchased}${cap.isHardcore ? "/88" : ""} bought)`,
-          hoursEstimate: abyssalHours,
+          claimableNow: affordable,
+          progressLabel: affordable
+            ? `${formatCompact(currentAp)} / 5.0M AP (affordable now)`
+            : `${formatCompact(currentAp)} / 5.0M AP (${cap.abyssalShopSlotsPurchased}${cap.isHardcore ? "/88" : ""} bought)`,
+          ...(!affordable ? { note: "No verified AP earning rate for the remaining cost." } : {}),
         })
       );
     }
@@ -615,15 +600,6 @@ function evaluateAllSources(
     const goldBars = bankQty.get("melvorD:Gold_Bar") ?? 0;
     const silverBars = bankQty.get("melvorD:Silver_Bar") ?? 0;
     const ready = !built && courseReady && agilityLevel >= 99 && currentGp >= 50_000_000 && goldBars >= 5_000 && silverBars >= 5_000;
-    const levelGapHours = Math.max(0, 99 - agilityLevel) * 1.2;
-    const gpGapHours =
-      currentGp >= 50_000_000
-        ? 0
-        : totalGpPerHour > 0
-          ? (50_000_000 - currentGp) / totalGpPerHour
-          : 25;
-    const barGapHours =
-      (Math.max(0, 5_000 - goldBars) + Math.max(0, 5_000 - silverBars)) / 1_200;
     all.push(
       makeSource({
         id: "melvorF:PillarofGenerosity",
@@ -635,8 +611,7 @@ function evaluateAllSources(
         progressLabel: built
           ? courseReady ? "Active in Agility course" : "Built, inactive until the first 10 obstacle slots are filled"
           : `Lv ${agilityLevel}/99 Agility · ${formatCompact(currentGp)}/50M GP · ${formatCompact(goldBars)}/5k Gold · ${formatCompact(silverBars)}/5k Silver`,
-        note: "Requires the first 10 obstacle slots filled and replacing your current Melvor Agility pillar if another is built. Estimates exclude missing course construction.",
-        hoursEstimate: built || ready ? 0 : levelGapHours + gpGapHours + barGapHours,
+        note: "Requires the first 10 obstacle slots filled and replacing your current Melvor Agility pillar if another is built.",
       })
     );
   }
@@ -652,15 +627,6 @@ function evaluateAllSources(
       currentGp >= 250_000_000 &&
       carrionLogs >= 10_000 &&
       diviniteBars >= 10_000;
-    const levelGapHours = Math.max(0, 120 - agilityLevel) * 2.5;
-    const gpGapHours =
-      currentGp >= 250_000_000
-        ? 0
-        : totalGpPerHour > 0
-          ? (250_000_000 - currentGp) / totalGpPerHour
-          : 60;
-    const matGapHours =
-      (Math.max(0, 10_000 - carrionLogs) + Math.max(0, 10_000 - diviniteBars)) / 1_000;
     all.push(
       makeSource({
         id: "melvorTotH:ElitePillarOfEndowment",
@@ -672,8 +638,7 @@ function evaluateAllSources(
         progressLabel: built
           ? courseReady ? "Active in Agility course" : "Built, inactive until all 15 obstacle slots are filled"
           : `Lv ${agilityLevel}/120 Agility · ${formatCompact(currentGp)}/250M GP · ${formatCompact(carrionLogs)}/10k Carrion Logs · ${formatCompact(diviniteBars)}/10k Divinite Bars`,
-        note: "Requires all 15 obstacle slots filled. Estimates exclude missing course construction.",
-        hoursEstimate: built || ready ? 0 : levelGapHours + gpGapHours + matGapHours,
+        note: "Requires all 15 obstacle slots filled.",
       })
     );
   }
@@ -683,9 +648,6 @@ function evaluateAllSources(
     const voidiaLogs = bankQty.get("melvorItA:Voidia_Logs") ?? 0;
     const netheriteBars = bankQty.get("melvorItA:Netherite_Bar") ?? 0;
     const ready = !built && courseReady && currentAp >= 250_000_000 && voidiaLogs >= 30_000 && netheriteBars >= 30_000;
-    const apGapHours = Math.max(0, 250_000_000 - currentAp) / ABYSSAL_AP_PER_HOUR_FALLBACK;
-    const matGapHours =
-      (Math.max(0, 30_000 - voidiaLogs) + Math.max(0, 30_000 - netheriteBars)) / 1_500;
     all.push(
       makeSource({
         id: "melvorItA:SlothObelisk",
@@ -697,8 +659,7 @@ function evaluateAllSources(
         progressLabel: built
           ? courseReady ? "Active in Abyssal Agility course" : "Built, inactive until all 12 obstacle slots are filled"
           : `${formatCompact(currentAp)}/250M AP · ${formatCompact(voidiaLogs)}/30k Voidia Logs · ${formatCompact(netheriteBars)}/30k Netherite Bars`,
-        note: "Requires all 12 Abyssal obstacle slots filled. Estimates exclude missing course construction.",
-        hoursEstimate: built || ready ? 0 : Math.max(40, apGapHours + matGapHours),
+        note: "Requires all 12 Abyssal obstacle slots filled.",
       })
     );
   }
@@ -720,9 +681,6 @@ function evaluateAllSources(
     const goldenStardust = bankQty.get("melvorF:Golden_Stardust") ?? 0;
     const nextCost = maxed ? 0 : ROSANIYA_COSTS[ranksBought]!;
     const ready = !maxed && astroLevel >= 110 && rosaniyaMastery >= 60 && goldenStardust >= nextCost;
-    const levelGapHours = Math.max(0, 110 - astroLevel) * 1.5;
-    const masteryGapHours = Math.max(0, 60 - rosaniyaMastery) * 0.2;
-    const dustGapHours = Math.max(0, nextCost - goldenStardust) / 60;
     all.push(
       makeSource({
         id: "melvorTotH:Rosaniya:bankSpace",
@@ -736,19 +694,18 @@ function evaluateAllSources(
         progressLabel: maxed
           ? "5 / 5 ranks bought (+50 slots)"
           : `Lv ${astroLevel}/110 Astrology · Mastery ${rosaniyaMastery}/60 · ${goldenStardust.toLocaleString()}/${nextCost} Golden Stardust (${ranksBought}/5 bought)`,
-        hoursEstimate: maxed || ready ? 0 : levelGapHours + masteryGapHours + dustGapHours,
       })
     );
   }
 
   // 6. Archaeology Museum milestones (`melvorAoD` only; claimed flags live in `museum.items`).
-  if (hasAoD) {
+  const cartoState = hasAoD ? readCartographyState(parsed, options.cartographyPois) : undefined;
+  if (cartoState) {
     const { donatedCount, claimedFlags } = readMuseumState(parsed);
     for (const milestone of MUSEUM_TOKEN_MILESTONES) {
       const key = `melvorAoD:${milestone.count}`;
       const claimed = claimedFlags[key] === true;
       const claimableNow = !claimed && donatedCount >= milestone.count;
-      const remaining = Math.max(0, milestone.count - donatedCount);
       all.push(
         makeSource({
           id: `melvorF:Bank_Slot_Token:museum-${milestone.count}`,
@@ -761,18 +718,16 @@ function evaluateAllSources(
           progressLabel: claimed
             ? `Claimed (${donatedCount} donated)`
             : `${Math.min(donatedCount, milestone.count)} / ${milestone.count} donations`,
-          hoursEstimate: claimed || claimableNow ? 0 : remaining * MUSEUM_DONATION_HOURS_EACH,
         })
       );
     }
 
     // 7. Cartography Hex Mastery token milestones (`melvorAoD` only).
-    const { masteredMelvorHexes, claimedBonuses } = readCartographyState(parsed);
+    const { masteredMelvorHexes, claimedBonuses } = cartoState;
     for (const milestone of CARTOGRAPHY_MASTERY_MILESTONES) {
       const key = `melvorAoD:${milestone.masteredHexes}`;
       const claimed = claimedBonuses[key] === true;
       const claimableNow = !claimed && masteredMelvorHexes >= milestone.masteredHexes;
-      const remaining = Math.max(0, milestone.masteredHexes - masteredMelvorHexes);
       all.push(
         makeSource({
           id: `melvorF:Bank_Slot_Token:cartography-${milestone.masteredHexes}`,
@@ -785,65 +740,41 @@ function evaluateAllSources(
           progressLabel: claimed
             ? `Claimed (${masteredMelvorHexes} mastered)`
             : `${Math.min(masteredMelvorHexes, milestone.masteredHexes)} / ${milestone.masteredHexes} mastered hexes`,
-          hoursEstimate: claimed || claimableNow ? 0 : remaining * CARTOGRAPHY_HEX_MASTERY_HOURS_EACH,
         })
       );
     }
   }
 
-  // 8. Township tasks awarding `melvorF:Bank_Slot_Token` (gated on active namespaces; completed = claimed).
-  const cartoState = hasAoD ? readCartographyState(parsed, options.cartographyPois) : undefined;
-  const cartoPois = cartoState?.discoveredMelvorPois ?? 0;
-  const cartoSurveyedReady = cartoState?.surveyedReadyMelvorPois ?? 0;
+  // 8. Township turn-ins use banked stacks, recorded kills or discovered POIs, not projected progress.
   for (const task of TOWNSHIP_TOKEN_TASKS) {
     if (!activeNs.has(task.namespace)) continue;
     const claimed = completedTasks.has(task.taskId);
-    let current = 0;
-    let target = 1;
-    let unit = "";
-    let estimatedHours = 0;
-    let progressLabel: string;
+    const { goal } = task;
+    const current = goal.type === "item"
+      ? bankQty.get(goal.itemId) ?? 0
+      : goal.type === "monster"
+        ? parsed.stats?.monsters?.[goal.monsterId]?.KilledByPlayer ?? 0
+        : cartoState?.discoveredMelvorPois ?? 0;
+    const claimableNow = !claimed && current >= goal.qty;
+    let progressLabel = "Completed";
     let note: string | undefined;
-
-    if (task.goal.type === "item") {
-      current = bankQty.get(task.goal.itemId) ?? 0;
-      target = task.goal.qty;
-      unit = task.goal.unitLabel;
-      const remFrac = Math.max(0, target - current) / Math.max(1, target);
-      estimatedHours = remFrac * task.goal.baseHours;
-      progressLabel = claimed
-        ? "Completed"
-        : `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} ${unit}`;
-    } else if (task.goal.type === "monster") {
-      current = parsed.stats?.monsters?.[task.goal.monsterId]?.KilledByPlayer ?? 0;
-      target = task.goal.qty;
-      unit = task.goal.unitLabel;
-      const remFrac = Math.max(0, target - current) / Math.max(1, target);
-      estimatedHours = remFrac * task.goal.baseHours;
-      progressLabel = claimed
-        ? "Completed"
-        : `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} ${unit}`;
-    } else {
-      current = cartoPois;
-      target = task.goal.qty;
-      const remaining = Math.max(0, target - current);
-      const readyToTravel = Math.min(remaining, cartoSurveyedReady);
-      const unsurveyed = Math.max(0, remaining - readyToTravel);
-      estimatedHours =
-        readyToTravel * CARTOGRAPHY_POI_TRAVEL_HOURS_EACH +
-        unsurveyed * CARTOGRAPHY_POI_HOURS_EACH;
-      progressLabel = claimed
-        ? "Completed"
-        : cartoSurveyedReady > 0
-          ? `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} discovered · ${cartoSurveyedReady.toLocaleString()} surveyed ready`
-          : `${Math.min(current, target).toLocaleString()} / ${target.toLocaleString()} POIs`;
-      if (!claimed && remaining > 0 && cartoSurveyedReady > 0) {
-        note =
-          "Surveyed POIs still require traveling to discover (~0.01h each); hidden POIs may require gear or prerequisite unlocks.";
+    if (!claimed) {
+      const progress = `${Math.min(current, goal.qty).toLocaleString()} / ${goal.qty.toLocaleString()}`;
+      if (goal.type === "melvorPois") {
+        const surveyed = cartoState?.surveyedReadyMelvorPois ?? 0;
+        progressLabel = surveyed > 0
+          ? `${progress} discovered · ${surveyed.toLocaleString()} surveyed ready`
+          : `${progress} POIs`;
+        if (!claimableNow) {
+          note = "Surveyed POIs still require travel to discover. Hidden POIs may require gear or prerequisite unlocks.";
+        }
+      } else {
+        progressLabel = `${progress} ${goal.unitLabel}`;
+        if (!claimableNow && goal.type === "monster") {
+          note = "No verified idle-safe route and kill rate for the remaining kills.";
+        }
       }
     }
-
-    const claimableNow = !claimed && current >= target;
     all.push(
       makeSource({
         id: `melvorF:Bank_Slot_Token:${task.taskId}`,
@@ -855,25 +786,22 @@ function evaluateAllSources(
         claimableNow,
         progressLabel,
         ...(note ? { note } : {}),
-        hoursEstimate: claimed || claimableNow ? 0 : estimatedHours,
       })
     );
   }
 
-  // 9. Elemental God Dungeon chests (repeatable base-game fallback).
+  // 9. A chest drop alone does not establish a safe farming route or an expected time.
   if (hasFull) {
     all.push(
       makeSource({
         id: "melvorF:Bank_Slot_Token:dungeon-chest",
-        label: "Elemental God Dungeon chests (~1.25% Bank Slot Token, repeatable)",
+        label: "Elemental God Dungeon chests (repeatable)",
         kind: "dungeonChest",
         slotsGranted: 1,
         claimed: false,
         claimableNow: false,
-        progressLabel: "Repeatable drop (~80 chests / token)",
-        ratePct: ELEMENTAL_GOD_DUNGEON_TOKEN_RATE_PCT,
-        hoursEstimate:
-          (100 / ELEMENTAL_GOD_DUNGEON_TOKEN_RATE_PCT) * ELEMENTAL_GOD_DUNGEON_CHEST_HOURS_ESTIMATE,
+        progressLabel: "Random Bank Slot Token drop",
+        note: "No verified idle-safe clear rate and token yield for these dungeons.",
       })
     );
   }
@@ -888,7 +816,7 @@ function sourcePriorityTier(kind: BankSlotSourceKind): number {
 }
 
 /**
- * Hardcore- and expansion-aware "quickest additional bank space" advisory.
+ * Compare supported bank-slot options while retaining progress for unpriced sources.
  * Evaluates all Melvor Idle v1.3.1 sources of bank slots (tokens in bank, GP/AP shop slots,
  * Agility Pillars, Astrology Rosaniya, Archaeology Museum milestones, Cartography Hex Mastery,
  * Township tasks, and Elemental God Dungeon chests).
@@ -903,31 +831,31 @@ export function computeBankSlotAdvice(
   const available = all
     .filter((source) => !source.claimed)
     .sort((a, b) => {
-      if (a.claimableNow !== b.claimableNow) return a.claimableNow ? -1 : 1;
-      if (a.claimableNow && b.claimableNow) {
-        const tierDiff = sourcePriorityTier(a.kind) - sourcePriorityTier(b.kind);
-        if (tierDiff !== 0) return tierDiff;
-        if (a.slotsGranted !== b.slotsGranted) return b.slotsGranted - a.slotsGranted;
-        return a.id.localeCompare(b.id);
-      }
+      if (a.hoursEstimate === undefined) return b.hoursEstimate === undefined ? 0 : 1;
+      if (b.hoursEstimate === undefined) return -1;
       if (a.hoursEstimate !== b.hoursEstimate) return a.hoursEstimate - b.hoursEstimate;
-      if (a.slotsGranted !== b.slotsGranted) return b.slotsGranted - a.slotsGranted;
-      const tierDiff = sourcePriorityTier(a.kind) - sourcePriorityTier(b.kind);
-      if (tierDiff !== 0) return tierDiff;
-      return a.id.localeCompare(b.id);
+      return sourcePriorityTier(a.kind) - sourcePriorityTier(b.kind)
+        || b.slotsGranted - a.slotsGranted
+        || a.id.localeCompare(b.id);
     });
 
   const completedSources = all.filter((source) => source.claimed);
-  // Course construction time is not modeled; do not rank its incomplete estimate.
-  const best = available.find((source) => source.kind !== "agilityPillar"
-    || pillarHasCompleteCourse(parsed, source.id.startsWith("melvorItA:") ? "melvorItA:Abyssal" : "melvorD:Melvor", source.id));
+  const best = available[0];
 
   let recommended: BankSlotRecommendation["recommended"];
-  if (!best) {
+  if (best?.hoursEstimate === undefined) {
+    const gpBlocker = nextShopSlot.available
+      ? `The next slot costs ${formatCompact(nextShopSlot.costGp)} GP and there is no verified active GP rate for the shortfall.`
+      : `Hardcore GP shop cap reached (${HARDCORE_GP_SHOP_CAP}/${HARDCORE_GP_SHOP_CAP}).`;
+    const apBlocker = nextAbyssalShopSlot === undefined
+      ? ""
+      : nextAbyssalShopSlot.available
+        ? " Not enough AP for an Abyssal slot and no verified AP earning rate."
+        : " Hardcore AP shop cap reached.";
     recommended = {
       id: "none",
-      label: "No comparable bank-slot sources detected",
-      reason: "Tracked sources are claimed, capped, or require Agility course construction whose time is not modeled.",
+      label: "No comparable bank-slot sources",
+      reason: `${gpBlocker}${apBlocker} No other slots are ready to claim or have a verified acquisition time.`,
       slotsGranted: 0,
     };
   } else {
@@ -936,27 +864,21 @@ export function computeBankSlotAdvice(
       reason = best.note
         ? `Already in your bank (+${best.slotsGranted} slots). ${best.note}`
         : `Already in your bank (+${best.slotsGranted} slots) — claim immediately for 0h.`;
-    } else if (best.claimableNow && best.kind === "shop") {
-      reason = `Affordable right now (${formatCompact(nextShopSlot.costGp)} GP in bank) — fastest +1 slot at 0h.`;
-    } else if (best.claimableNow && best.kind === "abyssalShop") {
-      reason = `Affordable right now (5.0M AP in bank) — bypasses the base GP Hardcore shop cap at 0h.`;
-    } else if (best.claimableNow) {
-      reason = `Requirements already satisfied — claim or build now for +${best.slotsGranted} ${best.slotsGranted === 1 ? "slot" : "slots"} (0h).`;
-    } else if (best.kind === "shop") {
-      reason = Number.isFinite(best.hoursEstimate)
-        ? `Fastest single slot: farm ~${best.hoursEstimate.toFixed(1)}h GP to buy the next shop slot (${formatCompact(nextShopSlot.costGp)} GP).`
-        : `Buy the next shop slot (${formatCompact(nextShopSlot.costGp)} GP).`;
-    } else if (cap.atHardcoreShopCap) {
-      reason = `Hardcore GP shop cap reached (${HARDCORE_GP_SHOP_CAP}/${HARDCORE_GP_SHOP_CAP}); fastest remaining path is ~${best.hoursEstimate.toFixed(1)}h for +${best.slotsGranted} ${best.slotsGranted === 1 ? "slot" : "slots"}.`;
+    } else if (best.kind === "shop" && nextShopSlot.available) {
+      reason = best.claimableNow
+        ? `Buy one bank slot now for ${formatCompact(nextShopSlot.costGp)} GP.`
+        : `Earn the remaining GP at the supplied active rate, then buy one bank slot for ${formatCompact(nextShopSlot.costGp)} GP.`;
+    } else if (best.kind === "abyssalShop") {
+      reason = "Buy one Abyssal bank slot now for 5.0M AP.";
     } else {
-      reason = `Lowest expected active time: ~${best.hoursEstimate.toFixed(1)}h for +${best.slotsGranted} ${best.slotsGranted === 1 ? "slot" : "slots"}.`;
+      reason = `Requirements already satisfied — claim or build now for +${best.slotsGranted} ${best.slotsGranted === 1 ? "slot" : "slots"} (0h).`;
     }
     recommended = {
       id: best.id,
       label: best.label,
       reason,
       slotsGranted: best.slotsGranted,
-      ...(Number.isFinite(best.hoursEstimate) ? { hoursEstimate: best.hoursEstimate } : {}),
+      hoursEstimate: best.hoursEstimate,
     };
   }
 

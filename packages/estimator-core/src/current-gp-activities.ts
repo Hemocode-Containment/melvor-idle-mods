@@ -1,5 +1,4 @@
 import {
-  GEM_GLOVES_GP_PER_CHARGE,
   GEM_GLOVES_SETUP,
   economyCurrencyGainMultiplier,
   economySkillDoubling,
@@ -13,17 +12,17 @@ import {
 } from "./mastery-sim.ts";
 import {
   NORMAL_RESISTANCE_CAP_PCT,
+  miningGemChancePct,
   modifyXp,
   thievingGpPerSuccess,
 } from "./rates.ts";
-import {
-  resolveCurrentFoodInput,
-  selectCurrentFoodPlans,
-} from "./current-combat-methods.ts";
+import { selectCurrentFoodPlans } from "./current-combat-methods.ts";
 import {
   fishingActionBatch,
   miningActionBatch,
   miningGemDropTable,
+  miningGemDoublingMultiplier,
+  unchargedMiningGemBonus,
 } from "./current-skill-methods.ts";
 import { addQuantities, SUPPLY_EPSILON, type CurrentMethod, type Quantities } from "./current-method-model.ts";
 import { resolveSummoningSynergy, summoningSynergyUse } from "./current-summoning-synergy.ts";
@@ -44,6 +43,9 @@ interface ThievingTarget {
   maxHit: number;
 }
 
+/** Fisherman's v1.3.1 maximum raw normal hit, before resistance. */
+export const FISHERMAN_MAX_HIT = 101;
+
 /** Verified v1.3.1 Base Game Thieving targets (wiki `Thieving`/target tables). */
 const THIEVING_TARGETS: Readonly<Record<string, ThievingTarget>> = {
   Man: { area: "Low Town", maxHit: 22 },
@@ -58,7 +60,7 @@ const THIEVING_TARGETS: Readonly<Record<string, ThievingTarget>> = {
   "Bob the Farmer": { area: "Farmer's Market", maxHit: 137 },
   "Dock Hand": { area: "Port of Lemvor", maxHit: 119 },
   Troll: { area: "Cave of Giants", maxHit: 151 },
-  Fisherman: { area: "Port of Lemvor", maxHit: 101 },
+  Fisherman: { area: "Port of Lemvor", maxHit: FISHERMAN_MAX_HIT },
   Cyclops: { area: "Cave of Giants", maxHit: 173 },
   Lumberjack: { area: "Outskirts", maxHit: 155 },
   Squire: { area: "Fort", maxHit: 169 },
@@ -152,20 +154,20 @@ interface ThievingFailureProfile {
  * stun avoidance prevents both stun and damage, and Auto Eat is safe only when the post-DR
  * hit fits the Auto Eat threshold while staying strictly below maximum HP.
  */
-function thievingFailureProfile(
+export function thievingFailureProfile(
   snapshot: CompletionSnapshot,
-  target: ThievingTarget | undefined,
+  maxHit: number | undefined,
   successRate: number,
   mods: SimModifiers
 ): ThievingFailureProfile {
-  const effectiveMaxHp = Math.max(100, snapshot.combat?.maxHitpoints ?? 100);
+  const effectiveMaxHp = snapshot.combat?.maxHitpoints ?? 100;
   const autoEatPct = Math.max(
     0,
     (snapshot.combat?.autoEatThresholdPct ?? 0) + mods.autoEatBonusPct
   );
   const autoEatThresholdHp =
     (effectiveMaxHp * Math.min(100, autoEatPct)) / 100;
-  if (!target || !(target.maxHit > 0)) {
+  if (maxHit === undefined || !(maxHit > 0)) {
     return {
       lethal: false,
       idleSafe: true,
@@ -184,8 +186,8 @@ function thievingFailureProfile(
     )
   );
   const damageKeep = Math.max(0, 1 - reductionPct / 100);
-  const hitCount = Math.max(0, Math.floor(target.maxHit));
-  const maxHitAfterDr = Math.floor(target.maxHit * damageKeep);
+  const hitCount = Math.floor(maxHit);
+  const maxHitAfterDr = Math.floor(maxHit * damageKeep);
   let totalHitAfterDr = 0;
   for (let roll = 1; roll <= hitCount; roll += 1) {
     totalHitAfterDr += Math.floor(roll * damageKeep);
@@ -275,10 +277,10 @@ function* thievingMethods(
     0.5,
     1 + (snapshot.combat.passiveModifiers?.foodHealingValuePct ?? 0) / 100
   );
-  const autoEatEfficiency =
+  const autoEatEfficiencyPct =
     snapshot.combat.autoEatEfficiencyPct > 0
-      ? Math.max(0.1, snapshot.combat.autoEatEfficiencyPct / 100)
-      : 1;
+      ? Math.max(10, snapshot.combat.autoEatEfficiencyPct)
+      : 100;
 
   for (const act of skill.masteryActions) {
     if (act.levelReq > skill.level) continue;
@@ -324,27 +326,19 @@ function* thievingMethods(
     const familiarGp = leprechaunGp ? thievingGpPerSuccess(act, gainPct, leprechaunGp) : currencyGp;
     const baseXp = thievingBaseXp(snapshot, skill, act, mods);
     const hours = cyc.expectedSecondsPerSuccess / 3600;
-    const profile = thievingFailureProfile(snapshot, target, cyc.successRate, mods);
-    if (profile.lethal) continue;
-    const manual = !profile.idleSafe;
-    if (manual && !config.allowManualBossClears) continue;
-    const modeSuffix = manual ? ":manual" : "";
-    const modeName = manual ? " (manual)" : "";
-    const eatEfficiency = manual ? 1 : autoEatEfficiency;
-    const foodHp =
-      profile.expectedDamagePerSuccess / (eatEfficiency * foodHealingMultiplier);
+    // Repeat offers need a known failure profile and a sustainable idle setup.
+    if (!target && cyc.successRate < 1) continue;
+    const profile = thievingFailureProfile(snapshot, target?.maxHit, cyc.successRate, mods);
+    if (profile.lethal || !profile.idleSafe) continue;
+    const foodHp = profile.expectedDamagePerSuccess;
+    const needsFood = foodHp > SUPPLY_EPSILON && Number.isFinite(foodHp);
     const foodVariants = [
       { plan: primaryFoodPlan, suffix: "", nameSuffix: "" },
-      ...(foodHp > SUPPLY_EPSILON && bankFoodPlan
+      ...(needsFood && bankFoodPlan
         ? [{ plan: bankFoodPlan, suffix: ":bank-food", nameSuffix: " (bank food)" }]
         : []),
     ];
-    const modeFields = {
-      idleSafe: profile.idleSafe,
-      ...(manual
-        ? { manualReason: profile.manualReason ?? "Manual eating required" }
-        : {}),
-    };
+    const modeFields = { idleSafe: true };
     const baseFields = {
       leadSkillIds: [THIEVING_ID],
       hours,
@@ -363,8 +357,20 @@ function* thievingMethods(
     };
 
     for (const foodVariant of foodVariants) {
-      const foodInputs = resolveCurrentFoodInput(snapshot, mods, foodHp, foodVariant.plan);
-      const setupFood = foodVariant.plan ? [`Food: ${foodVariant.plan.itemId}`] : [];
+      const foodPlan = foodVariant.plan;
+      let foodInputs: Quantities;
+      if (needsFood) {
+        if (!foodPlan) continue;
+        // Auto Eat rounds healing per serving, before converting mean damage to food demand.
+        const healingPerFood = Math.max(
+          Math.floor((foodPlan.heal * foodHealingMultiplier * autoEatEfficiencyPct) / 100),
+          1
+        );
+        foodInputs = { [foodPlan.itemId]: foodHp / healingPerFood };
+      } else {
+        foodInputs = {};
+      }
+      const setupFood = foodPlan ? [`Food: ${foodPlan.itemId}`] : [];
     if (includePlain) {
       const outputs: Record<string, number> = {};
       for (const entry of lootEntries) {
@@ -382,8 +388,8 @@ function* thievingMethods(
       yield {
         ...baseFields,
         ...modeFields,
-        id: `skill:${THIEVING_ID}:${act.id}${modeSuffix}${foodVariant.suffix}`,
-        name: `${skill.name}: ${act.name}${modeName}${foodVariant.nameSuffix}`,
+        id: `skill:${THIEVING_ID}:${act.id}${foodVariant.suffix}`,
+        name: `${skill.name}: ${act.name}${foodVariant.nameSuffix}`,
         setup: [act.name, ...setupFood],
         xp: { [THIEVING_ID]: baseXp },
         outputs,
@@ -427,8 +433,8 @@ function* thievingMethods(
       yield {
         ...baseFields,
         ...modeFields,
-        id: `skill:${THIEVING_ID}:${act.id}:leprechaun-monkey${modeSuffix}${foodVariant.suffix}`,
-        name: `${skill.name}: ${act.name} (Leprechaun+Monkey)${modeName}${foodVariant.nameSuffix}`,
+        id: `skill:${THIEVING_ID}:${act.id}:leprechaun-monkey${foodVariant.suffix}`,
+        name: `${skill.name}: ${act.name} (Leprechaun+Monkey)${foodVariant.nameSuffix}`,
         setup: [
           act.name,
           "Craft and equip Leprechaun and Monkey tablets",
@@ -466,8 +472,8 @@ function* thievingMethods(
       yield {
         ...baseFields,
         ...modeFields,
-        id: `skill:${THIEVING_ID}:${act.id}:leprechaun-devil${modeSuffix}${foodVariant.suffix}`,
-        name: `${skill.name}: ${act.name} (Leprechaun+Devil)${modeName}${foodVariant.nameSuffix}`,
+        id: `skill:${THIEVING_ID}:${act.id}:leprechaun-devil${foodVariant.suffix}`,
+        name: `${skill.name}: ${act.name} (Leprechaun+Devil)${foodVariant.nameSuffix}`,
         setup: [
           act.name,
           "Craft and equip Leprechaun and Devil tablets",
@@ -586,9 +592,14 @@ function* gemGloveMethods(
     for (const id in batch.outputs) {
       if (!gemIds.has(id)) addQuantities(outputs, { [id]: batch.outputs[id]! }, 1);
     }
-    const doubling = actionDoublingMultiplier(skill, act, mods);
+    const doubling = miningGemDoublingMultiplier(skill, mods);
+    const baseBonus = unchargedMiningGemBonus(snapshot);
+    const chance = baseBonus === undefined ? 1 : miningGemChancePct(
+      baseBonus + 100 + mods.miningGemChanceBonusPct,
+      snapshot.globalModifiers.offItemChancePct + mods.offItemChancePct,
+    ) / 100;
     for (const id of gemIds) {
-      addQuantities(outputs, { [id]: gemTable[id]! * doubling }, 1);
+      addQuantities(outputs, { [id]: gemTable[id]! * chance * doubling }, 1);
     }
     yield {
       id: `skill:${MINING_ID}:${act.id}:gem-gloves`,
@@ -599,11 +610,12 @@ function* gemGloveMethods(
       lane: "active",
       xp: batch.xp,
       outputs,
-      inputs: batch.inputs,
+      inputs: { ...batch.inputs, "charge:melvorD:Gem_Gloves": 1 },
       ...(batch.firstBatchInputs ? { firstBatchInputs: batch.firstBatchInputs } : {}),
       gp: batch.gp,
-      gpCost: batch.gpCost + GEM_GLOVES_GP_PER_CHARGE,
+      gpCost: batch.gpCost,
       idleSafe: true,
+      ...(act.productId ? { guaranteedOutputs: { [act.productId]: 1 } } : {}),
       skillPetRolls: [
         {
           skillId: MINING_ID,
@@ -615,6 +627,34 @@ function* gemGloveMethods(
       sourceKind: "skill",
       sourceId: MINING_ID,
       minimumLevels: { [MINING_ID]: act.levelReq },
+    };
+  }
+}
+
+/** Charged Mining Gloves multiply the ore reward, not the separate normal gem reward. */
+function* miningGloveMethods(
+  snapshot: CompletionSnapshot,
+  skill: SkillSnapshot,
+  mods: SimModifiers,
+): Generator<CurrentMethod> {
+  for (const act of skill.masteryActions) {
+    if (act.category !== "melvorD:Ore" || !act.productId) continue;
+    const batch = miningActionBatch(snapshot, skill, act, mods);
+    if (!batch) continue;
+    const outputs = { ...batch.outputs, [act.productId]: (batch.outputs[act.productId] ?? 0) * 2 };
+    yield {
+      id: `skill:${MINING_ID}:${act.id}:mining-gloves`,
+      name: `${skill.name}: ${act.name} (Mining Gloves)`,
+      setup: [act.name, "Equip Mining Gloves (75,000 GP per 500 charges)"],
+      leadSkillIds: [MINING_ID], hours: batch.hours, lane: "active", xp: batch.xp,
+      outputs, inputs: { ...batch.inputs, "charge:melvorD:Mining_Gloves": 1 },
+      gp: batch.gp, gpCost: batch.gpCost, idleSafe: true,
+      guaranteedOutputs: {
+        [act.productId]: 2 * Math.floor((batch.outputs[act.productId] ?? 0) /
+          actionDoublingMultiplier(skill, act, mods)),
+      },
+      skillPetRolls: [{ skillId: MINING_ID, actionId: act.id, intervalMs: batch.intervalMs, rolls: 1 }],
+      sourceKind: "skill", sourceId: MINING_ID, minimumLevels: { [MINING_ID]: act.levelReq },
     };
   }
 }
@@ -646,5 +686,6 @@ export function* currentGpActivities(
   const mining = snapshot.skills[MINING_ID];
   if (mining?.unlocked && (!affected || affected.has(MINING_ID))) {
     yield* gemGloveMethods(snapshot, mining, mods);
+    yield* miningGloveMethods(snapshot, mining, mods);
   }
 }

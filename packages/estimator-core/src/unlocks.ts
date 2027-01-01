@@ -5,15 +5,17 @@ import {
   masteryFormulaCounts,
   effectiveDoublingMultiplier,
   effectivePreservationRatio,
-  geometricRollQuantiles,
   markDiscoveryChancePct,
   markEquippedModifier,
   masteryXpPerAction,
-  xpForLevel,
-  xpRemaining,
+  awardsToExceed,
+  LEVEL_99_XP,
 } from "./rates.ts";
 import { evaluateDetailedDungeonClear } from "./combat-sim.ts";
-import { isAgilityObstaclePenalty } from "./agility.ts";
+import { townshipPetPurchase } from "./pets-sim.ts";
+import { currentCombatMethods } from "./current-combat-methods.ts";
+import type { CurrentMethod } from "./current-method-model.ts";
+import { activeBuiltCourseIds, agilityCourseHasGap, isAgilityObstaclePenalty } from "./agility.ts";
 import { computeDepletionPenaltyHours, emptySimModifiers, simulateSkillMastery } from "./mastery-sim.ts";
 import type { BankAllocation, SimModifiers } from "./mastery-sim.ts";
 import type {
@@ -38,6 +40,23 @@ const SUMMONING_SKILL_ID = "melvorD:Summoning";
 const MINING_SKILL_ID = "melvorD:Mining";
 const AGILITY_SKILL_ID = "melvorD:Agility";
 const FARMING_SKILL_ID = "melvorD:Farming";
+
+/**
+ * Fully reconstructed alternatives. Paid snapshots have already spent upfrontGp.
+ * The caller must compare the same remaining goal and require a positive net saving.
+ */
+export function ownedExpansionAlternatives(
+  snapshot: CompletionSnapshot,
+): Array<{ id: string; name: string; snapshot: CompletionSnapshot; setup: string[]; eligibility?: "purchase-now"; upfrontGp?: number }> {
+  return [
+    ...snapshot.expansion?.ownedAlternatives ?? [],
+    ...(snapshot.expansion?.paidAlternatives ?? []).filter((alternative) =>
+      alternative.eligibility === "purchase-now" &&
+      Number.isFinite(alternative.upfrontGp) && alternative.upfrontGp > 0 &&
+      alternative.upfrontGp <= snapshot.gp &&
+      alternative.snapshot.gp === snapshot.gp - alternative.upfrontGp),
+  ];
+}
 
 export interface UnlockPlannerContext {
   snapshot: CompletionSnapshot;
@@ -270,7 +289,7 @@ type AstrologyEffect = AstrologyConstellationSnapshot["slots"][number]["effects"
  * Applies one `ModEffectSpec` (scaled by `mult`) to `SimModifiers`.
  * Returns `true` when the simulator models the modifier directly; unmodeled effects score 0h.
  */
-function applyModEffect(effect: ModEffectSpec, mult: number, mods: SimModifiers): boolean {
+export function applyModEffect(effect: ModEffectSpec, mult: number, mods: SimModifiers): boolean {
   const val = effect.value * mult;
   const sk = effect.skillId;
 
@@ -839,6 +858,7 @@ function allocateStardustPurchases(
           if (rate <= 0) continue;
           const deficit = Math.max(0, cost - (s.kind === "standard" ? stdDust : goldDust));
           const farmH = deficit / rate;
+          if (extraFarmHours + farmH > 60) continue;
           const marginalHours = slotMarginalAtCursor(key, s.bought, cur);
           const net = marginalHours - farmH * safetyRatio;
           if (net <= 0.15) continue;
@@ -1491,6 +1511,9 @@ function buildSkillcapeCandidates(
 ): UnlockCandidate[] {
   const out: UnlockCandidate[] = [];
   for (const spec of SKILLCAPE_SPECS) {
+    if (spec.id === "fishing-99-cape" && ctx.snapshot.expansion?.reconstructFishingCape) continue;
+    // A routed cape cannot keep an occupied expansion cape's effects for free.
+    if (ctx.snapshot.expansion?.activeCapeItemId) continue;
     const sk = ctx.snapshot.skills[spec.skillId];
     if (!sk) continue;
     if (sk.level >= 99 && hasItemInBankOrEquipped(ctx.snapshot.items[spec.capeItemId])) continue;
@@ -1635,6 +1658,40 @@ function buildSkillcapeCandidates(
   return out;
 }
 
+function pricedCombatMethodHours(ctx: UnlockPlannerContext, method: CurrentMethod, count: number): number {
+  let hours = method.hours * count;
+  for (const [id, quantity] of Object.entries(method.inputs)) {
+    const missing = Math.max(0, quantity * count - (ctx.snapshot.items[id]?.bankQty ?? 0));
+    if (missing <= 0) continue;
+    const unitHours = ctx.unitHours.get(id);
+    if (unitHours === undefined || !Number.isFinite(unitHours) || unitHours < 0) return Infinity;
+    hours += missing * unitHours;
+  }
+  if (method.gpCost > 0) {
+    if (!(ctx.gpPerHour > 0)) return Infinity;
+    hours += method.gpCost * count / ctx.gpPerHour;
+  }
+  return hours;
+}
+
+function verifiedOwnedDungeonHours(ctx: UnlockPlannerContext, dungeonId: string, count = 1): number | undefined {
+  const clear = evaluateDetailedDungeonClear({
+    snapshot: ctx.snapshot,
+    dungeonId,
+    mods: emptySimModifiers(),
+    progressionMode: "owned",
+    allowManualClears: false,
+  });
+  if (clear.eligibility !== "idle") return undefined;
+  let best = Infinity;
+  // The detailed fight reports safety separately from itemized upkeep.
+  for (const method of currentCombatMethods(ctx.snapshot, ctx.config)) {
+    if (method.sourceKind !== "dungeon" || method.sourceId !== dungeonId || !method.idleSafe) continue;
+    best = Math.min(best, pricedCombatMethodHours(ctx, method, count));
+  }
+  return Number.isFinite(best) ? best : undefined;
+}
+
 function buildGodDungeonCandidates(
   ctx: UnlockPlannerContext,
   routeOnly = false,
@@ -1705,52 +1762,30 @@ function buildGodDungeonCandidates(
     if (ctx.snapshot.shopPurchasedIds.includes(spec.upgradeId)) continue;
     const dung = ctx.snapshot.dungeons[spec.dungeonId];
     const done = (dung?.completions ?? 0) > 0;
-    const clearHrs = done ? 0 : ctx.estimateDungeonHours(spec.dungeonId);
+    const clearHrs = done ? 0 : verifiedOwnedDungeonHours(ctx, spec.dungeonId);
+    if (clearHrs === undefined) continue;
     const prerequisites: string[] = [];
     let prereqClearHrs = 0;
     if (!done) {
       for (const reqId of spec.prereqDungeons) {
         const reqDung = ctx.snapshot.dungeons[reqId];
-        if (!reqDung || reqDung.completions > 0) continue;
-        const hrs = ctx.estimateDungeonHours(reqId);
+        if (reqDung?.completions) continue;
+        const hrs = verifiedOwnedDungeonHours(ctx, reqId);
+        if (hrs === undefined || !reqDung) {
+          prereqClearHrs = Infinity;
+          break;
+        }
         prereqClearHrs += hrs;
         prerequisites.push(`Clear ${reqDung.name} first (~${formatHoursShort(hrs)})`);
       }
     }
+    if (!Number.isFinite(prereqClearHrs)) continue;
     const upgradeGp = shopGpCost(ctx.snapshot, spec.upgradeId, 50_000_000);
     const gpHrs = gpDeficitHours(ctx, upgradeGp);
-    let readyDrPenalty = 0;
-    let targetDrPct = 35;
-    if (!done && !routeOnly) {
-      const ownedClear = evaluateDetailedDungeonClear({
-        snapshot: ctx.snapshot,
-        dungeonId: spec.dungeonId,
-        mods: emptySimModifiers(),
-        progressionMode: "owned",
-        allowManualClears: false,
-      });
-      if (!ownedClear.allIdleSafe) {
-        const milestoneClear = evaluateDetailedDungeonClear({
-          snapshot: ctx.snapshot,
-          dungeonId: spec.dungeonId,
-          mods: emptySimModifiers(),
-          progressionMode: "milestone",
-          allowManualClears: false,
-        });
-        targetDrPct = Math.max(25, Math.round(milestoneClear.minPlayerDrPct));
-        if (ownedClear.minPlayerDrPct < targetDrPct) {
-          readyDrPenalty = Math.max(1, (targetDrPct - ownedClear.minPlayerDrPct) * 0.2);
-        }
-      }
-    }
-    const acqHours = Math.max(0.1, prereqClearHrs + clearHrs + gpHrs + readyDrPenalty);
+    const acqHours = Math.max(0.1, prereqClearHrs + clearHrs + gpHrs);
 
     if (!done) {
-      prerequisites.push(
-        readyDrPenalty > 0
-          ? `Reach idle-safe DR (~${targetDrPct}%+) & clear ${dung?.name ?? spec.dungeonId}`
-          : `Clear ${dung?.name ?? spec.dungeonId} once (~${formatHoursShort(clearHrs)})`
-      );
+      prerequisites.push(`Clear ${dung?.name ?? spec.dungeonId} once (~${formatHoursShort(clearHrs)})`);
     }
     if (gpHrs > 0) prerequisites.push(`Save ${formatCount(upgradeGp)} GP (~${formatHoursShort(gpHrs)})`);
 
@@ -1759,7 +1794,7 @@ function buildGodDungeonCandidates(
       name: spec.name,
       category: "God Dungeon Upgrade",
       acquisitionHours: acqHours,
-      earlyPenaltyHours: Math.max(0.25, gpHrs * 0.4 + readyDrPenalty),
+      earlyPenaltyHours: Math.max(0.25, gpHrs * 0.4),
       scaleByRemainingFraction: true,
       prerequisites,
       applyModifiers: (m) => {
@@ -2005,6 +2040,7 @@ function buildStaticGearAndFeatureCandidates(
       : undefined;
     for (const pillar of s.agilityCatalog.pillars) {
       if (pillar.id === s.agilityBuiltPillarId) continue;
+      if (agilityCourseHasGap(s) || activeBuiltCourseIds(s).size < (pillar.level >= 120 ? 15 : 10)) continue;
       const testMods = emptySimModifiers();
       if (!pillar.modifiers.some((eff) => applyModEffect(eff, 1, testMods))) continue;
       const agHrs = ag && ag.level < pillar.level ? ctx.estimateSkillHours(AGILITY_SKILL_ID, pillar.level) : 0;
@@ -2052,7 +2088,8 @@ function buildStaticGearAndFeatureCandidates(
         ),
       );
     }
-  } else if (s.agilityBuiltPillarId !== "melvorF:PillarofSkilling") {
+  } else if (s.agilityBuiltPillarId !== "melvorF:PillarofSkilling" &&
+    !agilityCourseHasGap(s) && activeBuiltCourseIds(s).size >= 10) {
     const ag = s.skills[AGILITY_SKILL_ID];
     const agHrs = ag && ag.level < 99 ? ctx.estimateSkillHours(AGILITY_SKILL_ID) : 0;
     const gpHrs = gpDeficitHours(ctx, 50_000_000);
@@ -2102,27 +2139,18 @@ function buildStaticGearAndFeatureCandidates(
     );
   }
 
-  if (!s.pets["melvorF:Otto"]?.unlocked) {
-    const itmCleared = (s.dungeons["melvorF:Into_the_Mist"]?.completions ?? 0) > 0;
-    const itmHrs = itmCleared ? 0 : ctx.estimateDungeonHours("melvorF:Into_the_Mist");
+  if (!s.pets["melvorF:Otto"]?.unlocked &&
+      (s.dungeons["melvorF:Into_the_Mist"]?.completions ?? 0) > 0) {
     const slayer = s.skills["melvorD:Slayer"];
     const slayerGap = slayer && slayer.level < 90 ? ctx.estimateSkillHours("melvorD:Slayer", 90) : 0;
     const weight = Math.max(100, s.pets["melvorF:Otto"]?.weight ?? 7500);
-    const q = geometricRollQuantiles(1 / weight);
     const dwMonsters = Object.values(s.monsters).filter((m) => m.slayerAreaId === "melvorF:Dark_Waters");
-    let fastestKillSec = 10;
-    if (dwMonsters.length > 0) {
-      let bestSec = Infinity;
-      for (const m of dwMonsters) {
-        const sec = ctx.estimateMonsterSeconds(m.id).seconds;
-        if (sec > 0 && sec < bestSec) bestSec = sec;
-      }
-      if (Number.isFinite(bestSec)) fastestKillSec = Math.max(3, bestSec);
-    } else {
-      fastestKillSec = Math.max(6, ctx.estimateMonsterSeconds("melvorF:Umbora").seconds || 10);
-    }
-    const acqHours = Math.max(1, itmHrs + slayerGap + q.expected * (fastestKillSec / 3600));
-    out.push({
+    const darkWaterIds = new Set(dwMonsters.map((monster) => monster.id));
+    const fightHours = Math.min(...[...currentCombatMethods(s, ctx.config)]
+      .filter((method) => method.sourceKind === "monster" && darkWaterIds.has(method.sourceId ?? ""))
+      .map((method) => pricedCombatMethodHours(ctx, method, weight)));
+    const acqHours = Math.max(1, slayerGap + fightHours);
+    if (Number.isFinite(acqHours)) out.push({
       id: "pet-otto",
       name: "Otto Pet (Dark Waters)",
       category: "Combat Pet",
@@ -2259,6 +2287,8 @@ function buildStaticGearAndFeatureCandidates(
       p.id.includes("Fishing_Rod");
     const isSkillingGloves = p.id.includes("_Gloves") && p.modifiers.length > 0;
     const isShopPet = Boolean(p.containsPetId && s.pets[p.containsPetId] && !s.pets[p.containsPetId]!.unlocked);
+    // A total town-building count is not evidence for a specific pet's gate.
+    if (p.containsPetId && (!isShopPet || !townshipPetPurchase(s, s.pets[p.containsPetId]!))) continue;
 
     if (!isAutoEat && !isToolOrFire && !isSkillingGloves && !isShopPet) continue;
     if (p.modifiers.length === 0) continue;
@@ -2284,8 +2314,9 @@ function buildStaticGearAndFeatureCandidates(
     if (p.requiresDungeonId) {
       const dung = s.dungeons[p.requiresDungeonId];
       const reqCount = p.requiresDungeonCount ?? 1;
-      if (dung && dung.completions < reqCount) {
-        const h = ctx.estimateDungeonHours(p.requiresDungeonId) * (reqCount - dung.completions);
+      if ((dung?.completions ?? 0) < reqCount) {
+        const h = verifiedOwnedDungeonHours(ctx, p.requiresDungeonId, reqCount - (dung?.completions ?? 0));
+        if (h === undefined || !dung) continue;
         prereqHours += h;
         prereqs.push(`Clear ${dung.name} x${reqCount}`);
       }
@@ -2428,56 +2459,6 @@ function buildStaticGearAndFeatureCandidates(
       rationale: "+10% Combat Loot Doubling and +10% Thieving Item Doubling.",
       navTarget: { kind: "skill", skillId: "melvorD:Thieving", label: "Go to Thieving" },
     });
-  }
-
-  // Saki Pet (+1% global Mastery XP upon hitting virtual Mastery 120 in any action).
-  if (s.pets["melvorF:Saki"] && !s.pets["melvorF:Saki"].unlocked) {
-    let bestExtraHrs = Infinity;
-    let bestActName = "highest-mastery action";
-    let bestSkillId = FIREMAKING_SKILL_ID;
-    for (const sk of Object.values(s.skills)) {
-      if (!sk.hasMastery || sk.id === FARMING_SKILL_ID) continue;
-      // Shared game-faithful formula inputs (rates.masteryFormulaCounts).
-      const counts = masteryFormulaCounts(sk);
-      for (const act of sk.masteryActions) {
-        if (act.masteryLevel < 90 || act.baseIntervalMs <= 0) continue;
-        const remXp = Math.max(0, xpForLevel(120) - act.masteryXp);
-        const intMs = act.currentIntervalMs ?? act.baseIntervalMs;
-        const mxp = masteryXpPerAction({
-          unlockedActions: counts.unlockedActions,
-          totalCurrentMasteryLevels: counts.totalCurrentLevels,
-          trueMaxMasteryLevels: counts.trueTotalActions * 99,
-          trueTotalActions: counts.trueTotalActions,
-          actionMasteryLevel: Math.max(99, act.masteryLevel),
-          modifiedIntervalMs: intMs,
-          masteryXpModPct: sk.masteryXpModPct,
-          skillLevel: Math.max(99, sk.level),
-          halveMasteryXp: s.globalModifiers.halveMasteryXp,
-        }).actionMasteryXp;
-        const hrs = (remXp / Math.max(1, mxp)) * (intMs / 3_600_000);
-        if (hrs < bestExtraHrs) {
-          bestExtraHrs = hrs;
-          bestActName = act.name;
-          bestSkillId = sk.id;
-        }
-      }
-    }
-    if (Number.isFinite(bestExtraHrs) && bestExtraHrs < 400) {
-      out.push({
-        id: "pet-saki",
-        name: "Saki Pet (Virtual Mastery 120)",
-        category: "Mastery Pet",
-        acquisitionHours: Math.max(1, bestExtraHrs),
-        earlyPenaltyHours: Math.max(1, bestExtraHrs * 0.8),
-        scaleByRemainingFraction: true,
-        prerequisites: [`Push ${bestActName} to Virtual Mastery 120 (~${formatHoursShort(bestExtraHrs)})`],
-        applyModifiers: (m) => {
-          m.globalMasteryXpPct += 1;
-        },
-        rationale: "+1% global Mastery XP across all remaining Base Game skills.",
-        navTarget: { kind: "skill", skillId: bestSkillId, label: "Go to Mastery Skill" },
-      });
-    }
   }
 
   // Locked GP Summoning Synergies (Leprechaun+Monkey, Leprechaun+Devil, Pig+Octopus) when GP farming is a real bottleneck.
@@ -2835,7 +2816,8 @@ function buildAgilityPresetCandidates(
   routeOnly = false,
 ): UnlockCandidate[] {
   const ag = ctx.snapshot.skills[AGILITY_SKILL_ID];
-  if (!ag || ((ctx.snapshot.agilityBuiltObstacleIds?.length ?? 0) === 0 && ag.level < 30)) {
+  if (!ag || agilityCourseHasGap(ctx.snapshot) ||
+      ((ctx.snapshot.agilityBuiltObstacleIds?.length ?? 0) === 0 && ag.level < 30)) {
     return [];
   }
 
@@ -2843,6 +2825,10 @@ function buildAgilityPresetCandidates(
   if (catalogObstacles.length > 0) {
     const obsMasteryById = new Map<string, number>();
     for (const ma of ag.masteryActions) obsMasteryById.set(ma.id, ma.masteryLevel);
+    const unknownPenalty = (obs: typeof catalogObstacles[number]): boolean =>
+      (obsMasteryById.get(obs.id) ?? 0) >= 99 &&
+      obs.modifiers.some((eff) => isAgilityObstaclePenalty(eff.modifierId, eff.value) === undefined);
+    if (catalogObstacles.some((obs) => ctx.snapshot.agilityBuiltObstacleIds.includes(obs.id) && unknownPenalty(obs))) return [];
     const applyObsMods = (
       obs: typeof catalogObstacles[number],
       sign: 1 | -1,
@@ -2867,7 +2853,7 @@ function buildAgilityPresetCandidates(
       const meetsSkillReqs =
         ag.level >= obs.level &&
         (obs.skillReqs ?? []).every((req) => (ctx.snapshot.skills[req.skillId]?.level ?? 0) >= req.level);
-      if (meetsSkillReqs) {
+      if (meetsSkillReqs && !unknownPenalty(obs)) {
         const list = byCat.get(obs.category) ?? [];
         list.push(obs);
         byCat.set(obs.category, list);
@@ -2895,6 +2881,7 @@ function buildAgilityPresetCandidates(
       for (const obs of [...catalogObstacles].sort(
         (a, b) => a.category - b.category || a.level - b.level || a.id.localeCompare(b.id),
       )) {
+        if (obs.category > activeBuiltCourseIds(ctx.snapshot).size || unknownPenalty(obs)) continue;
         const prev = builtByCat.get(obs.category);
         if (prev && prev.id === obs.id) continue;
         const deltaMods = emptySimModifiers();
@@ -3560,7 +3547,8 @@ function buildPotionPrepCandidates(
         skillLevel: herb.level,
         halveMasteryXp: ctx.snapshot.globalModifiers.halveMasteryXp,
       }).actionMasteryXp;
-      const masteryRemActions = act.masteryLevel < 99 ? Math.ceil(xpRemaining(act.masteryXp, 99) / Math.max(1, mxpPerBrew)) : 0;
+      const masteryRemActions = act.masteryLevel < 99 && mxpPerBrew > 0
+        ? awardsToExceed(act.masteryXp, LEVEL_99_XP, mxpPerBrew) : 0;
       const nonOverlapFraction =
         brewsRequired <= masteryRemActions ? 0.05 : Math.max(0.1, (brewsRequired - masteryRemActions) / Math.max(1, brewsRequired));
 
@@ -3689,7 +3677,7 @@ function buildPotionPrepCandidates(
     const totalPotionsAvailable = potionsBanked + cappedBrews;
     const coverage = Math.min(1, (totalPotionsAvailable * chargesPerPotion) / Math.max(1, estTargetActions));
     // Required Herblore Mastery 99 absorbs brew time up to remaining recipe mastery actions (~0 detour).
-    const masteryRemActions = act.masteryLevel < 99 ? Math.ceil(xpRemaining(act.masteryXp, 99) / 120) : 0;
+    const masteryRemActions = act.masteryLevel < 99 ? awardsToExceed(act.masteryXp, LEVEL_99_XP, 120) : 0;
     const nonOverlapFraction =
       brewsRequired <= masteryRemActions ? 0.05 : Math.max(0.1, (brewsRequired - masteryRemActions) / Math.max(1, brewsRequired));
     const stardustOpportunity = spec.stardustCostPerBrew ? brewsRequired * (1 - herbPres) * 0.00005 : 0;
@@ -3976,9 +3964,8 @@ function buildSynergyPrepCandidates(
       }
 
       // Compute clean Summoning mastery overlap using remaining mastery hours for these two tablet actions.
-      const rem1 = a1 && a1.masteryLevel < 99 ? xpRemaining(a1.masteryXp, 99) : 0;
-      const rem2 = a2 && a2.masteryLevel < 99 ? xpRemaining(a2.masteryXp, 99) : 0;
-      const overlapFrac = summMasteryRemHrs > 1 && (rem1 > 0 || rem2 > 0) ? 0.15 : summMasteryRemHrs > 1 ? 0.35 : 0.85;
+      const needsMastery = [a1, a2].some((act) => act && act.masteryLevel < 99 && act.masteryXp <= LEVEL_99_XP);
+      const overlapFrac = summMasteryRemHrs > 1 ? (needsMastery ? 0.15 : 0.35) : 0.85;
       const craftPenaltyHours = rawCraftHrs * overlapFrac + shardOrInputHours;
       const acqHours = Math.max(0.25, lvlGap + markGap + rawCraftHrs + shardOrInputHours);
       const n1 = shortId(syn.familiarAId);
@@ -4176,7 +4163,7 @@ const DYNAMIC_MASTERY_INTERVAL_SKILLS = new Set([
 
 interface StoredCandidateResult {
   cand: UnlockCandidate;
-  rec: UnlockRecommendation & { _targetSkillId?: string };
+  rec: UnlockRecommendation & { roiHoursPerHour: number; _targetSkillId?: string };
 }
 
 export interface UnlockRecommendationResult {
@@ -4205,7 +4192,7 @@ function evaluateSingleUnlockCandidate(
   ctx: UnlockPlannerContext,
   cand: UnlockCandidate,
   uptimeScale: number
-): (UnlockRecommendation & { _targetSkillId?: string }) | null {
+): StoredCandidateResult["rec"] | null {
   const mods = emptySimModifiers();
   cand.applyModifiers(mods);
   const patchedTotal = ctx.evaluatePatched(mods);

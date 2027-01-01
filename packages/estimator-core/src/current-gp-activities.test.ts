@@ -367,20 +367,13 @@ describe("currentGpActivities", () => {
     expect(lockedIds).toEqual(["skill:melvorD:Thieving:melvorF:KNIGHT"]);
   });
 
-  it("keeps viable manual Thieving separate and rejects lethal failure hits", () => {
+  it("excludes unsafe manual Thieving repeats and lethal failure hits", () => {
     const snapshot = thievingSnapshot();
     snapshot.combat.autoEatThresholdPct = 0;
     const methods = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)].filter(
       (method) => method.leadSkillIds.includes("melvorD:Thieving")
     );
-    expect(methods.map((method) => method.id)).toEqual([
-      "skill:melvorD:Thieving:melvorF:KNIGHT:manual",
-      "skill:melvorD:Thieving:melvorF:KNIGHT:leprechaun-monkey:manual",
-      "skill:melvorD:Thieving:melvorF:KNIGHT:leprechaun-devil:manual",
-    ]);
-    expect(methods[0]!.idleSafe).toBe(false);
-    expect(methods[0]!.manualReason).toContain("Auto Eat is not active");
-    expect(methods[0]!.inputs["melvorD:Whale"]).toBeCloseTo(KNIGHT_FOOD_PER_BATCH, 9);
+    expect(methods).toEqual([]);
 
     const noManual = [
       ...currentGpActivities(snapshot, {
@@ -393,6 +386,20 @@ describe("currentGpActivities", () => {
     const lethal = thievingSnapshot();
     lethal.combat.maxHitpoints = 241;
     expect([...currentGpActivities(lethal, DEFAULT_ESTIMATOR_CONFIG)]).toEqual([]);
+  });
+
+  it("uses captured sub-100 HP for Thieving safety", () => {
+    const snapshot = thievingSnapshot();
+    const action = snapshot.skills["melvorD:Thieving"]!.masteryActions[0]!;
+    // Man's 22 HP failure is lethal at 20 HP but below Auto Eat III at 100 HP.
+    action.id = "melvorD:Man";
+    action.name = "Man";
+    snapshot.combat.maxHitpoints = 100;
+    expect([...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .some((method) => method.leadSkillIds.includes("melvorD:Thieving"))).toBe(true);
+    snapshot.combat.maxHitpoints = 20;
+    expect([...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .filter((method) => method.leadSkillIds.includes("melvorD:Thieving"))).toEqual([]);
   });
 
   it("treats fully avoided stuns as no failure damage or food need", () => {
@@ -464,6 +471,7 @@ describe("currentGpActivities", () => {
       herbloreTierMasteryLevels: [1, 20, 50, 90],
       summoningMarkLevels: [1, 6, 16, 31, 46, 61],
     };
+    for (const action of snap.skills["melvorD:Cooking"]!.masteryActions) action.successChancePct = 90;
     const plans = selectCurrentFoodPlans(snap, emptySimModifiers(), DEFAULT_ESTIMATOR_CONFIG);
     expect(plans.primary?.itemId).toBe("melvorD:Shark");
     expect(plans.renewable?.itemId).toBe("melvorD:Shark");
@@ -529,6 +537,28 @@ describe("currentGpActivities", () => {
     expect(noPlan.renewable).toBeUndefined();
   });
 
+  it("rounds 297 HP down to 267 HP per serving at 90% Auto Eat efficiency for Thieving upkeep", () => {
+    const snapshot = thievingSnapshot();
+    snapshot.combat.autoEatEfficiencyPct = 90;
+    const cakeId = "melvorD:Strawberry_Cake_Perfect";
+    snapshot.skills["melvorD:Cooking"]!.masteryActions.push(
+      makeAction({
+        id: "melvorD:Strawberry_Cake",
+        name: "Strawberry Cake",
+        levelReq: 1,
+        perfectProductId: cakeId,
+        healsFor: 27,
+      })
+    );
+    delete snapshot.items["melvorD:Whale"];
+    snapshot.items[cakeId] = { ...makeItem(cakeId, [], 100), bankQty: 100 };
+
+    const plain = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)].find(
+      (method) => method.id === "skill:melvorD:Thieving:melvorF:KNIGHT"
+    );
+    expect(plain?.inputs[cakeId]).toBeCloseTo(KNIGHT_EXPECTED_DAMAGE / 267, 9);
+  });
+
   it("prices Thieving failure HP as food or unresolved demand and applies Auto Eat efficiency", () => {
     const unresolvedSnapshot = thievingSnapshot();
     delete unresolvedSnapshot.skills["melvorD:Cooking"];
@@ -536,9 +566,7 @@ describe("currentGpActivities", () => {
     const unresolved = [...currentGpActivities(unresolvedSnapshot, DEFAULT_ESTIMATOR_CONFIG)].find(
       (method) => method.id === "skill:melvorD:Thieving:melvorF:KNIGHT"
     );
-    expect(unresolved).toBeDefined();
-    expect(unresolved!.inputs["unresolved:foodHp"]).toBeCloseTo(KNIGHT_EXPECTED_DAMAGE, 9);
-    expect(unresolved!.inputs["melvorD:Whale"]).toBeUndefined();
+    expect(unresolved).toBeUndefined();
 
     const efficient = thievingSnapshot();
     efficient.combat.autoEatEfficiencyPct = 60;
@@ -553,9 +581,7 @@ describe("currentGpActivities", () => {
     const manual = [...currentGpActivities(threshold, DEFAULT_ESTIMATOR_CONFIG)].find(
       (method) => method.id === "skill:melvorD:Thieving:melvorF:KNIGHT:manual"
     );
-    expect(manual).toBeDefined();
-    expect(manual!.idleSafe).toBe(false);
-    expect(manual!.manualReason).toContain("241");
+    expect(manual).toBeUndefined();
     const boosted = [...currentGpActivities(
       threshold,
       DEFAULT_ESTIMATOR_CONFIG,
@@ -724,6 +750,17 @@ describe("currentGpActivities", () => {
       ],
     });
     snapshot.items["melvorD:Uncooked_Fish"] = makeItem("melvorD:Uncooked_Fish", [], 10_000);
+    snapshot.skillCatalog = {
+      fishingAreas: [{
+        id: "test:FishArea", name: "Fish Area", isSecret: false,
+        fishChance: 100, junkChance: 0, specialChance: 0,
+        fishIds: ["melvorD:Uncooked_Fish"],
+      }],
+      fishingSpecialWeights: [],
+      miningGemWeights: [],
+      herbloreTierMasteryLevels: [1, 20, 50, 90],
+      summoningMarkLevels: [1, 6, 16, 31, 46, 61],
+    };
     snapshot.unlockedSummoningSynergies = ["melvorF:Octopus|melvorF:Pig"];
     const variant = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)].find((method) =>
       method.id.includes(":pig-octopus")
@@ -798,6 +835,7 @@ describe("currentGpActivities", () => {
     const methods = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)];
     expect(methods.map((method) => method.id)).toEqual([
       "skill:melvorD:Mining:melvorD:Dragonite_Ore:gem-gloves",
+      "skill:melvorD:Mining:melvorD:Dragonite_Ore:mining-gloves",
     ]);
     const variant = methods[0]!;
     const doubling = 1;
@@ -805,15 +843,47 @@ describe("currentGpActivities", () => {
     expect(variant.outputs["melvorD:Topaz"]).toBeCloseTo(0.5 * doubling, 9);
     expect(variant.outputs["melvorD:Sapphire"]).toBeCloseTo(0.175 * doubling, 9);
     expect(variant.outputs["melvorD:Diamond"]).toBeCloseTo(0.05 * doubling, 9);
-    expect(variant.gpCost).toBe(250);
-    expect(variant.inputs).toEqual({});
+    expect(variant.gpCost).toBe(0);
+    expect(variant.inputs).toEqual({ "charge:melvorD:Gem_Gloves": 1 });
+    expect(variant.guaranteedOutputs).toEqual({ "melvorD:Dragonite_Ore": 1 });
     expect(variant.hours).toBeGreaterThan(0);
+
+    // Rock mastery affects ore, not the separate gem roll.
+    mining.masteryActions[0]!.masteryLevel = 99;
+    const masteryVariant = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!;
+    expect(masteryVariant.outputs["melvorD:Dragonite_Ore"]).toBeCloseTo(1.15);
+    expect(masteryVariant.outputs["melvorD:Topaz"]).toBeCloseTo(0.5);
+
+    // A negative modifier can bring the charged normal chance below 100%.
+    snapshot.globalModifiers.miningGemChanceBonusPct = -51;
+    const reduced = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!;
+    expect(reduced.outputs["melvorD:Topaz"]).toBeCloseTo(0.25);
+    mining.doublingPct = 20;
+    const skillDouble = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!;
+    expect(skillDouble.outputs["melvorD:Topaz"]).toBeCloseTo(0.3);
+    snapshot.globalModifiers.miningGemChanceBonusPct = -101;
+    const zero = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!;
+    expect(zero.outputs["melvorD:Topaz"] ?? 0).toBe(0);
+    snapshot.globalModifiers.miningGemChanceBonusPct = 25;
+    const capped = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)][0]!;
+    expect(capped.outputs["melvorD:Topaz"]).toBeCloseTo(0.6);
+    snapshot.globalModifiers.miningGemChanceBonusPct = 0;
+    const miningGloves = [...currentGpActivities(snapshot, DEFAULT_ESTIMATOR_CONFIG)]
+      .find((method) => method.id.endsWith(":mining-gloves"))!;
+    expect(miningGloves.outputs["melvorD:Dragonite_Ore"]).toBeCloseTo(2.7);
+    expect(miningGloves.outputs["melvorD:Topaz"]).toBeCloseTo(0.006);
+    expect(miningGloves.inputs).toEqual({ "charge:melvorD:Mining_Gloves": 1 });
+    expect(miningGloves.guaranteedOutputs).toEqual({ "melvorD:Dragonite_Ore": 2 });
+    expect(miningGloves.inputs["charge:melvorD:Gem_Gloves"]).toBeUndefined();
 
     const affected = [...currentGpActivities(
       snapshot,
       DEFAULT_ESTIMATOR_CONFIG,
       new Set(["melvorD:Mining"])
     )].map((method) => method.id);
-    expect(affected).toEqual(["skill:melvorD:Mining:melvorD:Dragonite_Ore:gem-gloves"]);
+    expect(affected).toEqual([
+      "skill:melvorD:Mining:melvorD:Dragonite_Ore:gem-gloves",
+      "skill:melvorD:Mining:melvorD:Dragonite_Ore:mining-gloves",
+    ]);
   });
 });

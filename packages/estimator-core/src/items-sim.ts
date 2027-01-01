@@ -8,19 +8,23 @@ import {
   evaluateDetailedDungeonClear,
 } from "./combat-sim.ts";
 import type { CombatGrindCredit, ScheduledFight } from "./combat-sim.ts";
-import { agilityCourseRate } from "./agility.ts";
-import { addCredit, evaluateStrongholdClear } from "./pets-sim.ts";
-import { actionDoublingMultiplier, effectiveActionIntervalMs } from "./mastery-sim.ts";
+import { CAVE_FISH_ITEM_ID, estimateCaveFishDiscovery } from "./cave-fish-discovery.ts";
+import { agilityCourseHasGap, agilityCourseRate } from "./agility.ts";
+import { addCredit, evaluateStrongholdClear, remainingPetThreshold, townshipPetHours, townshipPetPurchase } from "./pets-sim.ts";
+import { actionDoublingMultiplier, actionOutputQuantity, effectiveActionIntervalMs, smithingCostsSupported } from "./mastery-sim.ts";
+import { alternativeRecipes, requiresAlternativeCost } from "./snapshot.ts";
+import { miningGemDoublingMultiplier, miningGemDropTable, unchargedMiningGemBonus } from "./current-skill-methods.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
+import type { CurrentMethod, Quantities } from "./current-method-model.ts";
 import { createCurrentMethodsJob, indexCurrentMethods, type CurrentMethods } from "./current-methods.ts";
 import { createGpComparisonJob } from "./current-gp-comparison.ts";
 import {
-  computeCouponCollectorOpens,
-  computeShiftedCouponCollectorOpens,
+  expectedCollectionEvents,
   effectiveDoublingMultiplier,
   fishingAreaAccessible,
   fishingAreaForAction,
   fishingActionChances,
+  miningGemChancePct,
   sumRngHours,
   thievingGpPerSuccess,
 } from "./rates.ts";
@@ -36,24 +40,22 @@ import {
 import { DEFAULT_ESTIMATOR_CONFIG } from "./types.ts";
 import type {
   BaseItemSnapshot,
+  CapeStretch,
   CompletionSnapshot,
   DropSourceSnapshot,
-  RngRangeHours,
+  ExpectedHours,
   TownHallAdvice,
 } from "./types.ts";
 
 export interface GpEconomySummary {
   bestMethodName: string;
   bestMethodSetup: string[];
-  townHallAdvice?: TownHallAdvice;
+  townHallAdvice: TownHallAdvice;
   activeGpPerHour: number;
-  townshipPassiveGpPerHour: number;
+  townshipPassiveGpPerHour?: number;
   totalGpNeeded: number;
   netGpToFarm: number;
   activeGpFarmHours: number;
-  /** Run length the Town Hall decision assumed. */
-  estimatedActiveRunHours: number;
-  townHallBreakEvenHours?: number;
 }
 
 export interface ScEconomySummary {
@@ -63,8 +65,530 @@ export interface ScEconomySummary {
   activeScFarmHours: number;
 }
 
+export interface CollectionRandomCredits {
+  dungeons: Set<string>;
+  monsters: Set<string>;
+  strongholds: Set<string>;
+  slayerAreas: Set<string>;
+}
+
+export interface CollectionProgress {
+  remainingStock?: Quantities;
+  remainingGp?: number;
+  discovered?: Set<string>;
+  /** Whole encounters scheduled after the save; dungeon wave kills are included. */
+  monsterKills?: Quantities;
+  dungeonClears?: Quantities;
+  skillsHours?: number;
+  skillsWallHours?: number;
+  masteryHours?: number;
+}
+
+export interface CollectionCategory {
+  hours?: number;
+  wallHours?: number;
+  blocker?: string;
+  next?: CapeStretch;
+}
+
+export interface CollectionProjection {
+  items: CollectionCategory;
+  monsters: CollectionCategory;
+  /** Purchase IDs are provided only for a complete, jointly funded collection route. */
+  pets: CollectionCategory & { purchasedPetIds?: string[] };
+  /** Cross-category timing cannot be derived from separate averages. */
+  overlapBlocker?: string;
+}
+
+/**
+ * Price a conservative, ordered joint route. Only assured outputs enter stock;
+ * uncertain openings remain an action or a blocker, never fractional inventory.
+ * Counts in `progress` are additional to the saved counters.
+ */
+export function projectCollection(
+  snapshot: CompletionSnapshot,
+  methods: CurrentMethods,
+  progress: CollectionProgress,
+  needed: { items: number; monsters: number; pets: number },
+): CollectionProjection {
+  const result: CollectionProjection = {
+    items: { hours: 0 }, monsters: { hours: 0 }, pets: { hours: 0 },
+  };
+  const missingItems = Object.values(snapshot.items).filter((item) => !item.discovered);
+  const missingMonsters = Object.values(snapshot.monsters).filter((monster) => monster.killCount === 0);
+  const missingPets = Object.values(snapshot.pets).filter((pet) => !pet.unlocked);
+  if (missingItems.length !== needed.items) {
+    result.items = { blocker: "The item log does not identify every missing Base Game item." };
+  }
+  if (missingMonsters.length !== needed.monsters) {
+    result.monsters = { blocker: "The monster log does not identify every missing Base Game monster." };
+  }
+  if (missingPets.length !== needed.pets) {
+    result.pets = { blocker: "The pet log does not identify every missing Base Game pet." };
+  }
+  const stock = { ...progress.remainingStock };
+  let gp = progress.remainingGp;
+  const found = new Set(progress.discovered);
+  const kills = { ...progress.monsterKills };
+  const clears = { ...progress.dungeonClears };
+  const locked = new Set(snapshot.lockedItemIds ?? []);
+  let first: { category: "items" | "monsters" | "pets"; stretch: CapeStretch; dungeonId?: string } | undefined;
+  const wholeCounts = [...Object.values(kills), ...Object.values(clears)]
+    .every((value) => Number.isSafeInteger(value) && value >= 0);
+  if (!wholeCounts) {
+    const blocker = "Previously scheduled encounter counts are not whole, guaranteed events.";
+    return { items: { blocker }, monsters: { blocker }, pets: { blocker } };
+  }
+
+  const note = (category: "items" | "monsters" | "pets", blocker: string) => {
+    result[category].blocker ??= blocker;
+    delete result[category].hours;
+  };
+  const addTime = (category: "items" | "monsters" | "pets", hours: number) => {
+    if (result[category].hours !== undefined) result[category].hours! += hours;
+  };
+  const gearAvailable = (method: CurrentMethod) => {
+    if (!method.requiredEquipmentIds) {
+      // Older methods have no structured gear list; never retain a preset after
+      // losing any piece of equipment it might have used.
+      return !Object.values(snapshot.items).some((item) =>
+        item.bankQty > 0 && !item.equipped && !item.inactiveSetOnly &&
+        (!Number.isSafeInteger(stock[item.id]) || (stock[item.id] ?? 0) < item.bankQty));
+    }
+    return method.requiredEquipmentIds.every((id) => {
+      const item = snapshot.items[id];
+      return Boolean(item && (item.equipped || item.inactiveSetOnly ||
+        (Number.isSafeInteger(stock[id]) && (stock[id] ?? 0) >= 1)));
+    });
+  };
+  const fundedCombat = (method: CurrentMethod) =>
+    method.idleSafe && !method.progressionBlocker && method.lane === "active" &&
+    Number.isFinite(method.hours) && method.hours > 0 && method.gpCost === 0 &&
+    !Object.keys(method.inputs).length && !Object.keys(method.firstBatchInputs ?? {}).length &&
+    !Object.keys(method.chargeItems ?? {}).length && gearAvailable(method);
+  const freeCombat = (kind: "monster" | "dungeon", id: string) =>
+    methods.candidates.filter((method) =>
+      method.sourceKind === kind && method.sourceId === id && fundedCombat(method))
+      .sort((a, b) => a.hours - b.hours)[0];
+
+  // The completion catalog omits non-completion rewards such as story books.
+  const documentedRewards: Record<string, { items: string[]; first?: string }> = {
+    "melvorD:Chicken_Coop": { items: ["melvorD:Egg_Chest"] },
+    "melvorF:Dragons_Den": { items: ["melvorF:Elder_Chest"] },
+    "melvorD:Volcanic_Cave": { items: ["melvorD:Elite_Chest", "melvorD:Fire_Cape"], first: "melvorD:Futures_Prophecy" },
+    "melvorF:Infernal_Stronghold": { items: ["melvorF:Infernal_Core", "melvorF:Infernal_Cape"] },
+  };
+  const occupied = new Set(Object.values(snapshot.items).filter((item) => item.bankQty > 0).map((item) => item.id));
+  let slots = snapshot.bankFreeSlotsLowerBound;
+  let bankKnown = Number.isSafeInteger(slots) && slots! >= 0 &&
+    (progress.skillsHours ?? 0) === 0 && (progress.skillsWallHours ?? 0) === 0 &&
+    (progress.masteryHours ?? 0) === 0 &&
+    (progress.remainingGp === undefined || progress.remainingGp === snapshot.gp) &&
+    !Object.values(kills).some((count) => count > 0) && !Object.values(clears).some((count) => count > 0) &&
+    ![...found].some((id) => !snapshot.items[id]?.discovered) &&
+    (!progress.remainingStock || (Object.values(snapshot.items).every((item) =>
+      (progress.remainingStock![item.id] ?? 0) === item.bankQty) &&
+      Object.entries(progress.remainingStock).every(([id, quantity]) =>
+        quantity === 0 || snapshot.items[id] !== undefined || id === "melvorD:SlayerCoins" || id.startsWith("charge:"))));
+  const reserveDungeon = (method: CurrentMethod): string[] | undefined => {
+    const dungeon = method.sourceId && snapshot.dungeons[method.sourceId];
+    const rules = method.sourceId && documentedRewards[method.sourceId];
+    const ring = "melvorAoD:Ring_of_Deception";
+    if (!bankKnown || !dungeon || !rules || !fixedRoster(dungeon.id) ||
+        !method.requiredEquipmentIds || method.requiredEquipmentIds.includes(ring) ||
+        !snapshot.isSupportedMode || (snapshot.hasExpansionsActive &&
+          (!snapshot.expansion || snapshot.expansion.acquiredItemIds.includes(ring))) ||
+        dungeon.oneTimeRewardId !== rules.first || dungeon.rewardChestId !== rules.items[0]) return;
+    const recurring = rules.items.filter((id) => snapshot.items[id]?.sources.some((source) =>
+      source.kind === "dungeon" && source.sourceId === dungeon.id &&
+      source.sourceName === `Dungeon: ${dungeon.name}` && source.probability === 1 && source.quantity === 1));
+    if (recurring.length !== rules.items.length) return;
+    const nextOccupied = new Set(occupied);
+    // A preset can equip the last banked copy; its old gear may use the slot.
+    for (const id of method.requiredEquipmentIds) nextOccupied.delete(id);
+    const possible = new Set([...recurring, ...Object.keys(method.guaranteedOutputs ?? {}),
+      "melvorD:Gold_Topaz_Ring", "melvorD:Signet_Ring_Half_B"]);
+    if (dungeon.completions + (clears[dungeon.id] ?? 0) === 0 && rules.first) possible.add(rules.first);
+    const needed = [...possible].filter((id) => !nextOccupied.has(id));
+    if (needed.length > slots!) return;
+    slots! -= needed.length;
+    for (const id of possible) nextOccupied.add(id);
+    occupied.clear();
+    for (const id of nextOccupied) occupied.add(id);
+    return recurring;
+  };
+
+  const record = (category: "items" | "monsters" | "pets", method: CurrentMethod, batches: number, stop: string,
+    requireBankProof = false): boolean => {
+    if (!(Number.isSafeInteger(batches) && batches > 0)) return false;
+    const rewards = method.sourceKind === "dungeon" ? reserveDungeon(method) : undefined;
+    if (requireBankProof && !rewards) return false;
+    if (!rewards) bankKnown = false;
+    addTime(category, method.hours * batches);
+    first ??= { category, dungeonId: method.sourceKind === "dungeon" ? method.sourceId : undefined, stretch: {
+      action: method.name, quantity: batches, setup: method.setup, inputs: [],
+      upfrontGp: 0, stop,
+    } };
+    if (method.sourceKind === "monster" && method.sourceId) {
+      kills[method.sourceId] = (kills[method.sourceId] ?? 0) + batches;
+    } else if (method.sourceKind === "dungeon" && method.sourceId) {
+      clears[method.sourceId] = (clears[method.sourceId] ?? 0) + batches;
+      for (const id of snapshot.dungeons[method.sourceId]?.monsterIds ?? []) {
+        kills[id] = (kills[id] ?? 0) + batches;
+      }
+    }
+    for (const [id, quantity] of Object.entries(method.guaranteedOutputs ?? {})) {
+      if (!Number.isSafeInteger(quantity) || quantity < 1) continue;
+      stock[id] = (stock[id] ?? 0) + quantity * batches;
+      found.add(id);
+    }
+    for (const id of rewards ?? []) {
+      if (method.guaranteedOutputs?.[id]) continue;
+      stock[id] = (stock[id] ?? 0) + batches;
+      found.add(id);
+    }
+    return true;
+  };
+
+  const fixedRoster = (id: string) => {
+    const dungeon = snapshot.dungeons[id];
+    return Boolean(dungeon?.monsterIds.length &&
+      !["melvorF:Into_the_Mist", "melvorF:Impending_Darkness",
+        "melvorTotH:Lair_of_the_Spider_Queen"].includes(id) &&
+      dungeon.monsterIds.every((monsterId) => snapshot.monsters[monsterId]));
+  };
+
+  // Fixed dungeon pets first: their full clear also advances each wave's log.
+  if (!result.pets.blocker) for (const pet of missingPets.filter((entry) => entry.sourceKind === "dungeon")) {
+    const remaining = remainingPetThreshold(snapshot, pet, kills, clears);
+    if (remaining === undefined) {
+      note("pets", `${pet.name}: dungeon roll or shared encounter distribution is unresolved.`);
+      continue;
+    }
+    if (!remaining) continue;
+    const method = freeCombat("dungeon", pet.sourceId!);
+    if (!method || !fixedRoster(pet.sourceId!)) {
+      note("pets", `${pet.name}: eligible, funded idle-safe dungeon clears are not verified.`);
+      continue;
+    }
+    record("pets", method, remaining, `Stop when ${pet.name} unlocks.`);
+  }
+
+  // Reuse the same full clear for its documented rewards and all wave kills.
+  if (!result.items.blocker) for (const item of missingItems) {
+    if (found.has(item.id)) continue;
+    for (const source of item.sources) {
+      if (source.kind !== "dungeon" || !documentedRewards[source.sourceId]?.items.includes(item.id)) continue;
+      const clear = freeCombat("dungeon", source.sourceId);
+      if (clear && record("items", clear, 1, `Complete ${snapshot.dungeons[source.sourceId]?.name ?? clear.name} once for its recurring rewards.`, true)) break;
+    }
+  }
+
+  // An explicitly guaranteed combat output may discharge an item and its
+  // encounter at the same time. Expected output rates are intentionally ignored.
+  if (!result.items.blocker) for (const item of missingItems) {
+    if (found.has(item.id)) continue;
+    const open = methods.producing(item.id).find((candidate) =>
+      candidate.sourceKind === "chest" && candidate.sourceId !== undefined &&
+      snapshot.lockedItemIds !== undefined && !locked.has(candidate.sourceId) &&
+      Number.isSafeInteger(candidate.guaranteedOutputs?.[item.id]) &&
+      (candidate.guaranteedOutputs?.[item.id] ?? 0) >= 1 &&
+      (candidate.inputs[candidate.sourceId] ?? 0) === 1 &&
+      candidate.gpCost === 0 && candidate.hours === 0 && candidate.idleSafe &&
+      !candidate.progressionBlocker && !Object.keys(candidate.firstBatchInputs ?? {}).length &&
+      Object.keys(candidate.inputs).length === 1);
+    const container = open?.sourceId;
+    const hasContainer = container !== undefined &&
+      Number.isSafeInteger(stock[container]) && (stock[container] ?? 0) >= 1;
+    if (hasContainer) continue;
+    const needsContainer = container !== undefined &&
+      Number.isSafeInteger(stock[container] ?? 0) && (stock[container] ?? 0) < 1;
+    const method = methods.candidates.filter((candidate) =>
+      (candidate.sourceKind === "monster" || candidate.sourceKind === "dungeon") &&
+      candidate.sourceId &&
+      ((Number.isSafeInteger(candidate.guaranteedOutputs?.[item.id]) &&
+        (candidate.guaranteedOutputs?.[item.id] ?? 0) >= 1) ||
+        (needsContainer && Number.isSafeInteger(candidate.guaranteedOutputs?.[container!]) &&
+          (candidate.guaranteedOutputs?.[container!] ?? 0) >= 1)) &&
+      (candidate.sourceKind !== "dungeon" || fixedRoster(candidate.sourceId)) && fundedCombat(candidate))
+      .sort((a, b) => a.hours - b.hours)[0];
+    if (!method) continue;
+    record("items", method, 1, needsContainer && !(method.guaranteedOutputs?.[item.id]! >= 1)
+      ? `Stop after acquiring ${snapshot.items[container!]?.name ?? container}; then open it.`
+      : `Stop once ${item.name} is discovered.`);
+  }
+
+  // A later dungeon-only entry may already require this monster. Do not buy
+  // its faster solo fight before accounting for the full clears on the route.
+  const optionalSolo = new Map<string, CurrentMethod>();
+  // A log entry with one eligible encounter requires that encounter; schedule
+  // it first because its clear may also cover other missing monsters.
+  const encounterCounts = new Map(missingMonsters.map((monster) => [monster.id,
+    Number(Boolean(freeCombat("monster", monster.id))) +
+    Object.values(snapshot.dungeons).filter((dungeon) =>
+      dungeon.monsterIds.includes(monster.id) && fixedRoster(dungeon.id) && freeCombat("dungeon", dungeon.id)).length,
+  ]));
+  const orderedMonsters = [...missingMonsters].sort((a, b) =>
+    Number(encounterCounts.get(b.id) === 1) - Number(encounterCounts.get(a.id) === 1));
+  if (!result.monsters.blocker) for (const monster of orderedMonsters) {
+    if ((kills[monster.id] ?? 0) >= 1) continue;
+    // Dungeon-only monsters still have a guaranteed log encounter. A complete
+    // fixed-roster clear also credits the other waves and deterministic pets.
+    const dungeonMethods = Object.values(snapshot.dungeons).flatMap((dungeon) => {
+      if (!dungeon.monsterIds.includes(monster.id) || !fixedRoster(dungeon.id)) return [];
+      const candidate = freeCombat("dungeon", dungeon.id);
+      return candidate ? [candidate] : [];
+    });
+    const method = [freeCombat("monster", monster.id), ...dungeonMethods]
+      .filter((candidate): candidate is CurrentMethod => candidate !== undefined)
+      .sort((a, b) => a.hours - b.hours)[0];
+    if (!method) {
+      note("monsters", `${monster.name}: eligible, funded idle-safe encounter is not verified.`);
+      continue;
+    }
+    if (method.sourceKind === "monster" && dungeonMethods.length) {
+      optionalSolo.set(monster.id, method);
+      continue;
+    }
+    record("monsters", method, 1, method.sourceKind === "dungeon"
+      ? `Complete ${snapshot.dungeons[method.sourceId!]?.name ?? method.name} once for its monster log entries.`
+      : `Stop after the first ${monster.name} kill.`);
+  }
+
+  for (const [id, method] of optionalSolo) {
+    if (!(kills[id]! >= 1)) record("monsters", method, 1, `Stop after the first ${snapshot.monsters[id]!.name} kill.`);
+  }
+
+  if (!result.pets.blocker) for (const pet of missingPets.filter((entry) =>
+    entry.sourceKind !== "dungeon" && entry.sourceKind !== "townshipShop" && entry.sourceKind !== "townshipTick")) {
+    const remaining = remainingPetThreshold(snapshot, pet, kills, clears);
+    if (remaining === undefined) {
+      note("pets", `${pet.name}: eligible rolls, threshold or shared encounter distribution is unresolved.`);
+      continue;
+    }
+    if (!remaining) continue;
+    const method = freeCombat("monster", pet.sourceId!);
+    if (!method) {
+      note("pets", `${pet.name}: eligible, funded idle-safe monster kills are not verified.`);
+      continue;
+    }
+    record("pets", method, remaining, `Stop when ${pet.name} unlocks.`);
+  }
+
+  if (!result.items.blocker) {
+    // Retry after every purchase so guaranteed outputs may fund another one.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const item of missingItems) {
+        if (found.has(item.id)) continue;
+        const purchase = methods.producing(item.id).find((method) =>
+          (method.sourceKind === "shop" || method.sourceKind === "upgrade" ||
+            (method.sourceKind === "chest" && method.sourceId !== undefined &&
+              snapshot.lockedItemIds !== undefined && !locked.has(method.sourceId) &&
+              (method.inputs[method.sourceId] ?? 0) >= 1)) &&
+          method.hours === 0 && !method.progressionBlocker && method.idleSafe &&
+          Number.isSafeInteger(method.guaranteedOutputs?.[item.id]) &&
+          (method.guaranteedOutputs?.[item.id] ?? 0) >= 1 &&
+          Number.isSafeInteger(method.gpCost) && method.gpCost >= 0 &&
+          gp !== undefined && Number.isSafeInteger(gp) && gp >= method.gpCost &&
+          !Object.keys(method.firstBatchInputs ?? {}).length &&
+          Object.entries(method.inputs).every(([id, qty]) =>
+            Number.isSafeInteger(qty) && qty >= 0 &&
+            Number.isSafeInteger(stock[id] ?? 0) && (stock[id] ?? 0) >= qty));
+        if (!purchase) continue;
+        bankKnown = false;
+        gp! -= purchase.gpCost;
+        const inputs: string[] = [];
+        for (const [id, quantity] of Object.entries(purchase.inputs)) {
+          stock[id] = (stock[id] ?? 0) - quantity;
+          inputs.push(`${quantity} × ${snapshot.items[id]?.name ?? id}`);
+        }
+        for (const [id, quantity] of Object.entries(purchase.guaranteedOutputs ?? {})) {
+          if (!Number.isSafeInteger(quantity) || quantity < 1) continue;
+          stock[id] = (stock[id] ?? 0) + quantity;
+          found.add(id);
+        }
+        first ??= { category: "items", stretch: {
+          action: purchase.name, quantity: 1, setup: purchase.setup, inputs,
+          upfrontGp: purchase.gpCost, stop: `Stop once ${item.name} is discovered.`,
+        } };
+        changed = true;
+      }
+    }
+    // The catalog distinguishes recurring dungeon rewards from event and
+    // first-clear grants. Without bank capacity these can guide setup, but
+    // cannot enter stock, fund another step or settle the item timer.
+    const ring = "melvorAoD:Ring_of_Deception";
+    if (snapshot.isSupportedMode && (!snapshot.hasExpansionsActive ||
+        snapshot.expansion && !snapshot.expansion.acquiredItemIds.includes(ring))) {
+      const rewards = new Map<string, string[]>();
+      for (const item of missingItems) {
+        if (found.has(item.id)) continue;
+        for (const source of item.sources) {
+          if (source.kind !== "dungeon" || source.probability !== 1 || source.quantity !== 1) continue;
+          const dungeon = snapshot.dungeons[source.sourceId];
+          if (!dungeon || dungeon.oneTimeRewardId === item.id || source.sourceName !== `Dungeon: ${dungeon.name}` ||
+              !fixedRoster(dungeon.id)) continue;
+          const names = rewards.get(dungeon.id);
+          if (names) names.push(item.name);
+          else rewards.set(dungeon.id, [item.name]);
+        }
+      }
+      for (const [id, names] of rewards) {
+        const clear = freeCombat("dungeon", id);
+        if (!clear || clear.requiredEquipmentIds?.includes(ring)) continue;
+        const items = names.join(", ");
+        note("items", `${snapshot.dungeons[id]!.name} awards ${items} together if combat drops are not suppressed, but free bank space is not verified.`);
+        first ??= { category: "items", dungeonId: id, stretch: {
+          action: clear.name, quantity: 1, setup: clear.setup, inputs: [], upfrontGp: 0,
+          stop: `Stop after one clear and check the item log for ${items}.`,
+        } };
+        if (first.dungeonId === id) {
+          first.stretch.setup = [...first.stretch.setup,
+            "Confirm combat drops are not suppressed.",
+            `Leave free bank slots for all dungeon rewards, including ${items}.`];
+          break;
+        }
+      }
+    }
+    for (const item of missingItems) {
+      if (found.has(item.id)) continue;
+      if (item.id === CAVE_FISH_ITEM_ID) {
+        const discovery = estimateCaveFishDiscovery(snapshot, { availableStock: stock });
+        const best = discovery?.routes[0];
+        if (best) {
+          const requiredSlots = best.id === "net" ? 2 : 1;
+          const xpFree = best.id === "net"
+            ? (snapshot.skills["melvorD:Fishing"]?.level ?? 1) >= 99
+            : (snapshot.skills["melvorD:Thieving"]?.level ?? 1) >= 99 &&
+              (!(best.fallbackProbability && best.fallbackProbability > 0) ||
+                (snapshot.skills["melvorD:Fishing"]?.level ?? 1) >= 99);
+          const bankFoodOk = best.foodSource !== "bank" || !best.foodItemId || !best.budgetedFoodQty ||
+            (Number.isSafeInteger(stock[best.foodItemId]) && (stock[best.foodItemId] ?? 0) >= best.budgetedFoodQty);
+          if (slots !== undefined && slots < requiredSlots) {
+            note("items", `${item.name}: requires ${requiredSlots} verified free bank slot${requiredSlots === 1 ? "" : "s"} before starting ${best.label}.`);
+            continue;
+          }
+          if (!xpFree && (progress.skillsHours ?? 0) > 0) {
+            note("items", `${item.name}: ${best.label} earns XP overlapping remaining skill training; joint ordering is unresolved.`);
+            continue;
+          }
+          if (!bankKnown) {
+            note("items", `${item.name}: requires ${requiredSlots} verified free bank slot${requiredSlots === 1 ? "" : "s"} before starting ${best.label}.`);
+            continue;
+          }
+          if (!bankFoodOk) {
+            note("items", `${item.name}: remaining bank stock cannot fund ${best.budgetedFoodQty} × ${best.foodItemName ?? best.foodItemId} for ${best.label}.`);
+            continue;
+          }
+          if (best.foodSource === "bank" && best.foodItemId && best.budgetedFoodQty) {
+            stock[best.foodItemId] = (stock[best.foodItemId] ?? 0) - best.budgetedFoodQty;
+          }
+          if (!occupied.has(CAVE_FISH_ITEM_ID)) {
+            occupied.add(CAVE_FISH_ITEM_ID);
+            slots! -= 1;
+          }
+          if (best.id === "net") bankKnown = false;
+          addTime("items", best.expectedSeconds / 3600);
+          found.add(CAVE_FISH_ITEM_ID);
+          first ??= {
+            category: "items",
+            stretch: {
+              action: best.label,
+              quantity: best.attemptCap ?? 1,
+              setup: best.conditions,
+              inputs: best.budgetedFoodQty && best.foodItemId
+                ? [`${best.budgetedFoodQty} × ${best.foodItemName ?? best.foodItemId}`]
+                : [],
+              upfrontGp: 0,
+              stop: best.attemptCap !== undefined
+                ? `Stop once ${item.name} is discovered, or switch to Fishing after ${best.attemptCap} pickpockets.`
+                : `Stop once ${item.name} is discovered.`,
+            },
+          };
+          continue;
+        }
+        if (discovery?.blockers.length) {
+          note("items", `${item.name}: ${discovery.blockers.join(" ")}`);
+          continue;
+        }
+      }
+      const chest = item.sources.find((source) => source.kind === "chest" &&
+        Number.isSafeInteger(stock[source.sourceId]) && (stock[source.sourceId] ?? 0) > 0);
+      if (chest) {
+        const chestName = snapshot.items[chest.sourceId]?.name ?? chest.sourceId;
+        const isLocked = locked.has(chest.sourceId);
+        const unknownLock = snapshot.lockedItemIds === undefined;
+        first ??= { category: "items", stretch: {
+          action: isLocked ? `Unlock and inspect ${chestName}` :
+            unknownLock ? `Check lock and inspect ${chestName}` : `Inspect ${chestName} for opening`,
+          quantity: 1, setup: ["Confirm opening requirements and bank space."],
+          inputs: [`1 × ${chestName}`], upfrontGp: 0,
+          stop: `Open only if eligible; check whether ${item.name} is discovered.`,
+        } };
+        note("items", `${item.name}: ${chestName} is available, but its opening eligibility or joint outcomes are not established.`);
+      } else {
+        note("items", `${item.name}: no funded, guaranteed acquisition after training; shared rolls may be unresolved.`);
+      }
+    }
+  }
+  const tickPets = missingPets.filter((pet) => pet.sourceKind === "townshipTick");
+  if (tickPets.length) {
+    const pet = tickPets[0]!;
+    const hours = tickPets.length === 1 && pet.id === "melvorF:B" ? townshipPetHours(snapshot) : undefined;
+    if (hours === undefined) {
+      note("pets", `${pet.name}: an active Township timer and verified per-tick chance are required.`);
+    } else if ((result.pets.hours ?? 0) > 0) {
+      note("pets", `${pet.name}: joint timing with other pet work is unresolved.`);
+    } else if (!result.pets.blocker) {
+      result.pets.wallHours = hours;
+      const firstTick = snapshot.townshipSavedClock!.ticksLeft / 72_000;
+      if ((progress.skillsHours ?? 0) > 0 || (progress.masteryHours ?? 0) > 0 ||
+          (progress.skillsWallHours ?? 0) > firstTick ||
+          Object.values(progress.monsterKills ?? {}).some((count) => count > 0) ||
+          Object.values(progress.dungeonClears ?? {}).some((count) => count > 0) ||
+          (result.items.hours ?? 0) > 0 || (result.monsters.hours ?? 0) > 0) {
+        result.overlapBlocker = `${pet.name}: joint timing with other collection or training work is unresolved.`;
+      }
+      first ??= { category: "pets", stretch: {
+        action: "Wait for Township updates", quantity: 1, setup: [], inputs: [], upfrontGp: 0,
+        stop: `Stop once ${pet.name} is unlocked.`,
+      } };
+    }
+  }
+
+  const purchasedPetIds: string[] = [];
+  for (const pet of missingPets.filter((entry) => entry.sourceKind === "townshipShop")) {
+    const purchase = townshipPetPurchase(snapshot, pet);
+    if (!purchase) {
+      note("pets", `${pet.name}: Township Shop purchase requirements or price are not verified.`);
+      continue;
+    }
+    if (!Number.isSafeInteger(gp) || gp! < purchase.gpCost) {
+      note("pets", `${pet.name}: ${purchase.gpCost.toLocaleString("en-US")} GP is not available after other collection purchases.`);
+      continue;
+    }
+    gp! -= purchase.gpCost;
+    purchasedPetIds.push(pet.id);
+    first ??= { category: "pets", stretch: {
+      action: `Buy ${purchase.name}`, quantity: 1, setup: ["Use the Township Shop."], inputs: [],
+      upfrontGp: purchase.gpCost, stop: `Stop once ${pet.name} is unlocked.`,
+    } };
+  }
+  if (purchasedPetIds.length && !result.items.blocker && !result.monsters.blocker && !result.pets.blocker &&
+      !result.overlapBlocker) {
+    result.pets.purchasedPetIds = purchasedPetIds;
+  }
+  if (first) result[first.category].next = first.stretch;
+  return result;
+}
+
 export interface ItemsAndEconomyResult {
-  itemsRng: RngRangeHours;
+  itemsRng: ExpectedHours;
+  /** The numerical credits are partial whenever evidence blockers are present. */
+  blockers: string[];
+  randomCredits: CollectionRandomCredits;
   gpEconomy: GpEconomySummary;
   scEconomy: ScEconomySummary;
   grindCredit: CombatGrindCredit;
@@ -132,17 +656,46 @@ function effectiveRemainingActions(
   return (remainingHours * 3_600_000) / Math.max(250, intMs);
 }
 
-/**
- * Evaluates canonical Base Game GP/hr methods using save-specific levels and modifiers:
- * Township Town Halls (passive) plus best unlocked active method
- * (Thieving NPCs, Dragon Javelins, Pig/Octopus Fishing, Mining + Gem Gloves, Agility).
- */
+function townHallAdvice(snapshot: CompletionSnapshot): TownHallAdvice {
+  const maxHalls = snapshot.townshipCatalog?.townHallMaxUpgrades ?? 8;
+  const builtHalls = snapshot.townHallCount;
+  if (builtHalls !== undefined && builtHalls >= maxHalls) return { status: "complete", builtHalls, maxHalls };
+
+  // Even milestone estimates must use the actual save for construction requirements.
+  const township = snapshot.skills["melvorD:Township"];
+  const population = snapshot.townshipPopulation;
+  if (township && !township.unlocked) {
+    return { status: "locked", builtHalls, maxHalls, reason: "Township is locked." };
+  }
+  const locks = [
+    ...(township && township.level < 80 ? [`Township level ${township.level} is below 80`] : []),
+    ...(population !== undefined && population < 40_000 ? [`Population ${population} is below 40,000`] : []),
+  ];
+  if (locks.length) {
+    return { status: "locked", builtHalls, maxHalls, reason: `${locks.join("; ")}.` };
+  }
+  const missing = [
+    ...(builtHalls === undefined ? ["Town Hall count"] : []),
+    ...(!township ? ["Township level"] : []),
+    ...(population === undefined ? ["town population"] : []),
+  ];
+  if (missing.length) {
+    return { status: "unknown", builtHalls, maxHalls, reason: `The saved ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} unavailable.` };
+  }
+  return {
+    status: "unknown", builtHalls, maxHalls,
+    reason: builtHalls !== undefined && builtHalls > 0 && snapshot.townshipGpPerHour === undefined
+      ? "Current tax income is unavailable. Future population, repair costs and the timing of tax refreshes are unverified."
+      : "Payback depends on future population, repair costs and the timing of tax refreshes. These are unverified.",
+  };
+}
+
+/** Evaluates active GP methods and reports the current Township rate separately. */
 export function estimateDynamicGpEconomy(params: {
   snapshot: CompletionSnapshot;
   mods: SimModifiers;
   totalGpNeeded?: number;
   passiveGpEarned?: number;
-  estimatedActiveRunHours?: number;
   progressionMode?: "owned" | "milestone";
   methods?: CurrentMethods;
 }): GpEconomySummary {
@@ -151,7 +704,6 @@ export function estimateDynamicGpEconomy(params: {
     mods,
     totalGpNeeded = Math.max(0, 200_000_000 - snapshot.gp),
     passiveGpEarned = 0,
-    estimatedActiveRunHours = 200,
     progressionMode = "owned",
   } = params;
   if (progressionMode === "owned") {
@@ -170,13 +722,10 @@ export function estimateDynamicGpEconomy(params: {
     gpJob.stepBatch(Infinity);
     const { active } = gpJob.finalize();
     const activeGpPerHour = active?.pick.gpPerHour ?? 0;
-    const townshipPassiveGpPerHour = Math.max(0, snapshot.townshipGpPerHour ?? 0);
-    const projectedPassiveTotal =
-      townshipPassiveGpPerHour * Math.max(0, estimatedActiveRunHours) * 0.65;
-    const netGpToFarm = Math.max(
-      0,
-      totalGpNeeded - Math.max(0, passiveGpEarned) - projectedPassiveTotal
-    );
+    const townshipPassiveGpPerHour = snapshot.townshipGpPerHour === undefined
+      ? undefined : Math.max(0, snapshot.townshipGpPerHour);
+    // A present tick rate does not establish future population, repair, or tick timing.
+    const netGpToFarm = Math.max(0, totalGpNeeded - Math.max(0, passiveGpEarned));
     return {
       bestMethodName: active?.pick.name ?? "",
       bestMethodSetup: active?.pick.setup ?? [],
@@ -185,7 +734,7 @@ export function estimateDynamicGpEconomy(params: {
       totalGpNeeded,
       netGpToFarm,
       activeGpFarmHours: netGpToFarm === 0 ? 0 : netGpToFarm / activeGpPerHour,
-      estimatedActiveRunHours,
+      townHallAdvice: townHallAdvice(snapshot),
     };
   }
 
@@ -217,14 +766,20 @@ export function estimateDynamicGpEconomy(params: {
   let bestMethodSetup: string[] = [GEM_GLOVES_SETUP];
   let bestRate = 0;
   const mngSkill = snapshot.skills["melvorD:Mining"];
-  if (mngSkill && mngSkill.masteryActions.length > 0) {
+  if (snapshot.gp >= 500_000 && mngSkill && mngSkill.masteryActions.length > 0) {
     const mngLvl = skLvl("melvorD:Mining");
     for (const act of mngSkill.masteryActions) {
       if (act.levelReq > mngLvl || act.giveGems === false) continue;
       const mngDbl = actionDoublingMultiplier(mngSkill, act, mods, 99);
       const intHr = actionHr(mngSkill, act);
       const oreSellGp = act.productId ? (snapshot.items[act.productId]?.sellsForGp ?? 0) : 0;
-      const rate = (oreSellGp * Math.max(1, act.productQty) * mngDbl + Math.max(0, avgGemGp * mngDbl - GEM_GLOVES_GP_PER_CHARGE)) / Math.max(1e-6, intHr);
+      const gemDbl = miningGemDoublingMultiplier(mngSkill, mods);
+      const baseBonus = unchargedMiningGemBonus(snapshot);
+      const gemChance = baseBonus === undefined ? 1 : miningGemChancePct(
+        baseBonus + 100 + mods.miningGemChanceBonusPct,
+        snapshot.globalModifiers.offItemChancePct + mods.offItemChancePct,
+      ) / 100;
+      const rate = (oreSellGp * Math.max(1, act.productQty) * mngDbl + avgGemGp * gemChance * gemDbl - GEM_GLOVES_GP_PER_CHARGE) / Math.max(1e-6, intHr);
       if (rate > bestRate) {
         bestRate = rate;
         bestMethodName = `Mining (${act.name} + Gem Gloves)`;
@@ -369,6 +924,8 @@ export function estimateDynamicGpEconomy(params: {
       barAct &&
       oreAct &&
       logAct &&
+      smithingCostsSupported(barAct, mods, snapshot) &&
+      smithingCostsSupported(headAct, mods, snapshot) &&
       skLvl("melvorD:Fletching") >= javAct.levelReq &&
       skLvl("melvorD:Smithing") >= Math.max(headAct.levelReq, barAct.levelReq) &&
       skLvl("melvorD:Mining") >= oreAct.levelReq &&
@@ -383,7 +940,8 @@ export function estimateDynamicGpEconomy(params: {
         (s, inp) => s + (inp.itemId === "melvorD:Coal_Ore" ? inp.quantity * coalScale * coalHr : inp.quantity * oreHr) * (1 - smtPres),
         0
       );
-      const barHr = (actionHr(smt, barAct) + barInputsHr) / Math.max(1, (barAct.productQty || 1) * smtDbl);
+      const extraBar = (barAct.smithingModifiers?.additionalProductChancePct ?? 0) / 100;
+      const barHr = (actionHr(smt, barAct) + barInputsHr) / Math.max(1, (barAct.productQty || 1) * smtDbl + extraBar);
       const headInputsHr = headAct.inputs.reduce((s, inp) => s + inp.quantity * (1 - smtPres) * barHr, 0);
       const headHr = (actionHr(smt, headAct) + headInputsHr) / Math.max(1, (headAct.productQty || 1) * smtDbl);
       const fltPres = effPres("melvorD:Fletching");
@@ -430,7 +988,8 @@ export function estimateDynamicGpEconomy(params: {
       const productId = act.productId;
       if (act.levelReq > fishLvl || !productId) continue;
       const area = fishingAreaForAction(snapshot, act);
-      if (area && !fishingAreaAccessible(snapshot, area)) continue;
+      if ((!area && fishingAreas?.some((entry) => entry.fishIds.length > 0)) ||
+        (area && !fishingAreaAccessible(snapshot, area))) continue;
       const sellGp = snapshot.items[productId]?.sellsForGp ?? 0;
       if (sellGp <= 0) continue;
       const chances = area ? fishingActionChances(snapshot, fish, act, area, specialShift) : undefined;
@@ -438,7 +997,7 @@ export function estimateDynamicGpEconomy(params: {
       const fishChance = chances?.fish ?? 1;
       if (fishChance <= 0) continue;
       const actHr = Math.max(1e-6, actionHr(fish, act));
-      const rawGp = Math.max(1, act.productQty) * fishDbl * sellGp * fishChance;
+      const rawGp = actionOutputQuantity(fish, act, mods) * sellGp * fishChance;
       const rate = rawGp / actHr;
       if (rate > bestFishRate) {
         bestFishRate = rate;
@@ -458,7 +1017,9 @@ export function estimateDynamicGpEconomy(params: {
       }
     }
     // Retain the coarse estimate only when there is no catalog of fish in their areas.
-    if (bestFishRate <= 0 && !fishingAreas?.some((area) => area.fishIds.length > 0)) {
+    if (bestFishRate <= 0 && !fishingAreas?.some((area) => area.fishIds.length > 0) &&
+        !fish.fishingDoubleItems && !fish.fishingAdditionalPrimaryPct &&
+        !mods.skillDoubleItemsFlag[fish.id] && !mods.skillAdditionalProductPct[fish.id]) {
       const intScale = Math.max(0.35, 1 + (fish.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100);
       bestFishRate = (1_350_000 / intScale) * fishDbl;
     }
@@ -472,10 +1033,8 @@ export function estimateDynamicGpEconomy(params: {
   // 4. Agility passive/active course GP.
   const agilLvl = skLvl("melvorD:Agility");
   if (agilLvl >= 70) {
-    let agilRate = agilityCourseRate(snapshot, mods, { kind: "gp", level: agilLvl });
-    if (agilRate <= 0) {
-      agilRate = 1_500_000 * currencyMult(mods.agilityGpGainPct);
-    }
+    const gap = agilityCourseHasGap(snapshot);
+    const agilRate = agilityCourseRate(snapshot, mods, gap ? { kind: "built" } : { kind: "gp", level: agilLvl });
     if (agilRate > bestRate) {
       bestRate = agilRate;
       bestMethodName = "Agility Course";
@@ -483,91 +1042,21 @@ export function estimateDynamicGpEconomy(params: {
     }
   }
 
-  // Township passive GP/hr: exact break-even Town Hall ramp (no arbitrary 1200h/400M gates).
-  // Township tax ignores global GP modifiers, so none apply below.
-  const liveTsRate = Math.max(0, snapshot.townshipGpPerHour ?? 0);
-  let townshipPassiveGpPerHour = liveTsRate;
-  let extraTownHallCapital = 0;
-  let projectedPassiveTotal = liveTsRate * Math.max(0, estimatedActiveRunHours) * 0.65;
-
-  let townHallBreakEvenHours: number | undefined;
-  const tsLevel = snapshot.skills["melvorD:Township"]?.level ?? 0;
-  const baselineGpShortfall = Math.max(0, totalGpNeeded - Math.max(0, passiveGpEarned) - projectedPassiveTotal);
-  const maxHalls = Math.max(1, snapshot.townshipCatalog?.townHallMaxUpgrades ?? 8);
-  const hallCost =
-    (snapshot.townshipCatalog?.townHallGpCost ?? 100_000_000) * (1 + (mods.townshipBuildingCostPct ?? 0) / 100);
-  const builtHalls = Math.min(maxHalls, Math.max(0, snapshot.townHallCount ?? 0));
-  const missingHalls = Math.max(0, maxHalls - builtHalls);
-  const population = snapshot.townshipPopulation;
-  const fullTaxPct = Math.min(80, maxHalls * 10);
-  const hasLiveHallRate = liveTsRate > 0 && builtHalls > 0;
-  const fullHallRate = hasLiveHallRate
-    ? liveTsRate * (fullTaxPct / Math.min(80, builtHalls * 10))
-    : (population ?? 0) > 0
-      ? population! * 15 * (fullTaxPct / 100)
-      : Math.max(liveTsRate, 3_200_000);
-  const ratePerHall = missingHalls > 0 ? Math.max(0, (fullHallRate - liveTsRate) / missingHalls) : 0;
-  // Effective earning horizon discounts ramp-up time (0.55x remaining active run).
-  const earningHours = estimatedActiveRunHours * 0.55;
-  const marginalGrossPerHall = ratePerHall * earningHours;
-  const hallRepaysCost = marginalGrossPerHall > hallCost * 1.1;
-
-  // Advice never rests on the invented fallback rate, and unlike the projection
-  // it does not assume later population growth.
-  const status: TownHallAdvice["status"] =
-    missingHalls === 0
-      ? "complete"
-      : tsLevel < 80 || (population !== undefined && population < 40_000)
-        ? "locked"
-        : (!hasLiveHallRate && !((population ?? 0) > 0)) || ratePerHall <= 0
-          ? "unknown"
-          : baselineGpShortfall === 0
-            ? "covered"
-            : hallRepaysCost
-              ? "build"
-              : "save";
-  const townHallAdvice: TownHallAdvice = {
-    status,
-    builtHalls,
-    maxHalls,
-    hallCostGp: hallCost,
-    earningHours,
-    ...(status === "covered" || status === "build" || status === "save"
-      ? { gpPerHourPerHall: ratePerHall, paybackHours: hallCost / ratePerHall }
-      : {}),
-  };
-
-  if (tsLevel >= 80 && estimatedActiveRunHours > 0 && baselineGpShortfall > 0) {
-    if (missingHalls > 0 && hallCost > 0) {
-      if (hallRepaysCost) {
-        const netGainPerHall = marginalGrossPerHall - hallCost;
-        const hallsToBuild = Math.min(missingHalls, Math.max(1, Math.ceil(baselineGpShortfall / Math.max(1, netGainPerHall))));
-        const hallCapCost = hallsToBuild * hallCost;
-        const newRate = liveTsRate + hallsToBuild * ratePerHall;
-        townshipPassiveGpPerHour = newRate;
-        extraTownHallCapital = hallCapCost;
-        projectedPassiveTotal = liveTsRate * Math.max(0, estimatedActiveRunHours) * 0.65 + hallsToBuild * marginalGrossPerHall;
-        townHallBreakEvenHours = hallCapCost / Math.max(1, hallsToBuild * ratePerHall);
-      }
-    }
-  }
-
-  const netGpToFarm = Math.max(
-    0,
-    totalGpNeeded + extraTownHallCapital - Math.max(0, passiveGpEarned) - projectedPassiveTotal
-  );
+  // A current tax snapshot is descriptive only; future ticks, repairs and
+  // population are not established well enough to spend projected tax.
+  const townshipPassiveGpPerHour = snapshot.townshipGpPerHour === undefined
+    ? undefined : Math.max(0, snapshot.townshipGpPerHour);
+  const netGpToFarm = Math.max(0, totalGpNeeded - Math.max(0, passiveGpEarned));
   const activeGpPerHour = Math.max(50_000, bestRate);
   return {
     bestMethodName,
     bestMethodSetup,
-    ...(townHallAdvice ? { townHallAdvice } : {}),
     activeGpPerHour,
     townshipPassiveGpPerHour,
     totalGpNeeded,
     netGpToFarm,
     activeGpFarmHours: netGpToFarm === 0 ? 0 : netGpToFarm / activeGpPerHour,
-    estimatedActiveRunHours,
-    ...(townHallBreakEvenHours !== undefined ? { townHallBreakEvenHours } : {}),
+    townHallAdvice: townHallAdvice(snapshot),
   };
 }
 
@@ -597,6 +1086,13 @@ export function estimateItemsAndEconomy(params: {
     estimatedTotalCombatHours,
   } = params;
 
+  const blockers: string[] = [];
+  if (agilityCourseHasGap(snapshot)) {
+    blockers.push("Agility: filling the course gap can reactivate obstacles or a pillar. Rebuild costs and the resulting rates are unverified.");
+  }
+  const randomCredits: CollectionRandomCredits = {
+    dungeons: new Set(), monsters: new Set(), strongholds: new Set(), slayerAreas: new Set(),
+  };
   const grindCredit = emptyCombatGrindCredit();
   const dungeonClearsCredited: Record<string, number> = {};
   const strongholdClearsCredited: Record<string, number> = {};
@@ -826,28 +1322,70 @@ export function estimateItemsAndEconomy(params: {
     if (w.totalWeight > 0) liveSpecialWeightsMap.set(w.itemId, w.weight / w.totalWeight);
   }
 
+  const unsupportedSmithingProduct = (itemId: string) => {
+    const actions = snapshot.skills["melvorD:Smithing"]?.masteryActions.filter((act) => act.productId === itemId) ?? [];
+    return actions.length > 0 && actions.every((act) => !smithingCostsSupported(act, mods, snapshot));
+  };
+
+  // Equipped costs are already in the source. A projected ordinary cape halves verified even costs.
+  const recipeQuantity = (skill: string, input: { itemId: string; quantity: number }) =>
+    skill === "melvorD:Smithing" && input.itemId === "melvorD:Coal_Ore" && mods.smithingCoalCostPct === -50
+      ? input.quantity / 2 : input.quantity;
+  const alternativeProducts = new Set<string>(["melvorF:Arrow_Shafts"]);
+  for (const skill of Object.values(snapshot.skills)) {
+    for (const action of skill.masteryActions) {
+      if (action.productId && requiresAlternativeCost(action)) alternativeProducts.add(action.productId);
+    }
+  }
+  const sourcesFor = (item: BaseItemSnapshot): DropSourceSnapshot[] => item.sources.flatMap((source) => {
+    if (source.kind !== "skill") return [source];
+    const actions = snapshot.skills[source.sourceId]?.masteryActions.filter((action) =>
+      action.productId === item.id && requiresAlternativeCost(action)) ?? [];
+    if (!actions.length) {
+      return item.id === "melvorF:Arrow_Shafts" && source.sourceId === "melvorD:Fletching" ? [] : [source];
+    }
+    return actions.flatMap((action) => alternativeRecipes(action).map((recipe) => ({
+      ...source, inputs: recipe.inputs, quantity: recipe.productQty,
+    })));
+  });
+  const alternativeDependencies = new Set(alternativeProducts);
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const item of Object.values(snapshot.items)) {
+      if (!alternativeDependencies.has(item.id) && item.sources.some((source) =>
+        source.inputs?.some((input) => alternativeDependencies.has(input.itemId)))) {
+        alternativeDependencies.add(item.id);
+        changed = true;
+      }
+    }
+  }
   const unitCostCache = new Map<string, number>();
-  const resolveSingleItemCostHours = (itemId: string, qty: number, visiting: Set<string>): number => {
+  const resolveSingleItemCostHours = (itemId: string, qty: number, visiting: Set<string>, strict = false): number => {
     const owned = snapshot.items[itemId]?.bankQty ?? 0;
     const missing = Math.max(0, qty - owned);
     if (missing <= 0) return 0;
-    if (visiting.has(itemId)) return 0.1 * missing;
+    if (visiting.has(itemId)) return Infinity;
 
-    let perUnit = unitCostCache.get(itemId);
+    strict ||= alternativeProducts.has(itemId);
+    const cacheKey = `${strict ? "strict:" : ""}${itemId}`;
+    const cacheable = visiting.size === 0;
+    let perUnit = cacheable ? unitCostCache.get(cacheKey) : undefined;
     if (perUnit === undefined) {
       visiting.add(itemId);
       const it = snapshot.items[itemId];
-      let bestUnit = 0.05;
+      let unverifiedSmithingDependency = false;
+      let bestUnit = unsupportedSmithingProduct(itemId) || strict ? Infinity : 0.05;
       if (it && it.sources.length > 0) {
         bestUnit = Infinity;
-        for (const s of it.sources) {
+        for (const s of sourcesFor(it)) {
+          if (s.kind === "skill" && s.sourceId === "melvorD:Smithing" && unsupportedSmithingProduct(itemId)) continue;
           let cand = 0.15;
           if (s.kind === "skill") {
             const p = Math.max(0.001, s.probability * Math.max(1, s.quantity));
             cand = (skillActionHours(s.sourceId) / p) / doubling;
             if (s.inputs) {
               for (const inp of s.inputs) {
-                cand += resolveSingleItemCostHours(inp.itemId, inp.quantity, visiting) / Math.max(1, s.quantity);
+                cand += resolveSingleItemCostHours(inp.itemId, recipeQuantity(s.sourceId, inp), visiting, strict) / Math.max(1, s.quantity);
               }
             }
           } else if (s.kind === "monster") {
@@ -864,16 +1402,18 @@ export function estimateItemsAndEconomy(params: {
           } else if (s.kind === "upgrade") {
             let inpH = (s.gpCost ?? 0) / prelimGpRate;
             for (const inp of s.inputs ?? []) {
-              inpH += resolveSingleItemCostHours(inp.itemId, inp.quantity, visiting);
+              inpH += resolveSingleItemCostHours(inp.itemId, inp.quantity, visiting, strict);
             }
             cand = Math.max(0.01, inpH);
           }
+          if (!Number.isFinite(cand)) unverifiedSmithingDependency = true;
           if (cand < bestUnit) bestUnit = cand;
         }
       }
       visiting.delete(itemId);
-      perUnit = Number.isFinite(bestUnit) ? bestUnit : 0.1;
-      unitCostCache.set(itemId, perUnit);
+      perUnit = Number.isFinite(bestUnit) ? bestUnit :
+        unsupportedSmithingProduct(itemId) || unverifiedSmithingDependency || strict ? Infinity : 0.1;
+      if (cacheable) unitCostCache.set(cacheKey, perUnit);
     }
     return perUnit * missing;
   };
@@ -925,13 +1465,14 @@ export function estimateItemsAndEconomy(params: {
       }
 
       // Standard direct craft/gather (>= 50% base chance): 0 extra time when skill Mastery 99 covers it.
-      if (s.probability >= 0.5) {
-        if ((masteryRemainingBySkill[s.sourceId] ?? 0) > 1.5) {
+      if (s.probability >= 0.5 && s.sourceName !== "Mining: Gem drop") {
+        const alternative = alternativeDependencies.has(item.id);
+        if (!alternative && (masteryRemainingBySkill[s.sourceId] ?? 0) > 1.5) {
           return { kind: "det", hours: 0 };
         }
         let h = skillActionHours(s.sourceId) / doubling;
         for (const inp of s.inputs ?? []) {
-          h += resolveSingleItemCostHours(inp.itemId, inp.quantity, visiting);
+          h += resolveSingleItemCostHours(inp.itemId, recipeQuantity(s.sourceId, inp), visiting, alternative);
         }
         return { kind: "det", hours: h };
       }
@@ -953,7 +1494,15 @@ export function estimateItemsAndEconomy(params: {
         mult = 1 + ((snapshot.globalModifiers.thievingAreaUniquePct ?? 0) + (mods.thievingAreaUniquePct ?? 0)) / 100;
       }
       // Fishing Junk cannot drop while `cannotFishJunk` (25% Fishing pool / cape) is active; requires dipping pool or alt source.
-      const effProb = Math.max(1e-6, s.probability * mult);
+      const mining = snapshot.skills["melvorD:Mining"];
+      const miningBonus = unchargedMiningGemBonus(snapshot);
+      const gemRate = s.sourceName === "Mining: Gem drop" && mining && miningBonus !== undefined
+        ? (miningGemDropTable(snapshot)[item.id] ?? 0) *
+          miningGemChancePct(miningBonus + mods.miningGemChanceBonusPct,
+            snapshot.globalModifiers.offItemChancePct + mods.offItemChancePct) / 100 *
+          miningGemDoublingMultiplier(mining, mods)
+        : undefined;
+      const effProb = Math.max(1e-6, gemRate ?? s.probability * mult);
       const pNotDropped =
         s.sourceName === "Fishing: Junk Table" && snapshot.globalModifiers.cannotFishJunk
           ? 1
@@ -963,10 +1512,10 @@ export function estimateItemsAndEconomy(params: {
     }
 
     if (s.kind === "chest") {
-      return { kind: "chest", chestId: s.sourceId, prob: Math.max(1e-6, s.probability) };
+      return { kind: "chest", chestId: s.sourceId, prob: s.probability };
     }
     if (s.kind === "monster") {
-      return { kind: "monster", monsterId: s.sourceId, prob: Math.max(1e-6, s.probability) };
+      return { kind: "monster", monsterId: s.sourceId, prob: s.probability };
     }
     if (s.kind === "shop") {
       let itemInputHrs = 0;
@@ -1026,7 +1575,13 @@ export function estimateItemsAndEconomy(params: {
     if (pick.kind === "dungeon" || pick.kind === "stronghold") return pick.hours;
     if (pick.kind === "chest") {
       const cu = resolveContainerUnit(pick.chestId, new Set());
-      return (1 / pick.prob) * cu.hoursPerOpen;
+      if (!cu.dungeonId) return Infinity;
+      const clear = getDungeon(cu.dungeonId);
+      const doubleChance = Math.max(0, Math.min(1,
+        (snapshot.globalModifiers.combatLootDoublingPct + (mods.combatLootDoublingPct ?? 0)) / 100));
+      const bankedOpens = Math.floor(Math.max(0, snapshot.items[pick.chestId]?.bankQty ?? 0));
+      const expected = expectedCollectionEvents([pick.prob], { bankedOpens, doubleChance });
+      return expected === undefined ? Infinity : expected * clear.seconds / 3600;
     }
     if (pick.kind === "monster") {
       const mf = getMonster(pick.monsterId);
@@ -1039,86 +1594,10 @@ export function estimateItemsAndEconomy(params: {
   for (const item of Object.values(snapshot.items)) {
     if (item.discovered) continue;
 
-    // 1. Handle Global Rares accurately via residual survival over total remaining actions/combat.
+    // Global rares share opportunities with other work; aggregate hour totals
+    // do not identify eligible actions or the joint stopping time.
     if (GLOBAL_RARE_IDS.has(item.id)) {
-      if (item.id === "melvorD:Clue_Chasers_Insignia") {
-        let h = 0.02;
-        for (const reqId of [
-          "melvorD:Maple_Logs",
-          "melvorD:Redwood_Logs",
-          "melvorD:Raw_Swordfish",
-          "melvorD:Raw_Crab",
-          "melvorD:Herring",
-          "melvorD:Burnt_Cave_Fish",
-        ]) {
-          h += resolveSingleItemCostHours(reqId, 1, new Set());
-        }
-        deterministicHours += h;
-      } else if (item.id === "melvorD:Signet_Ring_Half_B") {
-        // Signet Half B drops from monsters with probability (combatLevel / 500_000) * offItemMult.
-        const candidates = Object.values(snapshot.monsters)
-          .filter((m) => !m.isBoss && !m.dungeonId && !m.strongholdId)
-          .sort((a, b) => b.combatLevel - a.combatLevel)
-          .slice(0, 5);
-        let bestMonsterId: string | undefined;
-        let bestMonsterSec = 3.5;
-        let maxMonsterCb = 200;
-        let bestScore = 0;
-        for (const m of candidates) {
-          const mf = getMonster(m.id);
-          if (!mf) continue;
-          const sc = m.combatLevel / Math.max(1, mf.secondsPerKill);
-          if (sc > bestScore) {
-            bestScore = sc;
-            bestMonsterId = m.id;
-            bestMonsterSec = mf.secondsPerKill;
-            maxMonsterCb = m.combatLevel;
-          }
-        }
-        const expectedKillsNeeded = 1 / ((maxMonsterCb / 500_000) * offItemMult);
-        const overlapCombatHours = Math.max(remainingMonstersHours, estimatedTotalCombatHours ?? remainingMonstersHours);
-        const estExistingCombatKills = overlapCombatHours * (3600 / bestMonsterSec);
-        const pMiss = Math.exp(-estExistingCombatKills / Math.max(1, expectedKillsNeeded));
-        const residualKills = pMiss * expectedKillsNeeded;
-        deterministicHours += residualKills * (bestMonsterSec / 3600);
-        if (bestMonsterId) creditMonster(bestMonsterId, residualKills);
-      } else {
-        const isGatheringRare = item.id === "melvorD:Circlet_of_Rhaelyx";
-        const isArtisanRare = item.id === "melvorD:Jewel_of_Rhaelyx";
-        let sumSkillHours = 0;
-        let skillCount = 0;
-        let sumLvlReq = 0;
-        let actCount = 0;
-        for (const sk of Object.values(snapshot.skills)) {
-          if (!sk.hasMastery || (masteryRemainingBySkill[sk.id] ?? 0) <= 0) continue;
-          if (isGatheringRare && !GATHERING_SKILLS.has(sk.id)) continue;
-          if (isArtisanRare && !ARTISAN_SKILLS.has(sk.id)) continue;
-          sumSkillHours += skillActionHours(sk.id);
-          skillCount += 1;
-          for (const act of sk.masteryActions) {
-            if (act.masteryLevel < 99) {
-              sumLvlReq += Math.max(1, Math.min(99, act.levelReq));
-              actCount += 1;
-            }
-          }
-        }
-        const avgSkillHours = skillCount > 0 ? sumSkillHours / skillCount : skillActionHours(isArtisanRare ? "melvorD:Smithing" : "melvorD:Woodcutting");
-        const avgLvlReq = actCount > 0 ? sumLvlReq / actCount : 99;
-        const baseP =
-          item.id === "melvorD:Mysterious_Stone"
-            ? 0.00025
-            : item.id === "melvorD:Signet_Ring_Half_A"
-              ? avgLvlReq / 16_500_000
-              : Math.min(0.00001, (0.00001 + 4e-8 * snapshot.currentProgress.masteryCurrent) / 100);
-        const p = baseP * offItemMult;
-        const eligibleActionsRem = isGatheringRare
-          ? gatheringActionsRem
-          : isArtisanRare
-            ? artisanActionsRem
-            : totalSkillActionsRem;
-        const pMiss = Math.exp(-eligibleActionsRem * p);
-        deterministicHours += pMiss * (1 / Math.max(1e-9, p)) * avgSkillHours;
-      }
+      blockers.push(`Item ${item.id}: eligible shared rare-drop opportunities, equipment, or arrangement prerequisites are unresolved.`);
       continue;
     }
 
@@ -1134,13 +1613,49 @@ export function estimateItemsAndEconomy(params: {
 
     // 2. Compare ALL sources for this item and pick the FASTEST one!
     if (item.sources.length === 0) {
-      deterministicHours += 0.25 / doubling;
+      blockers.push(`Item ${item.id}: no evidenced acquisition source.`);
       continue;
     }
 
     let bestPick: WinningPick | null = null;
     let bestScore = Infinity;
-    for (const s of item.sources) {
+    for (const s of sourcesFor(item)) {
+      if (!(s.probability > 0 && s.probability <= 1)) continue;
+      if (s.kind === "skill" && s.sourceId === "melvorD:Smithing" && unsupportedSmithingProduct(item.id)) continue;
+      // Low-chance skill drops and crops need actual eligible actions, not
+      // fractional mastery-hour overlap or unverified planting resources.
+      if (s.kind === "skill" && (s.probability < 1 || s.sourceId === "melvorD:Farming")) continue;
+      if (s.kind === "special") continue;
+      if (s.kind === "dungeon" && s.sourceName.startsWith("Dungeon Event:")) continue;
+      if (s.kind === "monster") {
+        const fight = getMonster(s.sourceId);
+        if (!fight?.isIdleSafe || !fight.isViable) continue;
+      }
+      if (s.kind === "dungeon") {
+        const dungeon = snapshot.dungeons[s.sourceId];
+        const clear = getDungeon(s.sourceId);
+        if (!dungeon?.monsterIds.length || dungeon.monsterIds.some((id) => !snapshot.monsters[id]) ||
+          !clear.allIdleSafe || clear.fights.some((f) => !f.fight.isViable)) continue;
+      }
+      if (s.kind === "stronghold") {
+        const sh = snapshot.strongholds?.[s.sourceId];
+        const clear = getSuperiorClear(s.sourceId);
+        const tier = /^Stronghold \((Standard|Augmented|Superior)\):/.exec(s.sourceName)?.[1];
+        const required = tier === "Standard" ? sh?.tierRequiredItems?.standard :
+          tier === "Augmented" ? sh?.tierRequiredItems?.augmented :
+          tier === "Superior" ? sh?.tierRequiredItems?.superior : undefined;
+        if (!sh?.monsterIds.length || !required || required.some((id) => {
+          const item = snapshot.items[id];
+          return !item || !(item.bankQty > 0 || item.equipped || item.inactiveSetOnly);
+        }) || sh.monsterIds.some((id) => !snapshot.monsters[id]) ||
+          clear.fights.some((f) => !f.fight.isIdleSafe || !f.fight.isViable)) continue;
+      }
+      if (s.kind === "chest") {
+        const dungeon = Object.values(snapshot.dungeons).find((d) => d.rewardChestId === s.sourceId);
+        if (!dungeon?.monsterIds.length || dungeon.monsterIds.some((id) => !snapshot.monsters[id])) continue;
+        const clear = getDungeon(dungeon.id);
+        if (!clear.allIdleSafe || clear.fights.some((f) => !f.fight.isViable)) continue;
+      }
       const cand = evaluateSourceOption(item, s, new Set());
       const sc = scoreWinningPick(cand);
       if (sc < bestScore) {
@@ -1149,7 +1664,10 @@ export function estimateItemsAndEconomy(params: {
       }
     }
 
-    if (!bestPick) continue;
+    if (!bestPick) {
+      blockers.push(`Item ${item.id}: no evidenced eligible and idle-safe acquisition source; chest acquisition or roll distribution may be unresolved.`);
+      continue;
+    }
     if (bestPick.kind === "det") {
       deterministicHours += bestPick.hours;
       if (bestPick.extraGp) grossGpNeeded += bestPick.extraGp;
@@ -1157,17 +1675,14 @@ export function estimateItemsAndEconomy(params: {
     } else if (bestPick.kind === "dungeon") {
       directDungeons.add(bestPick.dungeonId);
     } else if (bestPick.kind === "stronghold") {
-      const { strongholdId, tier, clears } = bestPick;
-      const tiers = strongholdGroups.get(strongholdId) ?? new Map<string, number>();
-      const previous = tiers.get(tier) ?? 0;
-      if (clears > previous) {
-        deterministicHours += bestPick.hours * (clears - previous) / clears;
-        tiers.set(tier, clears);
+      const tiers = strongholdGroups.get(bestPick.strongholdId) ?? new Map<string, number>();
+      const previous = tiers.get(bestPick.tier);
+      if (previous !== undefined && Math.abs(previous - bestPick.clears) > 1e-9) {
+        blockers.push(`Stronghold ${bestPick.strongholdId}: inconsistent probabilities for one shared tier reward.`);
+      } else {
+        tiers.set(bestPick.tier, bestPick.clears);
+        strongholdGroups.set(bestPick.strongholdId, tiers);
       }
-      strongholdGroups.set(strongholdId, tiers);
-      const items = strongholdItems.get(strongholdId) ?? new Set<string>();
-      items.add(item.id);
-      strongholdItems.set(strongholdId, items);
     } else if (bestPick.kind === "chest") {
       const list = chestGroups.get(bestPick.chestId) ?? [];
       list.push(bestPick.prob);
@@ -1182,105 +1697,140 @@ export function estimateItemsAndEconomy(params: {
   }
 
   for (const [id, tiers] of strongholdGroups) {
-    strongholdClearsCredited[id] = tiers.get("Superior") ?? 0;
-    const required = snapshot.strongholds?.[id]?.tierRequiredItems;
-    const selected = strongholdItems.get(id);
-    strongholdPrerequisiteClearsCredited[id] = required
-      ? [required.standard, required.augmented, required.superior].filter((ids) => {
-          const missing = ids.filter((itemId) => !snapshot.items[itemId]?.discovered);
-          return missing.length > 0 && missing.every((itemId) => selected?.has(itemId));
-        }).length
-      : 0;
+    const sh = snapshot.strongholds![id]!;
     for (const [tier, clears] of tiers) {
-      const roster = snapshot.strongholds?.[id]?.monsterIds ?? [];
+      const clear = getSuperiorClear(id);
+      const seconds = tier === "Superior" ? clear.seconds :
+        sh.monsterIds.reduce((sum, mid) => sum + getMonster(mid)!.secondsPerKill, 0);
+      deterministicHours += clears * seconds / 3600;
+      randomCredits.strongholds.add(id);
+      for (const mid of sh.monsterIds) {
+        randomCredits.monsters.add(mid);
+        const area = snapshot.monsters[mid]?.slayerAreaId;
+        if (area) randomCredits.slayerAreas.add(area);
+      }
       if (tier === "Superior") {
-        const clear = getSuperiorClear(id);
-        for (const mid of roster) addKills(grindCredit.killsByMonster, mid, clears);
+        strongholdClearsCredited[id] = clears;
+        for (const mid of sh.monsterIds) addKills(grindCredit.killsByMonster, mid, clears);
         addClearFights(grindCredit, clear, clears);
         addCredit(grindCredit, clear.xpPerClear, clears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
       } else {
-        for (const mid of roster) creditMonster(mid, clears);
+        for (const mid of sh.monsterIds) creditMonster(mid, clears);
       }
     }
   }
 
-  const rngParts: RngRangeHours[] = [];
+  const rngParts: ExpectedHours[] = [];
 
-  // 3. Coupon-collector batches for chests whose items chose that chest as fastest source.
-  for (const [chestId, probs] of chestGroups.entries()) {
-    const cc = computeCouponCollectorOpens(probs);
+  // Captured chest probabilities describe a single weighted selection. The
+  // number of opens per clear is a stack, not an extra clear.
+  for (const [chestId, probs] of chestGroups) {
+    if (probs.length > 1 || probs.some((probability) => probability < 1) ||
+        (snapshot.items[chestId]?.bankQty ?? 0) > 0 ||
+        snapshot.globalModifiers.combatLootDoublingPct + (mods.combatLootDoublingPct ?? 0) > 0) {
+      blockers.push(`Chest ${chestId}: independent openings and the joint stack distribution are not established; estimates are conditional.`);
+    }
     const cu = resolveContainerUnit(chestId, new Set());
-    if (cu.dungeonId) {
-      // The first chest run also grants every direct reward, even with doubled loot.
-      directDungeons.delete(cu.dungeonId);
-      const hoursPerClear = getDungeon(cu.dungeonId).seconds / 3600;
-      const clears = Math.max(1, cc.expectedOpens / lootDoubleFactor);
-      creditDungeon(cu.dungeonId, clears);
-      rngParts.push({
-        expectedHours: clears * hoursPerClear,
-        p50Hours: Math.max(1, cc.p50Opens / lootDoubleFactor) * hoursPerClear,
-        p90Hours: Math.max(1, cc.p90Opens / lootDoubleFactor) * hoursPerClear,
-      });
+    if (!cu.dungeonId) {
+      blockers.push(`Chest ${chestId}: container acquisition, stack sizes and opening eligibility are not jointly established.`);
       continue;
     }
-    if (cu.monster) {
-      // Acquiring the container for its contents already discovers the container itself.
-      monsterDropGroups.get(cu.monster.id)?.delete(chestId);
-      creditMonster(cu.monster.id, cc.expectedOpens * cu.monster.killsPerOpen);
+    const dungeon = snapshot.dungeons[cu.dungeonId];
+    const clear = getDungeon(cu.dungeonId);
+    if (!dungeon?.monsterIds.length || dungeon.monsterIds.some((id) => !snapshot.monsters[id]) ||
+      !clear.allIdleSafe || clear.fights.some((fight) => !fight.fight.isViable)) {
+      blockers.push(`Dungeon ${cu.dungeonId}: repeated chest farming is not proven idle-safe.`);
+      continue;
     }
-    rngParts.push({
-      expectedHours: cc.expectedOpens * cu.hoursPerOpen,
-      p50Hours: cc.p50Opens * cu.hoursPerOpen,
-      p90Hours: cc.p90Opens * cu.hoursPerOpen,
-    });
+    const bankedOpens = Math.max(0, Math.floor(snapshot.items[chestId]?.bankQty ?? 0));
+    const doubleChance = Math.max(0, Math.min(1,
+      (snapshot.globalModifiers.combatLootDoublingPct + (mods.combatLootDoublingPct ?? 0)) / 100));
+    const needsDirectClear = directDungeons.has(cu.dungeonId);
+    const expected = expectedCollectionEvents(probs, { bankedOpens, doubleChance, prepaidEvents: needsDirectClear ? 1 : 0 });
+    if (expected === undefined) {
+      blockers.push(`Chest ${chestId}: joint reward selection or stack distribution is unresolved.`);
+      continue;
+    }
+    // A direct reward may still require one clear if all contents are banked.
+    const clears = expected + (needsDirectClear ? 1 : 0);
+    directDungeons.delete(cu.dungeonId);
+    const randomStopping = probs.length !== 1 || probs[0] !== 1 || bankedOpens > 0;
+    if (randomStopping) {
+      randomCredits.dungeons.add(cu.dungeonId);
+      for (const fight of clear.fights) {
+        randomCredits.monsters.add(fight.monster.id);
+        if (fight.monster.slayerAreaId) randomCredits.slayerAreas.add(fight.monster.slayerAreaId);
+      }
+    }
+    creditDungeon(cu.dungeonId, clears);
+    rngParts.push({ expectedHours: clears * clear.seconds / 3600 });
   }
 
   for (const id of directDungeons) {
-    deterministicHours += getDungeon(id).seconds / 3600;
+    const dungeon = snapshot.dungeons[id];
+    const clear = getDungeon(id);
+    if (!dungeon?.monsterIds.length || dungeon.monsterIds.some((mid) => !snapshot.monsters[mid]) ||
+      !clear.allIdleSafe || clear.fights.some((fight) => !fight.fight.isViable)) {
+      blockers.push(`Dungeon ${id}: first-clear action sequence is not evidenced idle-safe.`);
+      continue;
+    }
+    deterministicHours += clear.seconds / 3600;
     creditDungeon(id, 1);
   }
 
-  // 4. Coupon-collector batches for monster rare drops.
   for (const [monsterId, drops] of monsterDropGroups) {
-    if (drops.size === 0) continue;
-    const cc = computeCouponCollectorOpens([...drops.values()]);
-    const mf = getMonster(monsterId);
-    const killHours = (mf?.secondsPerKill ?? 15) / 3600;
-    creditMonster(monsterId, cc.expectedOpens, mf);
-    rngParts.push({
-      expectedHours: cc.expectedOpens * killHours,
-      p50Hours: cc.p50Opens * killHours,
-      p90Hours: cc.p90Opens * killHours,
-    });
+    if (!drops.size) continue;
+    const monster = snapshot.monsters[monsterId];
+    const fight = getMonster(monsterId);
+    if (!monster || !fight?.isIdleSafe || !fight.isViable) {
+      blockers.push(`Monster ${monsterId}: repeated farming is not proven idle-safe.`);
+      continue;
+    }
+    // Bones and other guaranteed side drops are separate from the weighted
+    // loot roll. The capture does not describe a joint law for arbitrary sources.
+    const ids = [...drops.keys()];
+    const sources = ids.map((id) => snapshot.items[id]?.sources.find((s) => s.kind === "monster" && s.sourceId === monsterId));
+    const guaranteed = sources.filter((s) => s?.sourceName.startsWith("Bones:"));
+    const weighted = sources.filter((s) => !s?.sourceName.startsWith("Bones:"));
+    if (guaranteed.length && weighted.length) {
+      blockers.push(`Monster ${monsterId}: separate guaranteed and loot-table rewards need a joint event model.`);
+      continue;
+    }
+    if (weighted.length > 1 || weighted.some((source) => source && source.probability < 1)) {
+      blockers.push(`Monster ${monsterId}: repeated shared loot-table outcomes are not established; estimates are conditional.`);
+    }
+    const expected = expectedCollectionEvents([...drops.values()]);
+    if (expected === undefined) {
+      blockers.push(`Monster ${monsterId}: joint reward probabilities are unresolved.`);
+      continue;
+    }
+    if (drops.size !== 1 || [...drops.values()][0] !== 1) {
+      randomCredits.monsters.add(monsterId);
+      if (monster.slayerAreaId) randomCredits.slayerAreas.add(monster.slayerAreaId);
+    }
+    creditMonster(monsterId, expected, fight);
+    rngParts.push({ expectedHours: expected * fight.secondsPerKill / 3600 });
   }
 
   if (fishingSpecialProbs.length > 0) {
-    const remFishCatches = remainingActionsBySkill.get("melvorD:Fishing") ?? 0;
-    const cc = computeShiftedCouponCollectorOpens(fishingSpecialProbs, remFishCatches);
-    rngParts.push({
-      expectedHours: cc.expectedOpens * fishHoursPerCatch,
-      p50Hours: cc.p50Opens * fishHoursPerCatch,
-      p90Hours: cc.p90Opens * fishHoursPerCatch,
-    });
+    blockers.push("Fishing specials: eligible future actions and shared-roll ordering are not established.");
   }
 
-  const estActiveHoursSoFar =
-    Object.values(masteryRemainingBySkill).reduce((a, b) => a + b, 0) +
-    deterministicHours +
-    sumRngHours(rngParts).expectedHours;
-
   const gpNeeded = Math.max(0, grossGpNeeded - Math.max(0, snapshot.gp));
+  if (gpNeeded > Math.max(0, passiveGpEarned)) {
+    blockers.push("GP economy: milestone earning methods and future funding require a verified affordable route.");
+  }
   const gpEconomy = estimateDynamicGpEconomy({
     snapshot,
     mods,
     totalGpNeeded: gpNeeded,
     passiveGpEarned,
-    estimatedActiveRunHours: estActiveHoursSoFar,
     progressionMode: "milestone",
   });
   deterministicHours += gpEconomy.activeGpFarmHours;
 
   const netScToFarm = Math.max(0, scNeeded - Math.max(0, snapshot.slayerCoins ?? 0));
+  if (netScToFarm > 0) blockers.push("Slayer Coin farming: idle-safe task selection and recurring upkeep require evidence.");
   const activeScFarmHours = netScToFarm / safeScRate;
   deterministicHours += activeScFarmHours;
   const slayerTaskKills: Record<string, number> = {};
@@ -1296,11 +1846,9 @@ export function estimateItemsAndEconomy(params: {
 
   const rngSum = sumRngHours(rngParts);
   return {
-    itemsRng: {
-      expectedHours: deterministicHours + rngSum.expectedHours,
-      p50Hours: deterministicHours + rngSum.p50Hours,
-      p90Hours: deterministicHours + rngSum.p90Hours,
-    },
+    itemsRng: { expectedHours: deterministicHours + rngSum.expectedHours },
+    blockers,
+    randomCredits,
     gpEconomy,
     scEconomy: {
       totalScNeeded: scNeeded,

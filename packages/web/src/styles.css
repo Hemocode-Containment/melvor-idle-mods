@@ -150,6 +150,13 @@ details.controls-panel[open] summary.controls-toggle {
   flex-wrap: wrap;
 }
 
+.controls.scope-notice {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 10px;
+}
+
 .file-field {
   display: inline-flex;
   align-items: center;
@@ -262,6 +269,11 @@ button:disabled {
   background: var(--border);
 }
 
+.scope-notice .btn-secondary:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
 .btn-link {
   background: transparent;
   color: var(--accent);
@@ -333,6 +345,22 @@ label {
   gap: 12px;
   flex-wrap: wrap;
 }
+
+.summary-panel .banner ul {
+  margin: 4px 0 0;
+  padding-left: 1.25rem;
+}
+
+.cape-stretch {
+  margin: 14px 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface-accent);
+  overflow-wrap: anywhere;
+}
+
+.cape-stretch h3 { margin: 0 0 6px; }
+.cape-stretch p { margin: 2px 0; }
 
 .pill {
   font-size: 0.8rem;

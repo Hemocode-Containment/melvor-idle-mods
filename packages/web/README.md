@@ -1,6 +1,13 @@
 # Cape of Completion Estimator Web App
 
-This standalone, client-side web app estimates Base Game Cape of Completion time and ranks bank-slot upgrades for exported Melvor Idle v1.3.1 saves. All decoding, snapshot reconstruction, and simulations run locally inside a browser Web Worker, so save files never leave the visitor's device and the site requires no sign-in or server runtime.
+Import an exported Melvor Idle v1.3.1 save to check your Base Game Cape of Completion progress and compare bank-slot upgrades. The app runs entirely in your browser. Your save stays on your device, and you do not need to sign in.
+
+## Reading the estimate
+
+- Times are averages, not guarantees. **Pending** means the route is still being calculated. **Unavailable** means a required step lacks a verified method, cost, or outcome. The app lists the blockers instead of showing a subtotal as the time to finish.
+- A verified next stretch can appear without a total. Check the setup, supplies, and stopping condition before starting. Repeated combat requires an idle-safe setup. Expansion rewards can shorten a route, but expansion completion does not count toward the Base Game goal.
+- You can analyze a skill or find supplies while other searches are running. **Best route found so far** can change as the search continues. A route that stops changing is not necessarily the fastest possible route.
+- **Pause** keeps the current search. **Resume** continues it. Switching browser tabs pauses background work without undoing a manual pause. Running a new estimate replaces the previous search.
 
 ## Commands
 
@@ -40,7 +47,7 @@ Capture the `data` registries on Character Select (with no character loaded) so 
 - `src/save/decode.ts` enforces input size bounds and delegates decoding to `@melvor-idle-mods/save-parser`.
 - `src/save/modifiers.ts` aggregates scoped active modifiers (equipment, conditional item charges, prayers, active potions with remaining charges, Agility courses, pets, shop upgrades, mastery bonuses, Astrology, verified Summoning synergies, Township seasons, and active Cartography POIs).
 - `src/save/game-adapter.ts` reconstructs a Game-like adapter (including Into the Mist passive-slot unlock detection and Passive-slot item checks) and calls the shared `captureCompletionSnapshot` from `@melvor-idle-mods/estimator-core`.
-- `src/advice/bank-slot.ts` ranks all Melvor Idle v1.3.1 bank-space paths (unclaimed bank tokens, GP and Into the Abyss AP shop slots, Agility Pillars, Astrology `Rosaniya`, Archaeology Museum milestones, Cartography Hex Mastery bonuses, save-aware Township tasks, and Elemental God Dungeon chests).
+- `src/advice/bank-slot.ts` lists bank-space sources and their requirements. It ranks immediate claims and supported purchases separately from sources with unknown acquisition times.
 - `src/worker/sim.worker.ts` executes decoding, snapshot building, bank-slot analysis, and chunked unlock-roadmap simulation off the main thread with retryable catalog loading and schema validation.
 - `src/ui/` renders the pinned 5-category Summary panel, unsupported-mode warnings, accessible breakaway tabs, client-side table search filters, and automatic `prefers-color-scheme` dark mode using safe DOM APIs.
 - `src/shims/` maps `node:zlib` to a bounded streaming `fflate` shim and blocks accidental `node:fs` or `node:path` imports in browser builds.

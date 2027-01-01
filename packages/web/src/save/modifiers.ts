@@ -1,8 +1,15 @@
-import { isAgilityObstaclePenalty, xpToLevel } from "@melvor-idle-mods/estimator-core";
+import {
+  ANCIENT_RELIC_GAMEMODES,
+  MAX_CONSUMABLE_PRESERVATION_PCT,
+  SMITHING_MELVOR_RELIC_IDS,
+  isAgilityObstaclePenalty,
+  xpToLevel,
+} from "@melvor-idle-mods/estimator-core";
 import { activeAgilityObstacleIds, agilityPillarRequiredSlots } from "@melvor-idle-mods/save-parser";
 import type { ModEffectSpec } from "@melvor-idle-mods/estimator-core";
 import type { CapeCatalogV2, ItemConditionStatic, ItemEquipmentStatic } from "./catalog-capture.ts";
 import type { ParsedSaveFile } from "./decode.ts";
+import { masteryForNamespaces } from "./mastery-entitlement.ts";
 
 // The estimator models Melvor even when the player saved with the Abyss selected.
 export const DEFAULT_REALM_ID = "melvorD:Melvor";
@@ -42,6 +49,7 @@ const DIRECT_MODIFIER_PROPERTIES = [
   "bypassSlayerItems",
   "cannotFishJunk",
   "combatLootDoublingChance",
+  "consumablePreservationChance",
   "cookingSuccessCap",
   "currencyGain",
   "currencyGainFromSlayerTasks",
@@ -67,6 +75,7 @@ const DIRECT_MODIFIER_PROPERTIES = [
   "flatReflectDamage",
   "flatResistance",
   "flatSlayerAreaEffectNegation",
+  "flatSmithingCoalCost",
   "foodHealingValue",
   "globalItemDoublingChance",
   "halveMasteryXP",
@@ -94,10 +103,12 @@ const DIRECT_MODIFIER_PROPERTIES = [
   "rangedEvasion",
   "rangedMaxHit",
   "reflectDamage",
+  "removeSmithingCoalCosts",
   "resistance",
   "runePreservationChance",
   "skillPetLocationChance",
   "slayerAreaNegation",
+  "smithingCoalCost",
   "summoningChargePreservationChance",
   "thievingAreaUniqueChancePercent",
   "thievingStealth",
@@ -259,6 +270,8 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
 
   const addItem = (itemId: string | undefined, source: string): void => {
     if (!itemId) return;
+    // Expansion consumables deplete on events and cannot be modeled as permanent bonuses.
+    if (source === "equipment:melvorD:Consumable" && /^(melvorAoD|melvorTotH|melvorItA):/.test(itemId)) return;
     const extra = allItems[itemId];
     if (extra) {
       addEffects(out, `${source}:${itemId}:item`, extra.modifiers);
@@ -327,6 +340,18 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
     }
   }
 
+  // Exact v1.3.1 `Skill.prototype.hasMasterRelic` contract: Ancient Relics modes only,
+  // all five distinct Melvor Smithing relic drops (`SmithingRelic1`..`SmithingRelic5`).
+  const smithingRelics = parsed.skills["melvorD:Smithing"]?.relics?.[DEFAULT_REALM_ID];
+  if (
+    smithingRelics &&
+    parsed.header.activeNamespaces?.includes("melvorAoD") &&
+    ANCIENT_RELIC_GAMEMODES.has(parsed.gameMode) &&
+    SMITHING_MELVOR_RELIC_IDS.every((id) => (smithingRelics[id] ?? 0) > 0)
+  ) {
+    out.push({ source: "masterRelic:melvorD:Smithing", effect: { modifierId: "melvorD:removeSmithingCoalCosts", value: 1 } });
+  }
+
   // Unlocked pets contribute their stat modifiers.
   for (const petId of parsed.pets ?? []) {
     addEffects(out, `pet:${petId}`, catalog.petModifiers[petId]);
@@ -348,7 +373,7 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
     const actionMastery = parsedSkill?.mastery?.actionMastery ?? {};
     for (const action of skill.actions) {
       const masteryXp = actionMastery[action.id] ?? 0;
-      const masteryLevel = Math.min(99, Math.max(1, xpToLevel(masteryXp)));
+      const masteryLevel = xpToLevel(masteryXp);
       for (const bonus of skill.masteryLevelBonuses ?? []) {
         if (masteryLevel < bonus.level) continue;
         let scale = 1;
@@ -375,7 +400,7 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
     const parsedSkill = parsed.skills[skill.id];
     const pool = parsedSkill?.mastery?.masteryPool;
     if (!pool) continue;
-    const cap = skill.baseMasteryPoolCap ?? Math.max(1, skill.actions.length * 500_000);
+    const cap = masteryForNamespaces(skill, parsed.header.activeNamespaces ?? []).poolCap;
     const poolXp = pool[DEFAULT_REALM_ID] ?? 0;
     const percent = (poolXp / cap) * 100;
     for (const bonus of skill.poolBonuses) {
@@ -404,7 +429,9 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
         >;
       }
     | undefined;
-  for (const [mapId, worldMap] of Object.entries(cartographySpecific?.worldMaps ?? {})) {
+  for (const [mapId, worldMap] of Object.entries(
+    parsed.header.activeNamespaces?.includes("melvorAoD") ? cartographySpecific?.worldMaps ?? {} : {}
+  )) {
     const position = worldMap.position;
     for (const [poiId, poi] of Object.entries(worldMap.pois ?? {})) {
       if (!poi?.discovered) continue;
@@ -412,15 +439,30 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
       if (!poiTemplate) continue;
       // Only the POI whose hex the player currently occupies contributes active stats.
       if (
-        poiTemplate.q !== undefined &&
-        poiTemplate.r !== undefined &&
-        position &&
-        (poiTemplate.q !== position[0] || poiTemplate.r !== position[1])
+        poiTemplate.q === undefined ||
+        poiTemplate.r === undefined ||
+        !position ||
+        poiTemplate.q !== position[0] ||
+        poiTemplate.r !== position[1]
       ) {
         continue;
       }
-      if (poiTemplate.mapId && poiTemplate.mapId !== mapId) continue;
+      if (poiTemplate.mapId !== mapId) continue;
       addEffects(out, `poi:${poiId}`, poiTemplate.modifiers);
+    }
+  }
+
+  // Map milestones are permanent only after their saved award flag is true.
+  if (parsed.header.activeNamespaces?.includes("melvorAoD")) {
+    const maps = cartographySpecific?.worldMaps as Record<string, {
+      bonuses?: Record<string, boolean>;
+    }> | undefined;
+    const bonuses = maps?.["melvorAoD:Melvor"]?.bonuses;
+    if (bonuses?.["melvorAoD:100"] === true) {
+      addEffects(out, "cartography:melvorAoD:100", [{ modifierId: "melvorD:skillXP", value: 5 }]);
+    }
+    if (bonuses?.["melvorAoD:200"] === true) {
+      addEffects(out, "cartography:melvorAoD:200", [{ modifierId: "melvorD:masteryXP", value: 5, realmId: DEFAULT_REALM_ID }]);
     }
   }
 
@@ -445,5 +487,47 @@ export function collectActiveModifiers(parsed: ParsedSaveFile, catalog: CapeCata
   const synergy = getActiveSummoningSynergy(parsed, catalog);
   if (synergy) addEffects(out, `synergy:${synergy.key}`, synergy.modifiers);
 
+  return out;
+}
+
+export interface TrackedExpansionConsumable {
+  itemId: string;
+  consumesOn: string[];
+  modifiers: ModEffectSpec[];
+  preservationPct: number;
+  runtimeVerified: false;
+}
+
+/**
+ * List equipped expansion consumables separately from permanent modifier totals so
+ * callers can price event-triggered depletion and resupply instead of treating them as free.
+ */
+export function collectTrackedExpansionConsumables(
+  parsed: ParsedSaveFile,
+  catalog: CapeCatalogV2,
+): TrackedExpansionConsumable[] {
+  const setIndex = parsed.combat.player.equipmentSet ?? 0;
+  const activeSet = parsed.combat.player.equipmentSets[setIndex] ?? parsed.combat.player.equipmentSets[0];
+  const consumables = catalog.expansion?.consumables;
+  if (!activeSet || !consumables?.length) return [];
+  const mods = createModifierTable(collectActiveModifiers(parsed, catalog));
+  const rawPres = Number(mods.getValue("melvorD:consumablePreservationChance"));
+  const preservationPct = Number.isFinite(rawPres)
+    ? Math.max(0, Math.min(MAX_CONSUMABLE_PRESERVATION_PCT, rawPres))
+    : 0;
+  const out: TrackedExpansionConsumable[] = [];
+  for (const slot of activeSet.equipment ?? []) {
+    if (slot.slot !== "melvorD:Consumable" || !slot.equipped || !slot.item) continue;
+    if (!/^(melvorAoD|melvorTotH|melvorItA):/.test(slot.item)) continue;
+    const entry = consumables.find((item) => item.id === slot.item);
+    if (!entry) continue;
+    out.push({
+      itemId: slot.item,
+      consumesOn: entry.consumesOn ?? [],
+      modifiers: entry.modifiers,
+      preservationPct,
+      runtimeVerified: false,
+    });
+  }
   return out;
 }

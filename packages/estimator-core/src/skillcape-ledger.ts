@@ -1,8 +1,10 @@
 import { addQuantities, batchInputRequired, stockCanRun, SUPPLY_EPSILON, type CurrentMethod, type Quantities } from "./current-method-model.ts";
 import { createCurrentMethodsJob, type CurrentMethods } from "./current-methods.ts";
 import { registerCurrentCombatGates } from "./current-combat-methods.ts";
+import { reuseSkillDropTables } from "./current-skill-methods.ts";
+import type { PassiveStretch, PassiveEvent } from "./farming-township-sim.ts";
 import { emptySimModifiers, type SimModifiers } from "./mastery-sim.ts";
-import { xpForLevel, xpToLevel } from "./rates.ts";
+import { COOKING_GLOVE_BONUS_PCT, COOKING_GLOVE_CHARGE, unlockedMasteryActions, xpForLevel, xpToLevel } from "./rates.ts";
 import type { CapeRoute, CapeStep, CompletionSnapshot, EstimatorConfig } from "./types.ts";
 import type { RoutedUnlockEffect } from "./unlocks.ts";
 
@@ -17,6 +19,18 @@ const FISHING = "melvorD:Fishing";
 const PRAYER = "melvorD:Prayer";
 const SLAYER = "melvorD:Slayer";
 export const SLAYER_COINS = "melvorD:SlayerCoins";
+
+export const COMBAT_SKILL_IDS: Record<string, true> = {
+  "melvorD:Attack": true,
+  "melvorD:Strength": true,
+  "melvorD:Defence": true,
+  "melvorD:Hitpoints": true,
+  "melvorD:Ranged": true,
+  "melvorD:Magic": true,
+  "melvorD:Prayer": true,
+  "melvorD:Slayer": true,
+};
+const COMBAT_XP_TARGETS = [...Object.keys(COMBAT_SKILL_IDS), SUMMONING];
 
 /** Size-aware LRU working set used for memoized route states and plans. */
 export class BoundedWorkingSet<K, V> {
@@ -139,8 +153,14 @@ export interface MechanicalState {
   upgrades: readonly RouteUpgrade[];
 }
 
+interface LedgerOptions {
+  progression?: boolean;
+  /** Only the assured Cape projection excludes encounters as suppliers and training methods. */
+  skipCompletedCombat?: boolean;
+}
+
 export interface CapeLedgerFactory {
-  initial(): CapeLedger;
+  initial(options?: LedgerOptions): CapeLedger;
   refresh(state: CapeLedger, scope?: ReadonlySet<string>, allowCombat?: boolean): Generator<void, void>;
   nextBoundary(id: string, xp: number): number;
   actionOwners: Map<string, string>;
@@ -150,8 +170,15 @@ export interface CapeLedgerFactory {
 export interface CapeLedger {
   /** Forecasts share transitions but cannot be materialized as routes. */
   readonly forecastOnly: boolean;
+  /** Strict carried projections never turn expected rewards into spendable inventory. */
+  readonly progression: boolean;
+  readonly skipCompletedCombat: boolean;
   rate: MechanicalState;
   elapsed: number;
+  /** Union of elapsed intervals occupied by passive work, not active-only time. */
+  concurrentHours: number;
+  /** Import-time, one-shot events, ordered by their actual completion clocks. */
+  scheduled?: readonly { at: number; event: PassiveEvent }[];
   gp: number;
   xp: Record<string, number>;
   stock: Record<string, number>;
@@ -161,6 +188,11 @@ export interface CapeLedger {
   kills: Record<string, number>;
   clears: Record<string, number>;
   mastery: Record<string, number>;
+  pool: Record<string, number>;
+  /** Upper bounds for interval-dependent awards. Unclaimed tokens are not pool XP. */
+  masteryPossible: Record<string, number>;
+  poolPossible: Record<string, number>;
+  discovered: Set<string>;
   upgradedMastery: Set<string>;
   upgrades: RouteUpgrade[];
   harvests: Map<string, Harvest>;
@@ -185,25 +217,15 @@ export function copyLedger(state: CapeLedger, mode?: "forecast"): CapeLedger {
     trail: forecastOnly ? undefined : state.trail,
     xp: { ...state.xp }, stock: { ...state.stock }, earned: { ...state.earned },
     kills: { ...state.kills }, clears: { ...state.clears }, mastery: { ...state.mastery },
+    masteryPossible: { ...state.masteryPossible },
+    pool: { ...state.pool }, poolPossible: { ...state.poolPossible }, discovered: new Set(state.discovered),
     upgradedMastery: new Set(state.upgradedMastery), upgrades: [...state.upgrades], harvests: new Map(state.harvests),
   };
 }
 
 /** Virtual levels are display/progression only. Mechanical rate snapshots stop at 99. */
 export function capeLevel(xp: number, cap = 120): number {
-  if (xp < xpForLevel(99) || cap <= 99) return xpToLevel(xp + SUPPLY_EPSILON);
-  let lo = 99;
-  let hi = cap;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (xpForLevel(mid) <= xp + SUPPLY_EPSILON) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
-export function reachedXp(state: CapeLedger, id: string, xp: number): boolean {
-  return (state.xp[id] ?? 0) + SUPPLY_EPSILON >= xp;
+  return xpToLevel(xp, cap);
 }
 
 /** Separate plot categories may grow in parallel, but two crops cannot occupy the same plots. */
@@ -302,6 +324,9 @@ function settleBatchReservations(
   let changed = false;
   for (const reservation of Object.values(reservations)) {
     const { id, required, grossInput, grossOutput, bankedBefore, earnedDeltaAtStart } = reservation;
+    if (state.progression && grossOutput > SUPPLY_EPSILON && !id.startsWith("charge:") && !id.startsWith("unresolved:")) {
+      state.discovered.add(id);
+    }
     const net = grossOutput - grossInput;
     const stockDelta = net + required;
     const desiredEarnedDelta = net + Math.min(bankedBefore, grossInput);
@@ -316,9 +341,26 @@ function settleBatchReservations(
   if (changed) state.stockVersion += 1;
 }
 
-function receive(state: CapeLedger, method: CurrentMethod, batches: number): void {
-  addQuantities(state.xp, method.xp, batches);
-  if (method.masteryByAction) addQuantities(state.mastery, method.masteryByAction, batches);
+function receive(state: CapeLedger, method: CurrentMethod, batches: number, planted = false): void {
+  if (method.masteryByAction) {
+    if (!state.progression) addQuantities(state.mastery, method.masteryByAction, batches);
+    else for (const [id, amount] of Object.entries(method.masteryByAction)) {
+      const owner = state.rate.snapshot.skills[method.sourceId ?? ""] ??
+        Object.values(state.rate.snapshot.skills).find((skill) => skill.masteryActions.some((action) => action.id === id));
+      if (!owner) continue;
+      const low = (method.masteryPerActionRange?.min ?? amount) * batches;
+      const high = (method.masteryPerActionRange?.max ?? amount) * batches;
+      state.mastery[id] = (state.mastery[id] ?? 0) + low;
+      state.masteryPossible[id] = (state.masteryPossible[id] ?? 0) + high;
+      state.upgradedMastery.add(id);
+      const factor = (state.xp[owner.id] ?? 0) > xpForLevel(99) ? 0.5 : 0.25;
+      state.pool[owner.id] = Math.min(owner.effectiveMasteryPoolCap, (state.pool[owner.id] ?? owner.masteryPoolXp) + low * factor);
+      state.poolPossible[owner.id] = Math.min(owner.effectiveMasteryPoolCap,
+        (state.poolPossible[owner.id] ?? owner.masteryPoolXp) + high * factor);
+    }
+  }
+  if (!method.xpTransitionBlocker) addQuantities(state.xp, method.xp, batches);
+  if (planted && method.plantingXp) addQuantities(state.xp, method.plantingXp, -batches);
   state.gp += method.gp * batches;
   if (method.sourceId && method.sourceKind === "monster") {
     addQuantities(state.kills, { [method.sourceId]: batches }, 1);
@@ -341,17 +383,65 @@ function setup(state: CapeLedger, method: CurrentMethod, batches: number): strin
 }
 
 export function setTownshipClock(state: CapeLedger, method: CurrentMethod | undefined, asTraining: boolean): void {
-  if (!method) {
+  if (!method || method.progressionBlocker) {
     delete state.township;
     return;
   }
   state.township = { method, next: state.township?.next ?? state.elapsed + method.hours, asTraining };
 }
 
+/** Reserve the whole funded stretch before active work can spend its seeds. Awards wait for their events. */
+export function schedulePassiveStretch(state: CapeLedger, stretch: PassiveStretch): void {
+  let at = state.elapsed;
+  const scheduled = [...state.scheduled ?? []];
+  for (const event of stretch.events) {
+    for (const [id, count] of Object.entries(event.inputs ?? {})) spendStock(state, id, count);
+    at += event.wallHours;
+    scheduled.push({ at, event });
+  }
+  state.scheduled = scheduled.sort((a, b) => a.at - b.at);
+  advanceClock(state, 0);
+}
+
+/** Settle only guaranteed one-shot rewards, never an extrapolated next tick. */
+function settlePassiveEvent(state: CapeLedger, event: PassiveEvent): void {
+  const { skillId, actionId, productId, quantity } = event;
+  if (event.xp !== undefined) state.xp[skillId] = (state.xp[skillId] ?? 0) + event.xp;
+  if (actionId && event.actionMasteryXp !== undefined && event.poolMasteryXp !== undefined) {
+    state.mastery[actionId] = (state.mastery[actionId] ?? 0) + event.actionMasteryXp;
+    state.masteryPossible[actionId] = state.mastery[actionId];
+    state.upgradedMastery.add(actionId);
+    state.pool[skillId] = (state.pool[skillId] ?? 0) + event.poolMasteryXp;
+    state.poolPossible[skillId] = state.pool[skillId];
+  }
+  if (productId && quantity) {
+    state.discovered.add(productId);
+    if (!state.rate.snapshot.lockedItemIds?.includes(productId)) {
+      state.stock[productId] = (state.stock[productId] ?? 0) + quantity;
+      state.earned[productId] = (state.earned[productId] ?? 0) + quantity;
+      state.stockVersion++;
+    }
+  }
+}
 /** Receive all events whose elapsed clocks have completed, independently of active work. */
 export function advanceClock(state: CapeLedger, elapsed: number): void {
   const end = state.elapsed + elapsed;
   const township = state.township;
+  if (state.progression) {
+    let busyUntil = township ? end : state.elapsed;
+    if (state.scheduled?.length) {
+      busyUntil = Math.max(busyUntil, state.scheduled.at(-1)!.at);
+      let consumed = 0;
+      for (const { at, event } of state.scheduled) {
+        if (at > end) break;
+        settlePassiveEvent(state, event);
+        consumed++;
+      }
+      if (consumed) state.scheduled = state.scheduled.slice(consumed);
+    }
+    for (const harvest of state.harvests.values()) busyUntil = Math.max(busyUntil, harvest.ends);
+    state.concurrentHours += Math.min(end, busyUntil) - state.elapsed;
+  }
   if (township && township.next <= end + SUPPLY_EPSILON) {
     const method = township.method;
     const ticks = 1 + Math.floor((end - township.next + SUPPLY_EPSILON) / method.hours);
@@ -369,7 +459,7 @@ export function advanceClock(state: CapeLedger, elapsed: number): void {
     if (harvest.ends > end + SUPPLY_EPSILON) continue;
     const { method, batches, skillId, training, starts, ends } = harvest;
     const before = state.forecastOnly || skillId === undefined ? undefined : capeLevel(state.xp[skillId] ?? 0);
-    receive(state, method, batches);
+    receive(state, method, batches, true);
     settleBatchReservations(state, harvest.reservations);
     const attention = (method.activityHours ?? 0) * batches;
     if (training) state.trainingHours += attention;
@@ -396,22 +486,27 @@ export function nextHarvest(state: CapeLedger): number {
 
 export function townshipTickMethod(state: CapeLedger): CurrentMethod | undefined {
   if (state.rate.snapshot.townshipPopulation === undefined) return undefined;
-  return state.rate.methods.candidates.find((method) => method.id === "skill:melvorD:Township:tick");
+  return state.rate.methods.candidates.find((method) =>
+    method.id === "skill:melvorD:Township:tick" && !method.progressionBlocker
+  );
 }
 
 /** Keep the active Township clock at the current rate after a refresh. */
 export function syncTownshipClock(state: CapeLedger): void {
   if (!state.township) return;
   const fresh = state.rate.methods.candidates.find((method) => method.id === state.township!.method.id);
-  if (fresh) state.township = { ...state.township, method: fresh };
+  if (fresh?.progressionBlocker) delete state.township;
+  else if (fresh) state.township = { ...state.township, method: fresh };
 }
 
 export function startHarvest(
   state: CapeLedger, method: CurrentMethod, batches: number, skill: string | undefined, training: boolean, reason: string, activeScale: number
 ): boolean {
   const group = passiveGroup(state, method);
-  if (state.harvests.has(group) || affordableBatches(state, method, batches) < batches) return false;
+  if (method.progressionBlocker || (method.leadSkillIds.includes(FARMING) && batches !== 1) ||
+    state.harvests.has(group) || affordableBatches(state, method, batches) < batches) return false;
   const reservations = reserveBatchInputs(state, method, batches);
+  if (method.plantingXp) addQuantities(state.xp, method.plantingXp, batches);
   state.gp -= method.gpCost * batches;
   state.manual ||= !method.idleSafe;
   state.harvests.set(group, {
@@ -421,12 +516,19 @@ export function startHarvest(
   return true;
 }
 
+/** A free obstacle has no stock reservations or GP cost. Keep the same per-award arithmetic as runActive. */
+export function runFreeObstacle(state: CapeLedger, method: CurrentMethod, activeScale: number): void {
+  state.trainingHours += method.hours;
+  advanceClock(state, method.hours * activeScale);
+  receive(state, method, 1);
+}
+
 /** Settle active work and any concurrent clocks that finish during it. */
 export function runActive(
   state: CapeLedger, method: CurrentMethod, batches: number, kind: CapeStep["kind"], skill: string | undefined,
   reason: string, activeScale: number
 ): boolean {
-  if (affordableBatches(state, method, batches) < batches) return false;
+  if (method.progressionBlocker || affordableBatches(state, method, batches) < batches) return false;
   const from = state.forecastOnly || skill === undefined ? undefined : capeLevel(state.xp[skill] ?? 0);
   const starts = state.elapsed;
   const reservations = reserveBatchInputs(state, method, batches);
@@ -535,6 +637,7 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
     levels[skill.id] = Math.min(99, skill.level);
     const everyLevel = skill.isCombat || skill.id === THIEVING || skill.id === TOWNSHIP;
     thresholds.set(skill.id, everyLevel ? Array.from({ length: 98 }, (_, i) => i + 2) : [99]);
+    for (const level of skill.realmMasteryUnlockLevels ?? []) addThreshold(skill.id, level);
     for (const action of skill.masteryActions) {
       actionOwners.set(action.id, skill.id);
       addThreshold(skill.id, action.levelReq);
@@ -549,6 +652,12 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
     }
   }
   if (snapshot.slayerCoins > 0) stock[SLAYER_COINS] = snapshot.slayerCoins;
+  if (snapshot.activeCookingGloveCharges) stock[COOKING_GLOVE_CHARGE] = snapshot.activeCookingGloveCharges;
+  if (snapshot.activeCookingTablets) addQuantities(stock, snapshot.activeCookingTablets, 1);
+  const gemGloveCharges = (snapshot as CompletionSnapshot & { gemGloveCharges?: number }).gemGloveCharges;
+  if (gemGloveCharges && gemGloveCharges > 0) stock["charge:melvorD:Gem_Gloves"] = gemGloveCharges;
+  if (snapshot.miningGloveCharges && snapshot.miningGloveCharges > 0)
+    stock["charge:melvorD:Mining_Gloves"] = snapshot.miningGloveCharges;
   const potionTiers = new Map<string, number>();
   for (const entry of snapshot.potionCatalog ?? []) {
     for (const tier of entry.tiers) potionTiers.set(tier.itemId, tier.charges);
@@ -606,18 +715,23 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
   const cache = new BoundedWorkingSet<string, MechanicalState>(8, 96);
   const activeScale = 24 / Math.max(1, Math.min(24, config.dailyUptimeHours));
 
-  function initial(): CapeLedger {
+  function initial(options?: LedgerOptions): CapeLedger {
     const copy = { ...stock };
     return {
-      forecastOnly: false, rate: initialRate, elapsed: 0, gp: snapshot.gp, xp: { ...xp },
+      forecastOnly: false, progression: Boolean(options?.progression),
+      skipCompletedCombat: Boolean(options?.progression && options.skipCompletedCombat),
+      rate: initialRate, elapsed: 0, concurrentHours: 0, gp: snapshot.gp, xp: { ...xp },
       stock: copy, stockVersion: 0, earned: {}, kills: { ...kills },
-      clears: { ...clears }, mastery: {}, upgradedMastery: new Set(), upgrades: [], harvests: new Map(),
+      clears: { ...clears }, mastery: {}, masteryPossible: {}, pool: Object.fromEntries(Object.values(snapshot.skills).map((skill) => [skill.id, skill.masteryPoolXp])),
+      poolPossible: Object.fromEntries(Object.values(snapshot.skills).map((skill) => [skill.id, skill.masteryPoolXp])),
+      discovered: new Set(Object.values(snapshot.items).filter((item) => item.discovered).map((item) => item.id)),
+      upgradedMastery: new Set(), upgrades: [], harvests: new Map(),
       trainingHours: 0, prepHours: 0, manual: false, purchased: false, townElapsed: 0, townXp: 0, townGp: 0,
     };
   }
 
   function nextBoundary(id: string, xp: number): number {
-    const level = thresholds.get(id)?.find((candidate) => xp + SUPPLY_EPSILON < xpForLevel(candidate));
+    const level = thresholds.get(id)?.find((candidate) => xp <= xpForLevel(candidate));
     return level === undefined ? Infinity : xpForLevel(level);
   }
 
@@ -628,7 +742,7 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
     const nextLevels: Record<string, number> = {};
     for (const [id, boundaries] of thresholds) {
       let normalized = levels[id]!;
-      const actual = xpToLevel((state.xp[id] ?? 0) + SUPPLY_EPSILON);
+      const actual = xpToLevel(state.xp[id] ?? 0);
       for (const level of boundaries) {
         if (level > actual) break;
         if (level > normalized) normalized = level;
@@ -637,12 +751,25 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
       if (normalized !== before.levels[id]) changed.add(id);
     }
     const mastery: Record<string, number> = {};
+    const poolTiers: Record<string, number> = {};
     for (const id of state.upgradedMastery) {
       const owner = actionOwners.get(id);
       const action = owner && snapshot.skills[owner]?.masteryActions.find((entry) => entry.id === id);
       if (!owner || !action) continue;
-      mastery[id] = xpToLevel(Math.max(action.masteryXp, xpForLevel(action.masteryLevel)) + (state.mastery[id] ?? 0));
-      if (before.mastery[id] !== mastery[id]) changed.add(owner);
+      mastery[id] = Math.max(action.masteryLevel, xpToLevel(action.masteryXp + (state.mastery[id] ?? 0)));
+      if ((before.mastery[id] ?? action.masteryLevel) !== mastery[id]) changed.add(owner);
+      const skill = snapshot.skills[owner]!;
+      if (state.progression && skill.baseMasteryPoolCap > 0 && poolTiers[owner] === undefined) {
+        const pool = state.pool[owner] ?? skill.masteryPoolXp;
+        const previous = before.snapshot.skills[owner]!.masteryPoolXp;
+        let tier = 0;
+        for (const pct of [10, 25, 50, 95]) {
+          const target = skill.baseMasteryPoolCap * pct / 100;
+          if (pool >= target) tier = pct;
+          if ((pool >= target) !== (previous >= target)) changed.add(owner);
+        }
+        poolTiers[owner] = tier;
+      }
     }
     const dungeon: Record<string, number> = {};
     for (const [id, completed] of Object.entries(state.clears)) {
@@ -662,20 +789,23 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
     }).sort();
     const newItems = owned.join("|") !== before.owned.join("|");
     const newDungeons = JSON.stringify(sortedRecord(dungeon)) !== JSON.stringify(sortedRecord(before.dungeon));
-    const crossedCombatLevel = [...changed].some((id) =>
+    // The projection still needs encounter-specific blockers until every XP recipient,
+    // including Summoning via familiars, has strictly passed the level 99 threshold.
+    const omitCombat = state.skipCompletedCombat && COMBAT_XP_TARGETS.every((id) => (state.xp[id] ?? 0) > xpForLevel(99));
+    const crossedCombatLevel = !omitCombat && [...changed].some((id) =>
       combatLevels.get(id)?.some(({ level, equipmentId }) =>
         ((before.levels[id] ?? 1) >= level) !== (nextLevels[id]! >= level) &&
         (!equipmentId || savedEquipment.has(equipmentId) || owned.includes(equipmentId) ||
           Boolean(snapshot.items[equipmentId]?.bankQty || snapshot.items[equipmentId]?.equipped))
       )
     );
-    const crossedCombatDungeon = newDungeons && [...combatDungeons].some(([id, gates]) => {
+    const crossedCombatDungeon = !omitCombat && newDungeons && [...combatDungeons].some(([id, gates]) => {
       const saved = snapshot.dungeons[id]?.completions ?? 0;
       return [...gates].some((count) =>
         ((before.dungeon[id] ?? saved) >= count) !== ((dungeon[id] ?? saved) >= count)
       );
     });
-    const changedCombatOwnership = newItems && (
+    const changedCombatOwnership = !omitCombat && newItems && (
       owned.some((id) => combatOwned.has(id) && !before.owned.includes(id)) ||
       before.owned.some((id) => combatOwned.has(id) && !owned.includes(id))
     );
@@ -686,6 +816,9 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
       ...before.upgrades.filter((upgrade) => !nowUpgrades.has(upgrade.id)),
     ];
     const newUpgrades = upgradeDelta.length > 0;
+    const glovesSpent = Boolean(snapshot.activeCookingGloveCharges) && !(state.stock[COOKING_GLOVE_CHARGE] ?? 0);
+    const lastChargeUsed = glovesSpent && Boolean(before.snapshot.activeCookingGloveCharges);
+    if (lastChargeUsed) changed.add("melvorD:Cooking");
     if (!changed.size && !newItems && !newDungeons && !newUpgrades) return;
     let upgradeAffectsAll = false;
     if (scope) {
@@ -707,15 +840,19 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
       if (changed.has(SUMMONING)) { changed.add(FISHING); changed.add(THIEVING); }
       if (newItems) changed.add(FISHING);
     }
+    if (lastChargeUsed) changed.add("melvorD:Cooking");
     // Noncombat goals can suppress incidental combat stat updates, not availability changes.
-    const combat = crossedCombatLevel || crossedCombatDungeon || changedCombatOwnership ||
+    const combat = omitCombat ? "omit" : crossedCombatLevel || crossedCombatDungeon || changedCombatOwnership ||
       (allowCombat && (newItems || newDungeons || (!scope && upgradeAffectsAll) ||
         (!scope && upgradeDelta.some((upgrade) => (upgrade.effects?.length ?? 0) > 0)) ||
         [...changed].some((id) => snapshot.skills[id]?.isCombat || id === ATTACK || id === PRAYER || id === SLAYER || id === SUMMONING)));
     const key = JSON.stringify([
       allowCombat ? "c" : "nc",
+      omitCombat,
+      glovesSpent,
       sortedRecord(nextLevels),
       sortedRecord(mastery),
+      sortedRecord(poolTiers),
       sortedRecord(dungeon),
       owned,
       state.upgrades.map(({ id }) => id),
@@ -733,17 +870,56 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
       const level = nextLevels[id] ?? saved.level;
       const needsMastery = saved.masteryActions.some((action) => mastery[action.id] !== undefined);
       if (level === saved.level && !needsMastery) continue;
+      const masteryDelta = saved.masteryActions.reduce((sum, action) =>
+        sum + Math.max(0, (mastery[action.id] ?? action.masteryLevel) - action.masteryLevel), 0);
+      const pool = state.pool[id] ?? saved.masteryPoolXp;
+      const earnedPoolBonus = (pct: number, points = 5): number => {
+        const target = saved.baseMasteryPoolCap * pct / 100;
+        return saved.masteryPoolXp < target && pool >= target ? points : 0;
+      };
+      const wood = id === "melvorD:Woodcutting";
+      const smithing = id === "melvorD:Smithing";
+      const fletching = id === "melvorD:Fletching";
+      const intervalChange = fletching ? earnedPoolBonus(95, -200) : 0;
       skills[id] = {
-        ...saved, level, virtualLevel: level, xp: xpForLevel(level),
+        ...saved, level,
+        realmUnlockedMasteryActions: unlockedMasteryActions(saved, level),
+        masteryXpModPct: saved.masteryXpModPct + (wood || smithing || fletching || id === "melvorD:Agility" ? earnedPoolBonus(10) : 0),
+        flatIntervalModMs: saved.flatIntervalModMs + intervalChange,
+        preservationPct: saved.preservationPct + (smithing ? earnedPoolBonus(25) + earnedPoolBonus(50) : 0),
+        doublingPct: saved.doublingPct + (wood ? earnedPoolBonus(25) : smithing ? earnedPoolBonus(95, 10) : 0),
+        // A mastery-only rebuild must not turn an already earned post-99 level into 99.
+        virtualLevel: level === saved.level ? saved.virtualLevel : level,
+        xp: level === saved.level ? saved.xp : state.xp[id]!,
+        realmCurrentMasteryLevels: saved.realmCurrentMasteryLevels > 0
+          ? saved.realmCurrentMasteryLevels + masteryDelta : saved.realmCurrentMasteryLevels,
+        masteryPoolXp: pool,
         ...(needsMastery ? { masteryActions: saved.masteryActions.map((action) => {
-          const masteryLevel = mastery[action.id];
-          return masteryLevel === undefined ? action : { ...action, masteryLevel, masteryXp: xpForLevel(masteryLevel), currentIntervalMs: undefined };
+          const masteryLevel = mastery[action.id] ?? action.masteryLevel;
+          return !intervalChange && masteryLevel === action.masteryLevel ? action :
+            { ...action, masteryLevel, masteryXp: action.masteryXp + (state.mastery[action.id] ?? 0), currentIntervalMs: undefined };
         }) } : {}),
       };
     }
-    const items = owned.length ? { ...snapshot.items } : snapshot.items;
-    for (const id of owned) {
-      const item = snapshot.items[id];
+    const wood = snapshot.skills["melvorD:Woodcutting"];
+    const nest = snapshot.items["melvorD:Bird_Nest"];
+    const extraNest = wood && nest && wood.masteryPoolXp < wood.baseMasteryPoolCap * 0.95 &&
+      skills[wood.id]!.masteryPoolXp >= wood.baseMasteryPoolCap * 0.95;
+    // The item overlay depends only on gate ownership and the nest checkpoint.
+    // Reuse it after crossing, but never apply a snapshot upgrade twice.
+    const previousWood = before.snapshot.skills["melvorD:Woodcutting"];
+    const sameNest = !wood || !nest ||
+      (previousWood!.masteryPoolXp >= wood.baseMasteryPoolCap * 0.95) ===
+      (skills[wood.id]!.masteryPoolXp >= wood.baseMasteryPoolCap * 0.95);
+    const reuseItems = !newItems && sameNest && !before.upgrades.some((upgrade) => upgrade.applySnapshot);
+    const items = reuseItems ? before.snapshot.items : owned.length || extraNest ? { ...snapshot.items } : snapshot.items;
+    if (!reuseItems && extraNest) {
+      items[nest.id] = { ...nest, sources: nest.sources.map((source) =>
+        source.sourceId === wood.id && source.sourceName === "Woodcutting: Random product"
+          ? { ...source, quantity: source.quantity + 1 } : source) };
+    }
+    if (!reuseItems) for (const id of owned) {
+      const item = items[id];
       if (!item) continue;
       const fishingGate = snapshot.skillCatalog?.fishingAreas.some((area) => area.requiredItemId === id);
       items[id] = { ...item, discovered: true, bankQty: 1, equipped: item.equipped || Boolean(fishingGate),
@@ -762,12 +938,20 @@ export function createCapeLedger(snapshot: CompletionSnapshot, methods: CurrentM
       }
     }
     let updated: CompletionSnapshot = { ...snapshot, skills, items, dungeons, combatCatalog, fishingSecretAreaUnlocked: snapshot.fishingSecretAreaUnlocked || owned.includes(BOTTLE) };
-    const mods = newUpgrades ? emptySimModifiers() : before.mods;
-    if (newUpgrades) for (const upgrade of state.upgrades) {
-      upgrade.applyModifiers(mods);
+    const rebuildMods = newUpgrades || lastChargeUsed;
+    const mods = rebuildMods ? emptySimModifiers() : before.mods;
+    if (glovesSpent) {
+      updated.activeCookingGloveCharges = 0;
+      if (rebuildMods) mods.successfulCookChancePct = -COOKING_GLOVE_BONUS_PCT;
+    }
+    for (const upgrade of state.upgrades) {
+      if (rebuildMods) upgrade.applyModifiers(mods);
       if (upgrade.applySnapshot) updated = upgrade.applySnapshot(updated);
-    } else for (const upgrade of state.upgrades) if (upgrade.applySnapshot) updated = upgrade.applySnapshot(updated);
-    const job = createCurrentMethodsJob(updated, config, { previous: before.methods, skills: changed, combat, mods });
+    }
+    reuseSkillDropTables(before.snapshot, updated);
+    const job = createCurrentMethodsJob(updated, config, {
+      previous: before.methods, skills: changed, combat, mods, immutableCatalog: true,
+    });
     while (!job.stepBatch(0)) yield;
     const rate = { key, snapshot: updated, methods: job.methods, levels: nextLevels, mastery, dungeon, owned, mods, upgrades: [...state.upgrades] };
     if (cacheable) cache.set(key, rate, 1 + Math.ceil(rate.methods.candidates.length / 64));

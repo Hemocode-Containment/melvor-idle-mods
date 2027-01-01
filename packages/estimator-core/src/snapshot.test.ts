@@ -6,6 +6,41 @@ import {
 } from "./snapshot.ts";
 
 describe("snapshot", () => {
+  it("captures shaft alternatives as distinct paid sources, never a free source", () => {
+    const shafts = { id: "melvorF:Arrow_Shafts", namespace: "melvorF", name: "Shafts" };
+    const normal = { id: "melvorD:Normal_Logs" };
+    const redwood = { id: "melvorD:Redwood_Logs" };
+    const fletching = {
+      id: "melvorD:Fletching", namespace: "melvorD", name: "Fletching", level: 99, hasMastery: true,
+      actions: { allObjects: [{ ...shafts, product: shafts, baseQuantity: 15, alternativeCosts: [
+        { itemCosts: [{ item: normal, quantity: 1 }], quantityMultiplier: 1 },
+        { itemCosts: [{ item: redwood, quantity: 1 }], quantityMultiplier: 9 },
+      ] }] },
+    };
+    const snap = captureCompletionSnapshot({
+      skills: { allObjects: [fletching] }, items: { allObjects: [shafts] },
+    } as unknown as Game);
+    expect(snap.items[shafts.id]!.sources).toMatchObject([
+      { inputs: [{ itemId: normal.id, quantity: 1 }], quantity: 15 },
+      { inputs: [{ itemId: redwood.id, quantity: 1 }], quantity: 135 },
+    ]);
+  });
+
+  it("withholds malformed shaft alternatives without removing ordinary free gathering", () => {
+    const shafts = { id: "melvorF:Arrow_Shafts", namespace: "melvorF", name: "Shafts" };
+    const ore = { id: "melvorD:Ore", namespace: "melvorD", name: "Ore" };
+    const fletching = { id: "melvorD:Fletching", namespace: "melvorD", name: "Fletching", level: 99,
+      hasMastery: true, actions: { allObjects: [
+        { ...shafts, product: shafts, alternativeCosts: [{ itemCosts: [], quantityMultiplier: 1 }] },
+      ] } };
+    const mining = { id: "melvorD:Mining", namespace: "melvorD", name: "Mining", level: 99,
+      hasMastery: true, actions: { allObjects: [{ ...ore, product: ore, alternativeCosts: [] }] } };
+    const snap = captureCompletionSnapshot({
+      skills: { allObjects: [fletching, mining] }, items: { allObjects: [shafts, ore] },
+    } as unknown as Game);
+    expect(snap.items[shafts.id]!.sources).toEqual([]);
+    expect(snap.items[ore.id]!.sources).toHaveLength(1);
+  });
   it("captures Freeze as a stun without misclassifying Frostburn", () => {
     const elementalImpact = (kind: "Frostburn" | "Freeze") => ({
       attack: {
@@ -34,6 +69,33 @@ describe("snapshot", () => {
       { id: "melvorF:ElementalImpactFrostburn", chance: 5, stunChance: 0, stunTurns: 0 },
       { id: "melvorF:ElementalImpactFreeze", chance: 5, stunChance: 100, stunTurns: 1 },
     ]);
+  });
+
+  it("keeps Lemon Cake in the item log without granting a mastery level or assuming its recipe is unlocked", () => {
+    const cake = { id: "melvorF:Lemon_Cake", namespace: "melvorF", name: "Lemon Cake" };
+    const shrimp = { id: "melvorD:Shrimp", namespace: "melvorD", name: "Shrimp" };
+    const cooking = {
+      id: "melvorD:Cooking",
+      namespace: "melvorD",
+      name: "Cooking",
+      level: 99,
+      hasMastery: true,
+      actions: { allObjects: [
+        { ...cake, hasMastery: false, product: cake },
+        { ...shrimp, hasMastery: true, product: shrimp },
+        { id: "melvorD:Trout", namespace: "melvorD" },
+      ] },
+    };
+    const snap = captureCompletionSnapshot({
+      skills: { allObjects: [cooking] },
+      items: { allObjects: [cake, shrimp] },
+    } as unknown as Game);
+    const skill = snap.skills[cooking.id]!;
+    expect(skill.masteryActions.map((action) => action.id)).toEqual([shrimp.id, "melvorD:Trout"]);
+    expect(skill.realmCurrentMasteryLevels).toBe(2);
+    expect(snap.items[cake.id]?.sources).toEqual([]);
+    expect(snap.items[shrimp.id]?.sources).toContainEqual(expect.objectContaining({ sourceId: cooking.id }));
+    expect(snap.currentProgress.masteryMax).toBe(54_945);
   });
 
   it("asks the live game for realm-scoped skill modifiers", () => {
@@ -266,7 +328,7 @@ describe("snapshot", () => {
       completion: {
         totalProgressBaseGame: 62.5,
         skillLevelProgress: { currentCount: mockMap([["melvorD", 85]]), maximumCount: mockMap([["melvorD", 2376]]) },
-        masteryProgress: { currentCount: mockMap([["melvorD", 1]]), maximumCount: mockMap([["melvorD", 55044]]) },
+        masteryProgress: { currentCount: mockMap([["melvorD", 1]]), maximumCount: mockMap([["melvorD", 990]]) },
         itemProgress: { currentCount: mockMap([["melvorD", 1]]), maximumCount: mockMap([["melvorD", 1281]]) },
         monsterProgress: { currentCount: mockMap([["melvorD", 0]]), maximumCount: mockMap([["melvorD", 161]]) },
         petProgress: { currentCount: mockMap([["melvorD", 0]]), maximumCount: mockMap([["melvorD", 56]]) },
@@ -274,6 +336,7 @@ describe("snapshot", () => {
     } as unknown as Game;
 
     const snap = captureCompletionSnapshot(mockGame);
+    expect(snap.currentProgress.masteryMax).toBe(990);
     expect(snap.isHardcore).toBe(true);
     expect(snap.isSupportedMode).toBe(true);
     expect(snap.hasExpansionsActive).toBe(true);
@@ -1347,6 +1410,11 @@ describe("snapshot", () => {
     const snap2 = captureCompletionSnapshot(mockGame);
     const topazSrc2 = snap2.items["melvorD:Topaz"]?.sources.find((s) => s.sourceName === "Mining: Gem drop");
     expect(topazSrc2?.probability).toBeCloseTo(0.055, 6);
+    modifiers.miningGemChance = 199;
+    const capped = captureCompletionSnapshot(mockGame);
+    expect(capped.items["melvorD:Topaz"]?.sources.find((s) => s.sourceName === "Mining: Gem drop")?.probability)
+      .toBeCloseTo(0.5);
+    expect(capped.globalModifiers.miningGemChanceBonusPct).toBe(199);
   });
 
   it("keeps Summoning alternatives and currencies separate from shards and captures live reductions", () => {
@@ -1456,6 +1524,8 @@ describe("snapshot", () => {
     ]);
     expect(monkey?.nonShardOptions).toEqual([{ itemId: "melvorF:Silver_Topaz_Ring", quantity: 6 }]);
     expect(monkey?.currencyCosts).toEqual([]);
+    expect(monkey?.capturedMasteryLevel).toBe(monkey?.masteryLevel);
+    expect(monkey?.capturedPoolPct).toBeDefined();
     expect(monkey?.summoningCostModifiers).toEqual({
       shardCostReductionPct: 10,
       nonShardCostReductionPct: 15,

@@ -148,6 +148,324 @@ function bankBudget(snapshot: CompletionSnapshot): Map<string, number> {
 }
 
 describe("simulateSkillMastery", () => {
+  it("prices alternative baskets and switches funded shaft inputs without inventing logs", () => {
+    const shafts = action({
+      id: "melvorF:Arrow_Shafts", name: "Arrow Shafts", productId: "melvorF:Arrow_Shafts", productQty: 15,
+      alternativeCosts: [
+        { itemCosts: [{ itemId: "melvorD:Normal_Logs", quantity: 1 }], quantityMultiplier: 1 },
+        { itemCosts: [{ itemId: "melvorD:Redwood_Logs", quantity: 1 }], quantityMultiplier: 9 },
+      ],
+    });
+    const fletching = makeSkill({ id: "melvorD:Fletching", masteryActions: [shafts] });
+    const wood = makeSkill({ id: "melvorD:Woodcutting", masteryActions: [
+      action({ id: "normal", name: "Normal", productId: "melvorD:Normal_Logs", baseIntervalMs: 3000 }),
+      action({ id: "redwood", name: "Redwood", productId: "melvorD:Redwood_Logs", baseIntervalMs: 6000 }),
+    ] });
+    const snapshot = makeSnapshot([fletching, wood]);
+    const prices = computeItemUnitHours(snapshot, emptySimModifiers());
+    expect(prices.get(shafts.productId!)).toBeGreaterThan(0);
+    expect(prices.get(shafts.productId!)).toBeLessThan(6000 / 3_600_000);
+    const result = simulateSkillMastery({
+      snapshot, skill: fletching, mods: emptySimModifiers(), unitHours: prices,
+      bankBudget: new Map([["melvorD:Normal_Logs", 5], ["melvorD:Redwood_Logs", 1]]),
+      stopAtPoolPct: 0.0001,
+    });
+    const first = result.plan.steps[0]!;
+    expect(first.bankNote).toContain("Redwood");
+    expect(result.consumed.get("melvorD:Redwood_Logs")).toBeGreaterThan(0);
+    expect(result.produced?.get(shafts.productId!)).toBeGreaterThan(15);
+    const noLogs = simulateSkillMastery({
+      snapshot, skill: fletching, mods: emptySimModifiers(), unitHours: new Map(),
+      bankBudget: new Map(), stopAtPoolPct: 0.0001,
+    });
+    expect(noLogs.plan.steps).toHaveLength(0);
+    expect(noLogs.blocker).toContain("funded");
+  });
+
+  it("keeps each funded alternative paired with its yield when stock switches", () => {
+    const shafts = action({ id: "melvorF:Arrow_Shafts", name: "Shafts",
+      productId: "melvorF:Arrow_Shafts", productQty: 15, alternativeCosts: [
+        { itemCosts: [{ itemId: "melvorD:Normal_Logs", quantity: 1 }], quantityMultiplier: 1 },
+        { itemCosts: [{ itemId: "melvorD:Redwood_Logs", quantity: 1 }], quantityMultiplier: 9 },
+      ] });
+    const skill = makeSkill({ id: "melvorD:Fletching", masteryActions: [shafts] });
+    const snapshot = makeSnapshot([skill]);
+    const result = simulateSkillMastery({ snapshot, skill, mods: emptySimModifiers(), unitHours: new Map(),
+      bankBudget: new Map([["melvorD:Normal_Logs", 1], ["melvorD:Redwood_Logs", 1]]),
+      stopAtPoolPct: 1 });
+    expect(result.plan.steps).toHaveLength(2);
+    expect(result.plan.steps[0]!.bankNote).toContain("Redwood");
+    expect(result.plan.steps[1]!.bankNote).toContain("Normal");
+    expect(result.consumed.get("melvorD:Redwood_Logs")).toBe(1);
+    expect(result.consumed.get("melvorD:Normal_Logs")).toBe(1);
+    expect(result.produced?.get(shafts.productId!)).toBe(150);
+    expect(result.blocker).toContain("funded");
+    skill.preservationPct = 50;
+    const preserved = simulateSkillMastery({ snapshot, skill, mods: emptySimModifiers(), unitHours: new Map(),
+      bankBudget: new Map([["melvorD:Redwood_Logs", 1]]), stopAtPoolPct: 1 });
+    expect(preserved.plan.steps[0]!.actionsCount).toBe(1);
+    expect(preserved.produced?.get(shafts.productId!)).toBe(135);
+    expect(preserved.blocker).toContain("funded");
+  });
+
+  it("does not price alternative or dependent products through unknown or circular inputs", () => {
+    const shafts = action({ id: "melvorF:Arrow_Shafts", name: "Shafts", productId: "melvorF:Arrow_Shafts",
+      productQty: 15, alternativeCosts: [{ itemCosts: [{ itemId: "test:Unknown", quantity: 1 }], quantityMultiplier: 1 }] });
+    const dependent = action({ id: "test:Arrows", name: "Arrows", productId: "test:Arrows",
+      inputs: [{ itemId: shafts.productId!, quantity: 15 }] });
+    const loop = action({ id: "test:Loop", name: "Loop", productId: "test:Unknown",
+      inputs: [{ itemId: dependent.productId!, quantity: 1 }] });
+    const skill = makeSkill({ id: "melvorD:Fletching", masteryActions: [shafts, dependent, loop] });
+    const prices = computeItemUnitHours(makeSnapshot([skill]), emptySimModifiers());
+    expect(prices.has(shafts.productId!)).toBe(false);
+    expect(prices.has(dependent.productId!)).toBe(false);
+    expect(prices.has(loop.productId!)).toBe(false);
+  });
+
+  it("blocks downstream mastery if shaft costs cannot be priced or funded", () => {
+    const shafts = action({ id: "melvorF:Arrow_Shafts", name: "Shafts", productId: "melvorF:Arrow_Shafts",
+      alternativeCosts: [{ itemCosts: [{ itemId: "test:Missing", quantity: 1 }], quantityMultiplier: 1 }] });
+    const arrows = action({ id: "test:Arrows", name: "Arrows", productId: "test:Arrows",
+      inputs: [{ itemId: shafts.productId!, quantity: 15 }] });
+    const flt = makeSkill({ id: "melvorD:Fletching", masteryActions: [arrows] });
+    const shaftSkill = makeSkill({ id: "test:Producer", masteryActions: [shafts] });
+    const snapshot = makeSnapshot([flt, shaftSkill]);
+    const result = simulateSkillMastery({ snapshot, skill: flt, mods: emptySimModifiers(),
+      unitHours: computeItemUnitHours(snapshot, emptySimModifiers()), stopAtPoolPct: 0.0001 });
+    expect(result.plan.steps).toHaveLength(0);
+    expect(result.blocker).toContain("alternative ingredient production cost");
+  });
+  it("runs the built Agility prefix in order and stops between obstacle awards", () => {
+    const cargo = action({ id: "cargo", name: "Cargo", baseIntervalMs: 4000, baseXp: 8 });
+    const rope = action({ id: "rope", name: "Rope", baseIntervalMs: 7000, baseXp: 13 });
+    const later = action({ id: "later", name: "Later", baseIntervalMs: 1000, baseXp: 100 });
+    const skill = makeSkill({ id: "melvorD:Agility", masteryActions: [cargo, rope, later],
+      realmTotalMasteryActions: 79, realmUnlockedMasteryActions: 54, realmCurrentMasteryLevels: 79,
+      masteryXpModPct: 0, masteryTokenChancePct: 0, masteryPoolXp: 0,
+      baseMasteryPoolCap: 39_500_000, effectiveMasteryPoolCap: 39_500_000 });
+    const snapshot = makeSnapshot([skill]);
+    snapshot.agilityBuiltObstacleIds = ["cargo", "rope", "later"];
+    const obstacle = (id: string, category: number, ms: number, xp: number) => ({
+      id, name: id, category, level: 1, baseIntervalMs: ms, baseXp: xp, gpReward: 0,
+      liveGpCost: 0, liveItemCosts: [], modifiers: [],
+    });
+    snapshot.agilityCatalog = { obstacles: [
+      obstacle("later", 3, 1000, 100), obstacle("rope", 1, 7000, 13), obstacle("cargo", 0, 4000, 8),
+    ], pillars: [] };
+    const run = (pool: number) => simulateSkillMastery({ snapshot, skill, mods: emptySimModifiers(),
+      unitHours: new Map(), stopAtPoolPct: pool / skill.baseMasteryPoolCap * 100 });
+    const first = run(1);
+    expect(first.reachedTarget).toBe(true);
+    expect(first.plan.steps.map((step) => step.actionId)).toEqual(["cargo"]);
+    expect(first.residualActiveHours).toBeCloseTo(4 / 3600, 10);
+    expect(first.finalPoolPct * skill.baseMasteryPoolCap / 100).toBeCloseTo(8.445454545454545, 9);
+
+    const third = run(24);
+    expect(third.reachedTarget).toBe(true);
+    expect(third.plan.steps.map((step) => step.actionId)).toEqual(["cargo", "rope", "cargo"]);
+    expect(third.residualActiveHours).toBeCloseTo(15 / 3600, 10);
+    expect(third.finalPoolPct * skill.baseMasteryPoolCap / 100)
+      .toBeCloseTo(8.445454545454545 * 2 + 14.779545454545456, 9);
+
+    // The crossing action is credited at its old interval; do not project the
+    // next lap with a stale captured interval after the mastery-10 reduction.
+    cargo.masteryLevel = 9;
+    cargo.masteryXp = xpForLevel(10) - 0.5;
+    skill.realmCurrentMasteryLevels = 87;
+    const tier = run(100);
+    expect(tier.reachedTarget).toBe(false);
+    expect(tier.blocker).toContain("mastery 10");
+    expect(tier.plan.steps.map((step) => step.actionId)).toEqual(["cargo"]);
+    expect(tier.residualActiveHours).toBeCloseTo(4 / 3600, 10);
+    expect(tier.finalPoolPct * skill.baseMasteryPoolCap / 100)
+      .toBeCloseTo(143.40138089758352 / 2, 9);
+  });
+
+  it.each([
+    [1, 0, undefined, 0],
+    [1.5, 1, 99, 1.5],
+  ])("requires the exact pool price at mastery 99: pool %s", (pool, targets, endLevel, cost) => {
+    const tree = action({ id: "tree", name: "Tree", levelReq: 99, masteryLevel: 98,
+      masteryXp: xpForLevel(99) - 0.5 });
+    const skill = makeSkill({ id: "melvorD:Woodcutting", level: 1, xp: 0,
+      masteryActions: [tree], masteryPoolXp: pool, masteryTokenChancePct: 0,
+      poolBonuses: [{ percent: 95, modifiers: [{ modifierId: "melvorD:currencyGain", value: 1 }] }] });
+    const result = simulateSkillMastery({ snapshot: makeSnapshot([skill]), skill,
+      mods: emptySimModifiers(), unitHours: new Map() });
+    expect(result.plan.poolTargets).toHaveLength(targets);
+    if (targets) expect(result.plan.poolTargets[0]).toMatchObject({ toLevel: endLevel, poolXpSpent: cost });
+    expect(result.plan.steps).toHaveLength(0);
+  });
+
+  it("keeps a pool checkpoint while spending an exact fractional excess", () => {
+    const first = action({ id: "first", name: "First", levelReq: 99, masteryLevel: 98,
+      masteryXp: xpForLevel(99) - 0.5 });
+    const second = action({ id: "second", name: "Second", levelReq: 99, masteryLevel: 98,
+      masteryXp: xpForLevel(99) - 10 });
+    const skill = makeSkill({ id: "melvorD:Woodcutting", level: 1, xp: 0,
+      masteryActions: [first, second], masteryPoolXp: 6.5, masteryTokenChancePct: 0,
+      baseMasteryPoolCap: 10, effectiveMasteryPoolCap: 10,
+      poolBonuses: [{ percent: 50, modifiers: [{ modifierId: "melvorD:masteryXP", value: 5 }] }] });
+    const result = simulateSkillMastery({ snapshot: makeSnapshot([skill]), skill,
+      mods: emptySimModifiers(), unitHours: new Map() });
+    expect(result.plan.poolTargets).toHaveLength(1);
+    expect(result.plan.poolTargets[0]).toMatchObject({ actionId: "first", toLevel: 99, poolXpSpent: 1.5 });
+    expect(result.finalPoolPct).toBe(50);
+  });
+
+  it("buys multiple levels at the final table value plus one, without partial purchases", () => {
+    const tree = action({ id: "tree", name: "Tree", levelReq: 99, masteryLevel: 9,
+      masteryXp: xpForLevel(10) - 0.5 });
+    const skill = makeSkill({ id: "melvorD:Woodcutting", level: 1, xp: 0,
+      masteryActions: [tree], masteryPoolXp: 1_000, masteryTokenChancePct: 0,
+      poolBonuses: [{ percent: 95, modifiers: [{ modifierId: "melvorD:currencyGain", value: 1 }] }] });
+    const result = simulateSkillMastery({ snapshot: makeSnapshot([skill]), skill,
+      mods: emptySimModifiers(), unitHours: new Map() });
+    const target = result.plan.poolTargets[0]!;
+    expect(target.toLevel).toBe(14);
+    expect(target.poolXpSpent).toBe(954.5);
+    expect(result.finalPoolPct * skill.baseMasteryPoolCap / 100).toBeCloseTo(45.5, 8);
+  });
+
+  it("preserves captured completion even when synthetic XP equals the table", () => {
+    const tree = action({ id: "tree", name: "Tree", masteryLevel: 99, masteryXp: xpForLevel(99) });
+    const skill = makeSkill({ id: "melvorD:Woodcutting", masteryActions: [tree], masteryTokenChancePct: 0 });
+    const result = simulateSkillMastery({ snapshot: makeSnapshot([skill]), skill,
+      mods: emptySimModifiers(), unitHours: new Map() });
+    expect(result.reachedTarget).toBe(true);
+    expect(result.plan.remainingActionsCount).toBe(0);
+    expect(result.plan.steps).toHaveLength(0);
+  });
+
+  it("averages separately rounded Cave Fish intervals with the Amulet of Fishing", () => {
+    const fish = action({
+      id: "melvorD:Raw_Cave_Fish", name: "Raw Cave Fish", baseIntervalMs: 11500, currentIntervalMs: 9750,
+      fishingInterval: { minMs: 8000, maxMs: 15000, modifierPct: -15, flatMs: 0 },
+    });
+    const skill = makeSkill({ id: "melvorD:Fishing", masteryActions: [fish], intervalModPct: -15 });
+    // The amulet modifies the bounds to 6800 and 12750 ms, not the base mean to 9750 ms.
+    expect(effectiveActionIntervalMs(skill, fish, emptySimModifiers(), false)).toBe(9775);
+  });
+
+  it("adds captured and projected Fishing modifiers before halving and rounding each endpoint", () => {
+    const fish = action({
+      id: "melvorD:Raw_Cave_Fish", name: "Raw Cave Fish", baseIntervalMs: 11500,
+      fishingInterval: { minMs: 8000, maxMs: 15000, modifierPct: -15, flatMs: 100 },
+    });
+    const skill = makeSkill({
+      id: "melvorD:Fishing", masteryActions: [fish], intervalModPct: -15, flatIntervalModMs: 100,
+    });
+    const mods = emptySimModifiers();
+    mods.globalIntervalPct = -3;
+    mods.skillIntervalBonusPct[skill.id] = -2;
+    mods.skillFlatIntervalMs[skill.id] = 60;
+    // Total percent: -15 - 3 - 2 - 1 = -21%; total flat: 100 + 60 + 25 = 185 ms.
+    // (8000 × 0.79 + 185) / 2 = 3252.5 → 3250; (15000 × 0.79 + 185) / 2 = 6017.5 → 6000.
+    expect(effectiveActionIntervalMs(skill, fish, mods, true, { dynamicPct: -1, dynamicFlatMs: 25 }))
+      .toBe((3250 + 6000) / 2);
+  });
+
+  it("applies the Woodcutting 99 interval reduction only after the crossing", () => {
+    const tree = action({ id: "tree", name: "Tree", masteryLevel: 98, baseIntervalMs: 3000,
+      currentIntervalMs: 3000 });
+    const skill = makeSkill({ id: "melvorD:Woodcutting", masteryActions: [tree] });
+    const mods = emptySimModifiers();
+    expect(effectiveActionIntervalMs(skill, tree, mods, false, { level: 98 })).toBe(3000);
+    expect(effectiveActionIntervalMs(skill, tree, mods, false, { level: 99 })).toBe(2800);
+    const captured99 = { ...tree, masteryLevel: 99, currentIntervalMs: 2800 };
+    expect(effectiveActionIntervalMs(skill, captured99, mods, false, { level: 99 })).toBe(2800);
+  });
+
+  it("uses full old-level awards when a skill and mastery action land exactly on 99 XP", () => {
+    const threshold = xpForLevel(99);
+    const gain = masteryXpPerAction({ unlockedActions: 1, totalCurrentMasteryLevels: 98,
+      trueMaxMasteryLevels: 99, trueTotalActions: 1, actionMasteryLevel: 98,
+      modifiedIntervalMs: 1700, masteryXpModPct: 0, skillLevel: 98 }).actionMasteryXp;
+    const recipe = action({ id: "recipe", name: "Recipe", masteryLevel: 98,
+      masteryXp: threshold - gain, baseXp: 10 });
+    const skill = makeSkill({ id: "melvorD:Runecrafting", level: 98, xp: threshold - 10,
+      masteryActions: [recipe], realmCurrentMasteryLevels: 98, masteryXpModPct: 0,
+      realmUnlockedMasteryActions: 1, realmTotalMasteryActions: 1,
+      masteryTokenChancePct: 0, masteryPoolXp: 0, baseMasteryPoolCap: 100_000,
+      effectiveMasteryPoolCap: 100_000,
+      poolBonuses: [{ percent: 95, modifiers: [{ modifierId: "melvorD:currencyGain", value: 1 }] }] });
+    const snapshot = makeSnapshot([skill]);
+    const run = (count: number) => simulateSkillMastery({ snapshot, skill, mods: emptySimModifiers(),
+      unitHours: new Map(), stopAtPoolPct: (gain * count / 4) / skill.baseMasteryPoolCap * 100 });
+    const one = run(1);
+    expect(one.plan.steps[0]).toMatchObject({ actionsCount: 1, fromLevel: 98, toLevel: 98 });
+    const two = run(2);
+    expect(two.plan.steps[0]).toMatchObject({ actionsCount: 2, fromLevel: 98, toLevel: 99 });
+    expect(two.finalPoolPct * skill.baseMasteryPoolCap / 100).toBeCloseTo(gain / 2, 8);
+  });
+
+  it.each([10, 20, 30, 40, 50, 60, 70, 80, 90])("uses the old log chance on the mastery %i cut", (level) => {
+    const tree = action({ id: "melvorD:Normal", name: "Normal", baseIntervalMs: 3000, productId: "logs",
+      masteryLevel: level - 1, masteryXp: xpForLevel(level) - 0.5 });
+    const skill = makeSkill({ id: "melvorD:Woodcutting", masteryActions: [tree], masteryXpModPct: 0,
+      level: 98, xp: xpForLevel(98) + 1, realmTotalMasteryActions: 20, realmUnlockedMasteryActions: 11,
+      realmCurrentMasteryLevels: 11 + 9 * (level - 1), masteryPoolXp: 1.5, masteryTokenChancePct: 0,
+      baseMasteryPoolCap: 10_000_000, effectiveMasteryPoolCap: 10_000_000 });
+    const result = simulateSkillMastery({ snapshot: makeSnapshot([skill]), skill, mods: emptySimModifiers(),
+      unitHours: new Map(), stopAtPoolPct: 0.00002 });
+    expect(result.blocker).toBeUndefined();
+    expect(result.plan.steps[0]).toMatchObject({ actionsCount: 1, fromLevel: level - 1, toLevel: level });
+    expect(result.produced?.get("logs")).toBeCloseTo(1 + (level / 10 - 1) * 0.05, 9);
+  });
+
+  it.each([[10, 3.166666666666667], [25, 3.325]])("uses pre-cut rates at the %i%% pool checkpoint", (pct, gain) => {
+    const tree = action({ id: "melvorD:Normal", name: "Normal", baseIntervalMs: 3000, productId: "logs",
+      masteryLevel: 1, masteryXp: xpForLevel(2) - 0.5 });
+    const skill = makeSkill({ id: "melvorD:Woodcutting", masteryActions: [tree], masteryXpModPct: pct === 10 ? 0 : 5,
+      level: 98, xp: xpForLevel(98) + 1, realmTotalMasteryActions: 20, realmUnlockedMasteryActions: 11,
+      realmCurrentMasteryLevels: 20, masteryPoolXp: pct * 100_000 - 0.5, masteryTokenChancePct: 0,
+      baseMasteryPoolCap: 10_000_000, effectiveMasteryPoolCap: 10_000_000,
+      poolBonuses: [{ percent: pct, modifiers: [{ modifierId: pct === 10 ? "melvorD:masteryXP" : "melvorD:skillItemDoublingChance", value: 5 }] }] });
+    const result = simulateSkillMastery({ snapshot: makeSnapshot([skill]), skill, mods: emptySimModifiers(),
+      unitHours: new Map(), stopAtPoolPct: pct });
+    expect(result.blocker).toBeUndefined();
+    expect(result.finalPoolPct * 100_000).toBeCloseTo(skill.masteryPoolXp + gain / 4, 7);
+    expect(result.produced?.get("logs")).toBe(1);
+  });
+
+  it.each([49, 64])("credits the whole catch at mastery %i before the mastery and pool thresholds", (level) => {
+    const salmon = action({ id: "melvorD:Raw_Salmon", name: "Salmon", productId: "melvorD:Raw_Salmon",
+      masteryLevel: level, masteryXp: xpForLevel(level + 1) - 1, baseXp: 40, baseIntervalMs: 7000 });
+    const skill = makeSkill({ id: "melvorD:Fishing", masteryActions: [salmon], masteryTokenChancePct: 0,
+      baseMasteryPoolCap: 20_000_000, effectiveMasteryPoolCap: 20_000_000, masteryPoolXp: 4_999_999 });
+    const snapshot = makeSnapshot([skill]);
+    snapshot.skillCatalog = {
+      fishingAreas: [{ id: "melvorD:LemvorPier", name: "Pier", isSecret: false,
+        fishChance: 70, junkChance: 29, specialChance: 1, fishIds: [salmon.id] }],
+      fishingSpecialWeights: [], miningGemWeights: [], herbloreTierMasteryLevels: [], summoningMarkLevels: [],
+    };
+    const result = simulateSkillMastery({ snapshot, skill, mods: emptySimModifiers(), unitHours: new Map(), stopAtPoolPct: 25 });
+    expect(result.reachedTarget).toBe(true);
+    expect(result.blocker).toBeUndefined();
+    expect(result.plan.steps[0]).toMatchObject({ actionsCount: 1, fromLevel: level, toLevel: level + 1 });
+    expect(result.residualActiveHours).toBeCloseTo(7 / 3600, 9);
+    expect(result.finalPoolPct).toBeGreaterThan(25);
+    expect(result.produced?.get(salmon.id)).toBeCloseTo(0.70 * (1 + level * 0.004), 9);
+  });
+
+  it("uses verified production mastery tiers instead of linear approximations", () => {
+    const rock = action({ id: "melvorD:Rock", name: "Rock" });
+    const wood = makeSkill({ id: "melvorD:Woodcutting", masteryActions: [rock] });
+    const smith = makeSkill({ id: "melvorD:Smithing", masteryActions: [rock] });
+    const mods = emptySimModifiers();
+    for (const [level, bonus] of [[1, 0], [9, 0], [10, 5], [29, 10], [90, 45], [99, 45]] as const) {
+      expect(actionDoublingMultiplier(wood, rock, mods, level)).toBeCloseTo(1 + bonus / 100);
+    }
+    for (const [level, bonus] of [[9, 0], [10, 5], [29, 5], [30, 10], [90, 25], [99, 35]] as const) {
+      expect(actionDoublingMultiplier(smith, rock, mods, level)).toBeCloseTo(1 + bonus / 100);
+    }
+    const copper = action({ id: "melvorD:Copper", name: "Copper", masteryLevel: 9, masteryXp: xpForLevel(10) - 1 });
+    const mining = makeSkill({ id: "melvorD:Mining", masteryActions: [copper] });
+    const result = simulateSkillMastery({
+      snapshot: makeSnapshot([mining]), skill: mining, mods, unitHours: new Map(),
+    });
+    expect(result.blocker).toContain("Copper mastery 10");
+  });
   it("applies Mining mastery tiers once on top of skill and route doubling", () => {
     const rock = action({ id: "melvorD:Copper_Ore", name: "Copper", productId: "melvorD:Copper_Ore" });
     const skill = makeSkill({ id: "melvorD:Mining", masteryActions: [rock], doublingPct: 5 });
@@ -181,13 +499,35 @@ describe("simulateSkillMastery", () => {
       fishingSpecialWeights: [], miningGemWeights: [], herbloreTierMasteryLevels: [], summoningMarkLevels: [],
     };
     let prices = computeItemUnitHours(snapshot, emptySimModifiers());
-    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.7 * 1.004));
+    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.7 * 1.004), 9);
     expect(prices.has(secret)).toBe(false);
     snapshot.fishingSecretAreaUnlocked = true;
+    fish.masteryActions[0]!.masteryLevel = 50;
+    fish.masteryActions[1]!.masteryLevel = 50;
+    prices = computeItemUnitHours(snapshot, emptySimModifiers());
+    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.70 * 1.2), 9);
+    expect(prices.get(secret)).toBeCloseTo(6.5 / 3600 / (0.92 * 1.2), 9);
     fish.masteryPoolXp = fish.baseMasteryPoolCap / 4;
     prices = computeItemUnitHours(snapshot, emptySimModifiers());
-    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.99 * 1.004));
-    expect(prices.get(secret)).toBeCloseTo(6.5 / 3600 / (0.95 * 1.004));
+    expect(prices.get(raw)).toBeCloseTo(7 / 3600 / (0.96 * 1.2), 9);
+    snapshot.globalModifiers.fishingSpecialShiftPct = 5;
+    expect(computeItemUnitHours(snapshot, emptySimModifiers()).get(raw)).toBeCloseTo(7 / 3600 / (0.91 * 1.2), 9);
+    const projected = emptySimModifiers();
+    projected.fishingSpecialBonusPct = 1;
+    expect(computeItemUnitHours(snapshot, projected).has(raw)).toBe(false);
+    const blocked = simulateSkillMastery({ snapshot, skill: fish, mods: projected, unitHours: new Map() });
+    expect(blocked.reachedTarget).toBe(false);
+    expect(blocked.blocker).toContain("an additional simulated special shift");
+    const cook = makeSkill({ id: "melvorD:Cooking", masteryActions: [
+      action({ id: "melvorD:Salmon", name: "Salmon", productId: "melvorD:Salmon",
+        inputs: [{ itemId: raw, quantity: 1 }], cookingBaseSuccessPct: 70 }),
+    ] });
+    snapshot.skills[cook.id] = cook;
+    const unavailable = computeItemUnitHours(snapshot, projected);
+    expect(unavailable.has("melvorD:Salmon")).toBe(false);
+    const cookPlan = simulateSkillMastery({ snapshot, skill: cook, mods: projected, unitHours: unavailable });
+    expect(cookPlan.reachedTarget).toBe(false);
+    expect(cookPlan.blocker).toContain("no verified raw fish production rate");
   });
 
   it("charges the active Pig+Mole tablets and credits only successful food and failure coal", () => {
@@ -342,6 +682,27 @@ describe("simulateSkillMastery", () => {
     expect(res.plan.nextActionSummary).toContain("already at Mastery 99");
   });
 
+  it("rechecks shared bank stock after it is exhausted during a mastery run", () => {
+    const log = action({ id: "log", name: "Log", masteryLevel: 99, masteryXp: xpForLevel(99),
+      baseIntervalMs: 2000, inputs: [{ itemId: "logs", quantity: 1 }] });
+    const skill = makeSkill({ id: "melvorD:Firemaking", masteryActions: [log],
+      realmTotalMasteryActions: 1, realmUnlockedMasteryActions: 1, realmCurrentMasteryLevels: 99,
+      masteryXpModPct: 0, masteryTokenChancePct: 0 });
+    const snapshot = makeSnapshot([skill]);
+    const gain = masteryXpPerAction({ unlockedActions: 1, totalCurrentMasteryLevels: 99,
+      trueMaxMasteryLevels: 99, trueTotalActions: 1, actionMasteryLevel: 99,
+      modifiedIntervalMs: 1200, masteryXpModPct: 0, skillLevel: 99 }).poolMasteryXp;
+    const stock = new Map([["logs", 2]]);
+    const result = simulateSkillMastery({ snapshot, skill, mods: emptySimModifiers(),
+      unitHours: new Map([["logs", 0.5]]), bankBudget: stock,
+      stopAtPoolPct: gain * 3.5 / skill.baseMasteryPoolCap * 100 });
+    expect(result.reachedTarget).toBe(true);
+    expect(result.plan.steps[0]).toMatchObject({ actionsCount: 4, usesBankedInputs: true });
+    expect(result.consumed.get("logs")).toBe(2);
+    expect(result.plan.totalGatherHours).toBe(1);
+    expect(stock.get("logs")).toBe(2);
+  });
+
   it("prefers the faster interval at equal mastery because tokens roll per action", () => {
     const fast = action({ id: "melvorD:Fast", name: "Fast", masteryLevel: 99, masteryXp: xpForLevel(99), baseIntervalMs: 2000, currentIntervalMs: 2000 });
     const slow = action({ id: "melvorD:Slow", name: "Slow", masteryLevel: 99, masteryXp: xpForLevel(99), baseIntervalMs: 8000, currentIntervalMs: 8000 });
@@ -450,7 +811,8 @@ describe("simulateSkillMastery", () => {
     });
     const total = (r: typeof optimal): number => r.plan.totalActiveHours + r.plan.totalGatherHours;
     expect(total(optimal)).toBeLessThanOrEqual(total(bottomUp));
-    expect(total(optimal)).toBeLessThanOrEqual(total(topDown) + 1e-6);
+    expect(total(topDown)).toBeLessThan(total(bottomUp));
+    expect(optimal.reachedTarget).toBe(true);
   });
 
   it("runs the whole live Firemaking sim quickly", () => {
@@ -728,7 +1090,11 @@ describe("effectiveActionIntervalMs scopes", () => {
         }),
       ],
     });
-    const snap = makeSnapshot([mining, smithing, cooking]);
+    const fishing = makeSkill({
+      id: "melvorD:Fishing",
+      masteryActions: [action({ id: "melvorD:Raw_Shrimp", name: "Raw Shrimp", productId: "melvorD:Raw_Shrimp" })],
+    });
+    const snap = makeSnapshot([mining, smithing, cooking, fishing]);
 
     const cookPres = emptySimModifiers();
     cookPres.skillPreservationBonusPct["melvorD:Cooking"] = 10;
@@ -743,6 +1109,14 @@ describe("effectiveActionIntervalMs scopes", () => {
     expect((miningAffected as Set<string>).has("melvorD:Mining")).toBe(true);
     expect((miningAffected as Set<string>).has("melvorD:Smithing")).toBe(true);
     expect((miningAffected as Set<string>).has("melvorD:Cooking")).toBe(false);
+
+    const fishShift = emptySimModifiers();
+    fishShift.fishingSpecialBonusPct = 5;
+    expect(affectedMasterySkills(fishShift)).toBe("all");
+    const fishAffected = affectedMasterySkills(fishShift, snap) as Set<string>;
+    expect(fishAffected.has("melvorD:Fishing")).toBe(true);
+    expect(fishAffected.has("melvorD:Cooking")).toBe(true);
+    expect(fishAffected.has("melvorD:Smithing")).toBe(false);
   });
 
   it("allocates contested bank stock by opportunity cost (higher gather pain first)", () => {
@@ -832,7 +1206,7 @@ describe("effectiveActionIntervalMs scopes", () => {
     expect(res0.plan.poolSummary).toContain("Spend pool XP immediately");
   });
 
-  it("credits upstream gathering Mastery 99 outputs into downstream artisan remainingBank", () => {
+  it("does not spend expected upstream mastery outputs as guaranteed downstream inventory", () => {
     const wc = makeSkill({
       id: "melvorD:Woodcutting",
       name: "Woodcutting",
@@ -863,14 +1237,9 @@ describe("effectiveActionIntervalMs scopes", () => {
       allocation: alloc,
       levelingHoursBySkill: {},
     });
-    const soloFm = simulateSkillMastery({
-      snapshot: snap,
-      skill: fm,
-      mods: emptySimModifiers(),
-      unitHours,
-    });
     expect(withWc.results.get("melvorD:Woodcutting")!.produced?.get("melvorD:Oak_Logs") ?? 0).toBeGreaterThan(0);
-    expect(withWc.results.get("melvorD:Firemaking")!.residualGatherHours).toBeLessThan(soloFm.residualGatherHours);
+    expect(withWc.budgets.get("melvorD:Firemaking")?.get("melvorD:Oak_Logs") ?? 0)
+      .toBe(alloc.surplus.get("melvorD:Oak_Logs") ?? 0);
   });
 
   it("charges artisan material gathering during Lv 1->99 leveling credit and invalidates affectedMasterySkills on Skill XP mods", () => {
@@ -983,20 +1352,21 @@ describe("effectiveActionIntervalMs scopes", () => {
       level: 99,
       masteryActions: actions,
       realmTotalMasteryActions: 14,
-      realmUnlockedMasteryActions: 5,
+      realmUnlockedMasteryActions: 8,
       realmCurrentMasteryLevels: 900,
     });
-    // Approved-plan convention: the modeled BASE-GAME action set drives U/N (5 of 9 unlocked at
-    // Lv 99; realm totals never inflate them), while C_total stays realm-preferred.
+    // Three unlocked expansion actions contribute to XP, but are not completion goals.
     expect(masteryFormulaCounts(skill)).toEqual({
-      unlockedActions: 5,
-      trueTotalActions: 9,
+      unlockedActions: 8,
+      trueTotalActions: 14,
       totalCurrentLevels: 900,
     });
     // Mock snapshots (no realm counters) fall back to the modeled level sum (8×99 + 90 = 882).
     expect(
       masteryFormulaCounts({
         ...skill,
+        realmTotalMasteryActions: 0,
+        realmUnlockedMasteryActions: 0,
         realmCurrentMasteryLevels: 0,
       })
     ).toEqual({ unlockedActions: 5, trueTotalActions: 9, totalCurrentLevels: 882 });
@@ -1022,22 +1392,19 @@ describe("effectiveActionIntervalMs scopes", () => {
 
   it("credits flatMasteryTokens in the token pool (shared-helper parity with Farming)", () => {
     const mods = emptySimModifiers();
-    const skill = fireSkill();
-    const snap0 = makeSnapshot([skill]);
-    snap0.globalModifiers.flatMasteryTokens = 0;
-    const snap1 = makeSnapshot([fireSkill()]);
-    snap1.globalModifiers.flatMasteryTokens = 1;
-    const run = (snapshot: CompletionSnapshot): number =>
-      simulateSkillMastery({
-        snapshot,
-        skill: snapshot.skills["melvorD:Firemaking"]!,
-        mods,
-        unitHours: computeItemUnitHours(snapshot, mods),
-        bankBudget: bankBudget(snapshot),
-      }).finalPoolPct;
-    // Each action rolls `1 + flatMasteryTokens` tokens; with the same action sequence the
-    // flat-token run must bank strictly more pool XP than the unmodified one.
-    expect(run(snap1)).toBeGreaterThan(run(snap0));
+    const skill = fireSkill(0, "Normal_Logs");
+    const run = (tokens: number): number => {
+      const snapshot = makeSnapshot([skill]);
+      snapshot.globalModifiers.flatMasteryTokens = tokens;
+      // Stop after one burn: the final balance after buying mastery is not monotone in token income.
+      const result = simulateSkillMastery({
+        snapshot, skill, mods, unitHours: new Map(), bankBudget: bankBudget(snapshot),
+        stopAtPoolPct: 0.00001,
+      });
+      expect(result.plan.steps[0]?.actionsCount).toBe(1);
+      return result.finalPoolPct;
+    };
+    expect(run(1) - run(0)).toBeCloseTo(skill.masteryTokenChancePct / 100 * 0.1, 10);
   });
 
   it("propagates newly maxed Firemaking log bonuses (+0.25% each) to subsequent skills in simulateAllMastery", () => {
@@ -1053,7 +1420,7 @@ describe("effectiveActionIntervalMs scopes", () => {
       id: "melvorD:Cooking",
       name: "Cooking",
       masteryActions: [
-        action({ id: "melvorD:Shrimp", name: "Shrimp", masteryLevel: 1, masteryXp: 0 }),
+        action({ id: "melvorD:Shrimp", name: "Shrimp", masteryLevel: 1, masteryXp: 0, cookingBaseSuccessPct: 0 }),
       ],
     });
     const snap = makeSnapshot([fm, cook]);

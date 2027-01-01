@@ -1,10 +1,16 @@
-import { actionDoublingMultiplier } from "./mastery-sim.ts";
+import { actionDoublingMultiplier, actionOutputQuantity, effectiveActionIntervalMs } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
+import type { StunOrSlow } from "./rates.ts";
 import { bleedTick, blockedTurns, dotStarts, dotTick, expectedDotTicks, ignoresCombatEffect, meanRoll, outgoingBleedDps } from "./bleed.ts";
 import {
   BASE_GAME_SKILL_CAP,
   BASE_PRESERVATION_CAP_PCT,
-  cookingSuccessRatio,
+  cookingActionSuccessRatio,
+  COOKING_GLOVE_BONUS_PCT,
+  perfectCookRatio,
+  fishingActionChances,
+  fishingAreaAccessible,
+  fishingAreaForAction,
   MIN_ACTION_INTERVAL_MS,
   NORMAL_RESISTANCE_CAP_PCT,
   NUMBER_MULTIPLIER,
@@ -34,8 +40,9 @@ import {
   computeHitChance,
   type AppliedEffect,
   effectivePreservationRatio,
-  meanMonsterDropGp,
-  xpForLevel,
+   meanMonsterDropGp,
+   playerMaxHitpoints,
+   xpForLevel,
   xpRemaining,
 } from "./rates.ts";
 import type {
@@ -51,6 +58,46 @@ import type {
 export type CombatStyle = "melee" | "ranged" | "magic";
 export type MeleeSubStyle = "Attack" | "Strength" | "Defence";
 export type LoadoutProgressionMode = "owned" | "milestone";
+
+/** Repeat farming requires idle; manual-first-clear requires a separately verified sequence. */
+export type CombatEligibility = "idle" | "manual-first-clear" | "unsafe" | "unresolved";
+
+// Captured v1.3.1 attack IDs reviewed against the combat topic and effect tables.
+const KNOWN_MONSTER_ATTACKS: readonly string[] = [
+  "Frostburn", "Volley", "RazorSharpClaws", "Dragonbreath", "Venom", "LesserDragonbreath",
+  "RapidFire", "Fleetness", "Ram", "Barrage", "WindBlade", "Whirlwind", "Tornado",
+  "Cyclone", "IcyChill", "FrozenSpears", "IceBreak", "FlashFreeze", "Winterland",
+  "FrigidWaves", "StoneWall", "Charge", "Boulder", "GraspingRoots", "SeismicSlam",
+  "Fireball", "BurningClaws", "ScorchingRay", "MeteorShower", "Cataclysm",
+  "BurningFireball", "HornShots", "Spores", "DrowsySporesEnemy", "ElementalImpactStun",
+  "ElementalImpactFreeze", "ElementalImpactBurn", "ElementalImpactFrostburn", "Webshot",
+  "Drain", "CurseofFear", "HunterExpertise", "GreaterDragonbreath", "ChaoticSlam",
+  "Agility", "Elusiveness", "RapidOnslaught", "ShockwaveEnemy", "CurseoftheDeep",
+  "BurningTrail", "InfernalVolley", "TailWhip", "PenetratingClaws", "Inferno", "Sealing",
+  "ShadowBurst", "IntotheMist", "FallenLight", "PoisonBreath", "ToxicBite", "NoxiousPowder",
+  "Burrow", "PenetratingSpikeShot", "ToxicNeedles", "CursedFlames", "CursedFrostShards",
+  "CursedTether", "CrushingClaws", "Cleave", "BoneCrush", "SpikedTailWhip", "Desecration",
+  "FragileMind", "MistWalk", "Suffocate", "OverwhelmingPower", "UnknownThreat",
+];
+
+// Exact item namespaces in idle-miolite-hardcore.txt. No substitutions for the wake-order bound.
+const MONARCH_MAGIC_GEAR = [
+  "melvorF:Air_Adept_Wizard_Hat", "melvorF:Air_Adept_Wizard_Robes",
+  "melvorF:Air_Adept_Wizard_Bottoms", "melvorF:Air_Adept_Wizard_Boots",
+  "melvorD:Magic_Wand_Powerful", "melvorD:Rune_Shield_T_G", "melvorF:Silver_Diamond_Ring",
+  "melvorF:Paladin_Gloves",
+];
+// The paired Volcanic Cave controls recorded healing between these strikes.
+// A positive interval alone does not establish Auto Eat order for other attacks.
+function hasSeparateAutoEatChecks(monsterId: string, attack: SpecialAttackSpec): boolean {
+  if (attack.damageEntries.length !== 1) return false;
+  if (monsterId === "melvorD:PratTheProtectorOfSecrets") {
+    return attack.id === "melvorD:Volley" && attack.attackCount === 3 && attack.attackIntervalMs === 200;
+  }
+  if (monsterId !== "melvorD:MalcsTheGuardianOfMelvor") return false;
+  return (attack.id === "melvorD:RazorSharpClaws" && attack.attackCount === 2 && attack.attackIntervalMs === 200) ||
+    (attack.id === "melvorD:Dragonbreath" && attack.attackCount === 30 && attack.attackIntervalMs === 100);
+}
 
 /** Optional consumable effects whose costs are accounted for by the current-save method. */
 export interface OwnedCombatSupplies {
@@ -123,6 +170,8 @@ export interface VirtualCombatLoadout {
   potionChargesPerHour?: number;
   summonTabletsPerHour?: number;
   ownedSupplies?: OwnedCombatSupplies;
+  /** Curse or aurora cadence is not priced as one ordinary attack cast. */
+  auxiliarySpellsActive?: boolean;
 }
 
 export interface DetailedMonsterFightResult {
@@ -139,6 +188,8 @@ export interface DetailedMonsterFightResult {
   worstIncomingFactor: number;
   autoEatThresholdHp: number;
   isIdleSafe: boolean;
+  eligibility: CombatEligibility;
+  safetyReason?: string;
   /** Fight-long Affliction stack bounds used by the effective max HP and idle-safety floor. */
   afflictionStacks: {
     /** Landed-first-strike lower bound used for effective average max HP. */
@@ -154,7 +205,7 @@ export interface DetailedMonsterFightResult {
   /** Expected landed single-attack hits eligible for Prayer XP/pet rolls on each kill. */
   prayerRollsPerKill: number;
   activeCombatSeconds: number;
-  /** XP gained per kill before global skill XP multipliers are applied again (already includes style base XP). */
+  /** Mean-rate XP diagnostic, not an actual kill award or evidence of a level crossing. */
   xpPerKill: {
     attack: number;
     strength: number;
@@ -213,15 +264,15 @@ export interface CombatXpSegment {
 }
 
 export interface CombatCompletionSimulation {
-  /** Total residual hours required after crediting XP earned from drop/dungeon/monster/pet grinds. */
+  /** Missing proof required before consuming the aggregate combat estimate. */
+  blockers: string[];
+  /** Legacy numeric field; unavailable while `blockers` contains an XP crossing blocker. */
   combatSkillsHours: number;
+  /** Only verified timed skill projections; absent skills have no supported duration. */
   bySkillHours: Record<string, number>;
-  /**
-   * Ordered deterministic XP stream (Attack -> Strength -> Defence -> Ranged -> Magic -> residual Slayer ->
-   * solo residual Hitpoints/Prayer) backing combat-gated arrival times. Totals stay residual-only.
-   */
+  /** Verified ordered XP stream; empty while the timing of hit awards is unavailable. */
   xpSegments: CombatXpSegment[];
-  /** Post-credit effective XP still required for Lv 99 per combat skill. */
+  /** Distance to the Lv 99 table threshold before unverified grind credit. Equality is not completion. */
   remainingXpBySkill: Record<string, number>;
   /** Estimated Slayer Coins earned per hour on best unlocked Slayer Tasks. */
   slayerCoinsPerHour: number;
@@ -231,7 +282,7 @@ export interface CombatCompletionSimulation {
   trainingFights: ScheduledFight[];
   /** The share of `killsByMonster` made on Slayer tasks. */
   onTaskKillsByMonster: Record<string, number>;
-  /** Total upkeep hours (Cooking/Fishing food + RC/AltMagic runes + Prayer bones/urns) needed for combat. */
+  /** Diagnostic resupply time for supplied grind use only; honor the independent resupply blocker. */
   upkeepHours: number;
   /** Best simulated loadouts per style in `milestone` and `owned` modes. */
   ownedLoadouts: Record<CombatStyle, VirtualCombatLoadout>;
@@ -1147,18 +1198,27 @@ export function buildVirtualCombatLoadout(params: {
     passive.hasSlayerBypass ||
     mods.hasSlayerBypass ||
     Object.values(slots).some(hasSlayerBypassItem);
+  // A defensive swap cannot borrow a shield's resistance while retaining a two-handed weapon.
+  const makeRoomForShield = (): boolean => {
+    if (!slots["melvorD:Weapon"]?.is2H) return true;
+    let oneHand: CombatEquipmentItemSnapshot | undefined;
+    for (const weapon of weapons) {
+      if (weapon.is2H || (weapon.ammoTypeRequired !== undefined &&
+        !quivers.some((q) => q.ammoType === weapon.ammoTypeRequired))) continue;
+      if (!oneHand || scoreItem(weapon) > scoreItem(oneHand)) oneHand = weapon;
+    }
+    if (!oneHand) return false;
+    slots["melvorD:Weapon"] = oneHand;
+    const ammo = bestMatchingQuiver(oneHand.ammoTypeRequired);
+    if (ammo) slots["melvorD:Quiver"] = ammo;
+    else delete slots["melvorD:Quiver"];
+    return true;
+  };
   const equipSlayerBypass = (item: CombatEquipmentItemSnapshot): void => {
     const targetSlot = item.validSlots[0];
-    if (!targetSlot) return;
+    if (!targetSlot || (targetSlot === "melvorD:Shield" && !makeRoomForShield())) return;
     slots[targetSlot] = effectiveGear(item, style);
     if (item.is2H) delete slots["melvorD:Shield"];
-    if (targetSlot === "melvorD:Shield" && slots["melvorD:Weapon"]?.is2H) {
-      // Swap to best 1H weapon if forced into a Slayer shield like Mirror Shield.
-      const oneHand = weapons
-        .filter((w) => !w.is2H)
-        .sort((a, b) => scoreItem(b) - scoreItem(a))[0];
-      if (oneHand) slots["melvorD:Weapon"] = oneHand;
-    }
   };
   if (requiredSlayerItemId && !alreadyHasBypass) {
     const slayerItem = catalog.equipment[requiredSlayerItemId];
@@ -1187,13 +1247,7 @@ export function buildVirtualCombatLoadout(params: {
     const dragonShield = shields
       .filter((s) => s.dragonBreathReductionPct > 0 && meetsEquipmentRequirements(s, snapshot, effLevels, progressionMode))
       .sort((a, b) => b.dragonBreathReductionPct - a.dragonBreathReductionPct || b.damageReductionPct - a.damageReductionPct)[0];
-    if (dragonShield && (!slots["melvorD:Weapon"]?.is2H || preferDefense)) {
-      if (slots["melvorD:Weapon"]?.is2H) {
-        const oneHand = weapons
-          .filter((w) => !w.is2H)
-          .sort((a, b) => scoreItem(b) - scoreItem(a))[0];
-        if (oneHand) slots["melvorD:Weapon"] = oneHand;
-      }
+    if (dragonShield && (!slots["melvorD:Weapon"]?.is2H || (preferDefense && makeRoomForShield()))) {
       slots["melvorD:Shield"] = dragonShield;
     }
   }
@@ -1360,7 +1414,8 @@ function assembleLoadoutStats(params: {
   let auroraDmgPct = 0;
   let auroraAccPct = 0;
   const extraSpellRunes: Array<{ itemId: string; quantity: number }> = [];
-  if (style === "magic") {
+  let auxiliarySpellsActive = false;
+  if (style === "magic" && ownedSupplies?.spellPolicy !== "basic") {
     const magLvlCur = effLevels["melvorD:Magic"]!;
     const bestCurse = (snapshot.combatCatalog?.curses ?? [])
       .filter((c) => (!ownedSupplies || (/^(melvorD|melvorF):/.test(c.id) && c.runesPerCast.length > 0)) &&
@@ -1371,6 +1426,7 @@ function assembleLoadoutStats(params: {
           b.evasionReductionPct + b.accuracyReductionPct - (a.evasionReductionPct + a.accuracyReductionPct)
       )[0];
     if (bestCurse && maxEffCombat >= 75) {
+      auxiliarySpellsActive = true;
       curseDamageTakenPct = bestCurse.damageTakenPct;
       curseEvasionReductionPct = bestCurse.evasionReductionPct ?? 0;
       curseAccuracyReductionPct = bestCurse.accuracyReductionPct ?? 0;
@@ -1388,6 +1444,7 @@ function assembleLoadoutStats(params: {
         }
       }
       if (auroraDmgPct > 0 || auroraAccPct > 0) {
+        auxiliarySpellsActive = true;
         for (const r of bestAurora.runesPerCast) extraSpellRunes.push(r);
       }
     }
@@ -1613,7 +1670,133 @@ function assembleLoadoutStats(params: {
     potionChargesPerHour,
     summonTabletsPerHour,
     ownedSupplies,
+    auxiliarySpellsActive,
   };
+}
+
+interface WornEffects {
+  wornIds: string[];
+  style: CombatStyle;
+  onSlayerTask: boolean;
+  wornStunsAndSlows: Array<{ id: string; effect: StunOrSlow }>;
+  enemyEvasionPct: number;
+  enemyDrPct: number;
+  enemyAccuracyPct: number;
+  stackAccuracyPct: number;
+  stackMaxHitPct: number;
+  stackEvasionPct: number;
+  stackBurnPct: number;
+  noGearPoison: number;
+  noGearBurn: number;
+  elementalChance: number;
+  bleedIgnore: number;
+  shellRingChance: number;
+  gearBleedLifesteal: number;
+  shellSet: boolean;
+  burnIgnore: number;
+  poisonIgnore: number;
+  frostburnIgnore: number;
+  poisonWhenHit: number;
+}
+
+/** Only the ordered item IDs, potion, style and task flag feed these static effect tables. */
+function resolveWornEffects(
+  gear: readonly CombatEquipmentItemSnapshot[],
+  potionId: string,
+  style: CombatStyle,
+  onSlayerTask: boolean
+): WornEffects {
+  const wornIds = gear.map((item) => item.id);
+  wornIds.push(potionId);
+  const wornStunsAndSlows = wornIds.flatMap((id) =>
+    entriesOf(PLAYER_STUNS_AND_SLOWS[id])
+      .filter((e) => !(e.meleeOnly && style !== "melee") && !(e.magicOnly && style !== "magic"))
+      .map((effect) => ({ id, effect }))
+  );
+  let enemyEvasionPct = 0;
+  let enemyDrPct = 0;
+  let enemyAccuracyPct = 0;
+  let stackAccuracyPct = 0;
+  let stackMaxHitPct = 0;
+  let stackEvasionPct = 0;
+  let stackBurnPct = 0;
+  let elementalPct = 0;
+  let elementalBurnPct = 0;
+  for (const id of wornIds) {
+    const effect = GEAR_EFFECTS[id];
+    if (effect && (!effect.onTaskOnly || onSlayerTask)) {
+      enemyEvasionPct += effect.enemyEvasionPct?.[style] ?? 0;
+      enemyDrPct += effect.enemyDrPct ?? 0;
+      enemyAccuracyPct += effect.enemyAccuracyPct ?? 0;
+    }
+    // Enhancements build one stack per landed hit; use half the cap of five.
+    const stacks = effect?.stackPerHit;
+    if (stacks) {
+      stackAccuracyPct += 2.5 * (stacks.accuracyPct ?? 0);
+      stackMaxHitPct += 2.5 * (stacks.maxHitPct ?? 0);
+      stackEvasionPct += 2.5 * (stacks.evasionPct ?? 0);
+      stackBurnPct += 2.5 * (stacks.burnPerAttackPct ?? 0);
+    }
+    if (style === "magic") {
+      const chance = MAGIC_ELEMENTAL_GEAR[id] ?? 0;
+      elementalPct += chance;
+      // The ring is already in DOT_GEAR, so only add the shield to Burn.
+      if (DOT_GEAR[id]?.burnPerMagicHit === undefined) elementalBurnPct += chance;
+    }
+  }
+
+  const potionDot = DOT_GEAR[potionId];
+  const gearDot = (pick: (effect: NonNullable<typeof potionDot>) => number | undefined): number => {
+    let total = potionDot ? pick(potionDot) ?? 0 : 0;
+    for (const item of gear) {
+      const effect = DOT_GEAR[item.id];
+      if (effect) total += pick(effect) ?? 0;
+    }
+    return total / 100;
+  };
+  const physicalPoison = style === "magic" ? 0 : gearDot((g) => g.poisonPerPhysicalHit);
+  const noGearPoison = (1 - gearDot((g) => g.poisonPerNormalHit)) * (1 - physicalPoison);
+  const noGearBurn = 1 - ((style === "magic" ? gearDot((g) => g.burnPerMagicHit) : 0) + elementalBurnPct / 300);
+  let bleedIgnore = 0;
+  let shellRingChance = 0;
+  let gearBleedLifesteal = 0;
+  for (const item of gear) {
+    const effect = BLEED_GEAR[item.id];
+    if (!effect) continue;
+    bleedIgnore += (effect.ignoreChancePct ?? 0) / 100;
+    shellRingChance += (effect.reflectChancePct ?? 0) / 100;
+    gearBleedLifesteal += effect.lifestealPct ?? 0;
+  }
+  return {
+    wornIds, style, onSlayerTask, wornStunsAndSlows,
+    enemyEvasionPct, enemyDrPct, enemyAccuracyPct,
+    stackAccuracyPct, stackMaxHitPct, stackEvasionPct, stackBurnPct,
+    noGearPoison, noGearBurn, elementalChance: elementalPct / 300,
+    bleedIgnore, shellRingChance, gearBleedLifesteal,
+    shellSet: shellRingChance > 0 && gear.some((it) => it.id === "melvorF:Spiked_Shell_Gloves"),
+    burnIgnore: Math.min(1, gearDot((g) => g.burnIgnore)),
+    poisonIgnore: Math.min(1, gearDot((g) => g.poisonIgnore)),
+    frostburnIgnore: Math.min(1, gearDot((g) => g.frostburnIgnore)),
+    poisonWhenHit: gearDot((g) => g.poisonWhenHit),
+  };
+}
+
+const wornEffectsByLoadout = new WeakMap<VirtualCombatLoadout, WornEffects>();
+
+/** Recheck mutable slots and the active potion; never cache target-dependent effects or attack specs. */
+function wornEffects(
+  loadout: VirtualCombatLoadout,
+  gear: readonly CombatEquipmentItemSnapshot[],
+  potionId: string,
+  onSlayerTask: boolean
+) {
+  const cached = wornEffectsByLoadout.get(loadout);
+  if (cached && cached.style === loadout.style && cached.onSlayerTask === onSlayerTask &&
+      cached.wornIds.length === gear.length + 1 && cached.wornIds[gear.length] === potionId &&
+      gear.every((item, index) => cached.wornIds[index] === item.id)) return cached;
+  const effects = resolveWornEffects(gear, potionId, loadout.style, onSlayerTask);
+  wornEffectsByLoadout.set(loadout, effects);
+  return effects;
 }
 
 /**
@@ -1632,17 +1815,17 @@ export function evaluateDetailedMonsterFight(params: {
   additionalAfflictionChance?: number;
 }): DetailedMonsterFightResult {
   const {
-    snapshot, monster, loadout, mods, maxHpOverride, allowManualClears = true, onSlayerTask = false,
+    snapshot, monster, loadout, mods, maxHpOverride, onSlayerTask = false,
     additionalAfflictionChance = 0,
   } = params;
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
   const baseMaxHp = maxHpOverride ?? snapshot.combat.baseMaxHitpoints ?? snapshot.combat.maxHitpoints;
-  const maxHp = Math.max(
-    100,
-    Math.floor((baseMaxHp + numberMultiplier * (loadout.flatMaxHitpoints ?? 0)) * (1 + (loadout.maxHitpointsPct ?? 0) / 100))
-  );
+  const flatHp = loadout.flatMaxHitpoints ?? 0;
+  const hpPct = loadout.maxHitpointsPct ?? 0;
+  const maxHp = playerMaxHitpoints(baseMaxHp, flatHp, hpPct, numberMultiplier);
   // Live values include the active set's ring; virtual Ring and Passive slots replace it.
-  const virtualWastefulRing = Object.values(loadout.slots).some((item) => item.id === "melvorF:Wasteful_Ring");
+  const gear = Object.values(loadout.slots);
+  const virtualWastefulRing = gear.some((item) => item.id === "melvorF:Wasteful_Ring");
   const wastefulRingDelta = Number(virtualWastefulRing) - Number(snapshot.combat.activeWastefulRing ?? false);
   const autoEatPct = Math.max(0, snapshot.combat.autoEatThresholdPct + mods.autoEatBonusPct + 5 * wastefulRingDelta);
   const autoEatEfficiencyPct = snapshot.combat.autoEatEfficiencyPct - 25 * wastefulRingDelta;
@@ -1669,7 +1852,7 @@ export function evaluateDetailedMonsterFight(params: {
     const stormsnapStrBonus = Math.floor(129 + (1 + (targetMagic * 6) / 33));
     const rangedLvl = loadout.rangedLevel ?? snapshot.skills["melvorD:Ranged"]?.level ?? 99;
     let baseRangedStr = mods.flatRangedStrengthBonus ?? 0;
-    for (const s of Object.values(loadout.slots)) baseRangedStr += s.rangedStrengthBonus;
+    for (const s of gear) baseRangedStr += s.rangedStrengthBonus;
     stormsnapMaxHitScale =
       calcStdMaxHit(rangedLvl, baseRangedStr + stormsnapStrBonus, numberMultiplier) /
       Math.max(1, calcStdMaxHit(rangedLvl, baseRangedStr, numberMultiplier));
@@ -1679,27 +1862,30 @@ export function evaluateDetailedMonsterFight(params: {
   // Each effect is averaged over the share of the fight it is active. A non-stacking effect lasts `turns`
   // turns of the one it lands on, then waits for the next application: uptime = d / (d + 1 / rate). Rates use
   // the fight's values before status effects, and the multipliers are applied once afterwards.
-  const shortId = (id: string | undefined): string => id?.split(":").pop() ?? "";
+  const shortId = (id: string | undefined): string => id?.slice(id.lastIndexOf(":") + 1) ?? "";
   // Ancient Magicks spells with a special replace normal weapon attacks.
-  const activePlayerSpecs =
-    loadout.style === "magic" && loadout.spell?.specialAttack
-      ? [loadout.spell.specialAttack]
-      : Object.values(loadout.slots).flatMap((slot) =>
-          slot.specialAttacks?.filter((spec) => playerAttackMatchesStyle(spec, loadout.style)) ?? []
-        );
+  const activePlayerSpecs: SpecialAttackSpec[] = [];
+  if (loadout.style === "magic" && loadout.spell?.specialAttack) {
+    activePlayerSpecs.push(loadout.spell.specialAttack);
+  } else {
+    for (const slot of gear) {
+      if (!slot.specialAttacks) continue;
+      for (const spec of slot.specialAttacks) {
+        if (playerAttackMatchesStyle(spec, loadout.style)) activePlayerSpecs.push(spec);
+      }
+    }
+  }
   const playerChanceTotal = activePlayerSpecs.reduce((sum, spec) => sum + spec.chance, 0);
   const playerChanceScale = Math.max(100, playerChanceTotal);
   const normalPlayerChance = Math.max(0, 1 - playerChanceTotal / 100);
   const playerSpecChance = (spec: SpecialAttackSpec): number => spec.chance / playerChanceScale;
-  const gear = Object.values(loadout.slots);
   // The virtual builder's Damage Reduction or Diamond Luck potion replaces the saved potion.
   const potion = loadout.potionChargesPerHour ? undefined : snapshot.activePotions?.["melvorD:Combat"];
   const potionId = loadout.ownedSupplies
     ? loadout.ownedSupplies.potion?.itemId ?? ""
     : potion && potion.charges > 0 ? potion.itemId : "";
-  const wornIds = [...gear.map((item) => item.id), potionId];
-  const styleOk = (e: { meleeOnly?: boolean; magicOnly?: boolean }): boolean =>
-    !(e.meleeOnly && loadout.style !== "melee") && !(e.magicOnly && loadout.style !== "magic");
+  const worn = wornEffects(loadout, gear, potionId, onSlayerTask);
+  const { wornStunsAndSlows, noGearPoison, noGearBurn } = worn;
   const styleEvasion = (e: AppliedEffect, style: CombatStyle): number | undefined =>
     style === "melee" ? e.meleeEvasionPct : style === "ranged" ? e.rangedEvasionPct : e.magicEvasionPct;
   // No turn limit (0) means the effect lasts the rest of the fight once it has been applied.
@@ -1711,17 +1897,20 @@ export function evaluateDetailedMonsterFight(params: {
   const monsterTurnSec = Math.max(0.25, monster.attackIntervalMs / 1000);
   const playerTurnSec = Math.max(0.25, (loadout.attackSpeedMs * areaIntMult) / 1000);
   const mSpecs = monster.specialAttacks;
-  let normalMonsterChance = 1;
+  // Allocate in catalog percentage points: 1 - 0.7 - 0.3 leaves a phantom normal hit for Malcs.
+  let remainingAttackPct = 100;
   let channelSecPerTurn = 0;
   const monsterSpecs = (mSpecs ?? []).flatMap((sp) => {
-    const chance = Math.min(normalMonsterChance, sp.chance / 100);
-    if (chance <= 0) return [];
-    normalMonsterChance -= chance;
+    const selectedPct = Math.min(remainingAttackPct, sp.chance);
+    if (selectedPct <= 0) return [];
+    remainingAttackPct -= selectedPct;
+    const chance = selectedPct / 100;
     const id = shortId(sp.id);
     const extraSec = Math.max(0, sp.attackCount - 1) * sp.attackIntervalMs / 1000;
     channelSecPerTurn += chance * extraSec;
     return [{ sp, id, chance, extraSec }];
   });
+  const normalMonsterChance = remainingAttackPct / 100;
   // Channel effects start before the first hit and end with the last hit, not at the end of the fight.
   const monsterSpecialEffects = monsterSpecs.flatMap(({ id, chance, extraSec }) => {
     const effect = MONSTER_SPECIAL_EFFECTS[id];
@@ -1815,9 +2004,6 @@ export function evaluateDetailedMonsterFight(params: {
       sum + ((effect.channel?.evasionPct ?? 0) * chance * channelSec) / enemyBaseCycleSec,
     0
   );
-  const wornStunsAndSlows = wornIds.flatMap((id) =>
-    entriesOf(PLAYER_STUNS_AND_SLOWS[id]).filter(styleOk).map((effect) => ({ id, effect }))
-  );
   // Weighted sum of what a list of effects changes: stacking ones at their average stacks.
   const weighted = (
     effects: Array<{ e: AppliedEffect; rate: number }>,
@@ -1844,25 +2030,13 @@ export function evaluateDetailedMonsterFight(params: {
   const ignoresDebuff = ignoresCombatEffect(monster, "melvorD:Debuff");
   // Combos build one stack per landed hit up to their cap and lose it on a miss; taken at half the cap.
   const combos = activePlayerSpecs.flatMap((spec) => {
-    const perStack = COMBO_STACK[shortId(spec.id)];
-    const definition = PLAYER_ATTACK_EFFECTS[shortId(spec.id)]?.[0];
+    const id = shortId(spec.id);
+    const perStack = COMBO_STACK[id];
+    const definition = PLAYER_ATTACK_EFFECTS[id]?.[0];
     return perStack && definition ? [{ perStack, avgStacks: (definition.stacks ?? 0) / 2 }] : [];
   });
   const comboAvg = (pick: (perStack: (typeof combos)[number]["perStack"]) => number): number =>
     combos.reduce((sum, c) => sum + c.avgStacks * pick(c.perStack), 0);
-  const gearSum = (pick: (g: NonNullable<(typeof GEAR_EFFECTS)[string]>) => number | undefined): number =>
-    wornIds.reduce((sum, id) => {
-      const g = GEAR_EFFECTS[id];
-      return g && (!g.onTaskOnly || onSlayerTask) ? sum + (pick(g) ?? 0) : sum;
-    }, 0);
-  // Gear that builds a stack per landed hit (Enhancements, up to five) is taken at half the cap.
-  const gearStack = (
-    pick: (s: NonNullable<NonNullable<(typeof GEAR_EFFECTS)[string]>["stackPerHit"]>) => number | undefined
-  ): number =>
-    wornIds.reduce((sum, id) => {
-      const stacks = GEAR_EFFECTS[id]?.stackPerHit;
-      return stacks ? sum + 2.5 * (pick(stacks) ?? 0) : sum;
-    }, 0);
 
   // Curses lower the MONSTER's evasion against the player's style.
   const targetEvasion = Math.max(
@@ -1872,7 +2046,7 @@ export function evaluateDetailedMonsterFight(params: {
       : loadout.style === "ranged"
         ? monster.evasionRanged
         : monster.evasionMagic) *
-      Math.max(0, 1 + (gearSum((g) => g.enemyEvasionPct?.[loadout.style]) - (loadout.curseEvasionReductionPct ?? 0)) / 100)
+      Math.max(0, 1 + (worn.enemyEvasionPct - (loadout.curseEvasionReductionPct ?? 0)) / 100)
   );
   // Diamond Luck rolls twice and uses the better outcome, after applying rating modifiers.
   const rollPlayerHit = (accuracy: number, evasion: number): number => {
@@ -1901,7 +2075,7 @@ export function evaluateDetailedMonsterFight(params: {
   const monsterAccuracyDebuff = weighted(yourAttackEffects, "target", monsterTurnSec, (e) => e.accuracyPct);
   const monsterEvasionDebuff = weighted(yourAttackEffects, "target", monsterTurnSec, (e) => styleEvasion(e, loadout.style));
   const monsterDrDebuff =
-    weighted(yourAttackEffects, "target", monsterTurnSec, (e) => e.damageReductionPct) + gearSum((g) => g.enemyDrPct);
+    weighted(yourAttackEffects, "target", monsterTurnSec, (e) => e.damageReductionPct) + worn.enemyDrPct;
   const yourAccuracyBuff = weighted(yourAttackEffects, "self", playerTurnSec, (e) => e.accuracyPct);
   const yourEvasionBuff = weighted(yourAttackEffects, "self", playerTurnSec, (e) => e.evasionPct);
 
@@ -1982,7 +2156,7 @@ export function evaluateDetailedMonsterFight(params: {
   const worstDrChange = worstTargetChange((e) => e.damageReductionPct);
   const worstIncomingFactor = 1 - matchupDr(worstDrChange, true) / 100;
   const dbFactor = Math.max(0, 1 - loadout.dragonBreathReductionPct / 100);
-  const effectiveHp = (change: number): number => Math.max(100, Math.floor(maxHp * Math.max(0.1, 1 + change / 100)));
+  const effectiveHp = (change: number): number => Math.max(numberMultiplier, Math.floor(maxHp * Math.max(0.1, 1 + change / 100)));
   const effectiveMaxHp = effectiveHp(yourMaxHpChangePct);
   const minimumMaxHp = effectiveHp(afflictionReachable * AFFLICTION.maxHpPctPerStack);
   const monsterMinHit = Math.min(monster.maxHit, Math.max(1, monster.minHit ?? 1));
@@ -2091,15 +2265,15 @@ export function evaluateDetailedMonsterFight(params: {
     1 +
       (yourAccuracyBuff +
         yourAccuracyChange +
-        gearStack((s) => s.accuracyPct) +
+        worn.stackAccuracyPct +
         comboAvg((c) => c.accuracyPct ?? 0)) /
         100
   );
   const playerMaxHitMult = Math.max(
     0.1,
-    1 + (yourMaxHitChange + gearStack((s) => s.maxHitPct)) / 100
+    1 + (yourMaxHitChange + worn.stackMaxHitPct) / 100
   );
-  const playerEvasionMult = Math.max(0.1, 1 + (yourEvasionBuff + gearStack((s) => s.evasionPct)) / 100);
+  const playerEvasionMult = Math.max(0.1, 1 + (yourEvasionBuff + worn.stackEvasionPct) / 100);
   const effectiveTargetEvasion = targetEvasion * Math.max(0.1, 1 + (monsterSelfEvasion + monsterEvasionDebuff) / 100);
   const hitChance = monsterStunUptime +
     (1 - monsterStunUptime) * rollPlayerHit(effPlayerAcc * playerAccuracyMult, effectiveTargetEvasion);
@@ -2150,26 +2324,6 @@ export function evaluateDetailedMonsterFight(params: {
   const weaponBleed = { chance: 0, weightedTick: 0 };
   const ringBleed = { chance: 0, weightedTick: 0 };
   const canBleed = !ignoresCombatEffect(monster, "melvorD:BleedDOT");
-  const potionDot = DOT_GEAR[potionId];
-  const gearDot = (pick: (effect: NonNullable<typeof potionDot>) => number | undefined): number => {
-    let total = potionDot ? pick(potionDot) ?? 0 : 0;
-    for (const item of gear) {
-      const effect = DOT_GEAR[item.id];
-      if (effect) total += pick(effect) ?? 0;
-    }
-    return total / 100;
-  };
-  const physicalPoison = loadout.style === "magic" ? 0 : gearDot((g) => g.poisonPerPhysicalHit);
-  const noGearPoison = (1 - gearDot((g) => g.poisonPerNormalHit)) * (1 - physicalPoison);
-  // Magic gear rolls Burn once per landed hit. The ring is already in DOT_GEAR, so add only the shield here.
-  const magicElementalBurn =
-    loadout.style === "magic"
-      ? wornIds.reduce(
-          (sum, id) => sum + (DOT_GEAR[id]?.burnPerMagicHit === undefined ? (MAGIC_ELEMENTAL_GEAR[id] ?? 0) : 0),
-          0
-        ) / 300
-      : 0;
-  const noGearBurn = 1 - ((loadout.style === "magic" ? gearDot((g) => g.burnPerMagicHit) : 0) + magicElementalBurn);
   const dragon = (snapshot.combat.dragonBurnChancePct ?? 0) / 100;
   const dragonSynergy = dragon > 0 ? snapshot.activeSummoningSynergyKey : undefined;
   const noDragonBurn = (1 - dragon) *
@@ -2296,34 +2450,29 @@ export function evaluateDetailedMonsterFight(params: {
     return slow ? sum + effectUptime(slow.turns, playerTurnSec, monsterAttackRate(sp, chance, !!slow.prehit)) * slow.magnitude : sum;
   }, 0);
   const effectiveMonsterAccuracy = monsterAccuracy *
-    Math.max(0.1, 1 + (monsterSelfAccuracy + monsterAccuracyDebuff + gearSum((g) => g.enemyAccuracyPct)) / 100);
+    Math.max(0.1, 1 + (monsterSelfAccuracy + monsterAccuracyDebuff + worn.enemyAccuracyPct) / 100);
   const monsterActs = 1 - monsterStunUptime;
   const monsterHitChance = monsterLandingChance(effectiveMonsterAccuracy, false, playerEvasionMult, yourEvasionDebuff);
 
   let specSkipRatio = monster.specialSummary?.playerSkipRatio ?? 0;
   let enemyMaxHitAfterDr: number;
+  let worstUnseparatedDamage = 0;
+  let maxHitWhileAwake: number | undefined;
+  let worstDotTick = 0;
   let enemyTurnHealHp = monster.maxHitpoints * (monster.specialSummary?.healPerTurnPct ?? 0);
   let expectedEnemyDmgPerTurn: number;
   let enemyHitsPerTurn = monsterActs * monsterHitChance;
   let enemyFirstHitsPerTurn = enemyHitsPerTurn;
-  let bleedIgnore = 0;
-  let shellRingChance = 0;
-  let gearBleedLifesteal = 0;
-  for (const item of gear) {
-    const effect = BLEED_GEAR[item.id];
-    if (!effect) continue;
-    bleedIgnore += (effect.ignoreChancePct ?? 0) / 100;
-    shellRingChance += (effect.reflectChancePct ?? 0) / 100;
-    gearBleedLifesteal += effect.lifestealPct ?? 0;
-  }
+  const { bleedIgnore, shellRingChance, gearBleedLifesteal, shellSet, poisonIgnore, frostburnIgnore } = worn;
   const reflectChance = canBleed ? shellRingChance : 0;
-  const shellSet = shellRingChance > 0 && gear.some((it) => it.id === "melvorF:Spiked_Shell_Gloves");
   const bleedingFactor = shellSet ? 1 - matchupDr(yourDrChange + 5) / 100 : incomingFactor;
   const worstBleedingFactor = shellSet ? 1 - matchupDr(worstDrChange + 5, true) / 100 : worstIncomingFactor;
   const bleedingHitChance = shellSet
     ? monsterLandingChance(effectiveMonsterAccuracy, false, playerEvasionMult * 1.3, yourEvasionDebuff)
     : monsterHitChance;
   let bleedingTurnDamage = 0;
+  let fixedDamageRounding = 0;
+  let bleedingFixedDamageRounding = 0;
   let bleedChance = 0;
   let weightedBleedTick = 0;
   let peakBleedTick = 0;
@@ -2341,9 +2490,7 @@ export function evaluateDetailedMonsterFight(params: {
       bleedTick(3 * hit * scale * monsterResistance)
     );
   };
-  const burnIgnore = dragonSynergy === "melvorF:Dragon|melvorF:Yak" ? 1 : Math.min(1, gearDot((g) => g.burnIgnore));
-  const poisonIgnore = Math.min(1, gearDot((g) => g.poisonIgnore));
-  const frostburnIgnore = Math.min(1, gearDot((g) => g.frostburnIgnore));
+  const burnIgnore = dragonSynergy === "melvorF:Dragon|melvorF:Yak" ? 1 : worn.burnIgnore;
   // Frostburn caps its current-HP damage group before resistance; numberMultiplier scales the raw cap.
   const frostburnTick = (hp: number, resistance: number): number =>
     Math.max(1, Math.floor(
@@ -2359,8 +2506,32 @@ export function evaluateDetailedMonsterFight(params: {
     let weightedSpecDmg = 0;
     let weightedSpecHits = 0;
     let weightedSpecFirstHits = 0;
+    // The captured Standard Ice Shortbow can slow the enemy and does not meet the
+    // no-other-turn-effects premise. See dungeon-controls.md#monarch-wake-boundary.
+    const spores = mSpecs.length === 1 ? mSpecs[0] : undefined;
+    const monarchWakeBound = monster.id === "melvorF:MioliteMonarch" && monster.attackType === "magic" &&
+      snapshot.gamemodeId === "melvorF:Hardcore" && snapshot.isHardcore && numberMultiplier === 10 &&
+      loadout.style === "magic" && loadout.spell?.id === "melvorD:WindWave" && !loadout.spell.specialAttack &&
+      gear.length === MONARCH_MAGIC_GEAR.length && MONARCH_MAGIC_GEAR.every((id) => gear.some((item) => item.id === id)) &&
+      loadout.prayers.length === 2 && loadout.prayers.some((p) => p.id === "melvorF:Mystic_Lore") &&
+      loadout.prayers.some((p) => p.id === "melvorF:Mystic_Will") &&
+      monster.attackIntervalMs === 3000 && monster.maxHit === 183 && playerTurnSec === 2.6 &&
+      !area && !monster.passives?.length && !potionId && !loadout.potionChargesPerHour &&
+      !loadout.ownedSupplies?.familiar && !loadout.summonDps && !loadout.summonTabletsPerHour &&
+      !loadout.auxiliarySpellsActive && !loadout.curseDamageTakenPct && !loadout.curseEvasionReductionPct &&
+      !loadout.curseAccuracyReductionPct && additionalAfflictionChance === 0 &&
+      activePlayerSpecs.length === 0 && wornStunsAndSlows.length === 0 &&
+      spores?.id === "melvorF:DrowsySporesEnemy" && spores.chance === 25 &&
+      spores.attackCount === 1 && spores.cantMiss && spores.stunChance === 100 && spores.stunTurns === 1 &&
+      spores.lifestealPct === 0 && spores.healPct === 0 && !spores.isDragonbreath &&
+      spores.damageEntries.length === 1 && spores.damageEntries[0]?.kind === "Fixed" &&
+      spores.damageEntries[0].character === "Attacker" && !spores.damageEntries[0].roll &&
+      monsterStrikeMax(spores.damageEntries[0], effectiveMaxHp) === 200;
     // A stun can precede any strike, regardless of the order of the special attack list.
-    const stunMult = monsterSpecs.some(({ sp }) => sp.stunChance > 0) ? 1.3 : 1;
+    const stunMult = monsterSpecs.some(({ sp }) => sp.stunChance > 0 && !["Spores", "DrowsySporesEnemy"].includes(shortId(sp.id)))
+      ? 1.3
+      : monsterSpecs.some(({ id }) => id === "Spores" || id === "DrowsySporesEnemy") && !monarchWakeBound ? 1.2 : 1;
+    if (stunMult === 1.2) maxHitWhileAwake = 0;
     enemyMaxHitAfterDr = 0;
     let fallbackNormalChance = 0;
     for (const { sp, id: attackId, chance } of monsterSpecs) {
@@ -2403,6 +2574,8 @@ export function evaluateDetailedMonsterFight(params: {
       weightedSpecFirstHits += prob * (1 - (1 - effHitP) ** sp.attackCount);
       let maxRawStrike = 0;
       let specAvgDmg = 0;
+      let fixedRounding = 0;
+      let bleedingFixedRounding = 0;
       for (let i = 0; i < sp.attackCount; i += 1) {
         const d = monsterDamageEntry(sp, i);
         const hitMax = monsterStrikeMax(d, effectiveMaxHp);
@@ -2412,12 +2585,27 @@ export function evaluateDetailedMonsterFight(params: {
           firstHitBleed(prob * effHitP, Math.floor(hitMin), Math.floor(hitMax), specDb);
         }
         specAvgDmg += (hitMin + hitMax) / 2 * specDb;
+        // Fixed attacks such as Malcs's breath round every strike, not the sum.
+        // A mean resistance is insufficient when the enemy can change styles or debuff it.
+        if (d?.kind === "Fixed" && !d.roll && enemyStyle !== "random" && yourDrChange === 0) {
+          const raw = hitMax * specDb;
+          fixedRounding += Math.floor(raw * incomingFactor) - raw * incomingFactor;
+          bleedingFixedRounding += Math.floor(raw * bleedingFactor) - raw * bleedingFactor;
+        }
       }
       const turnPeak = Math.floor(maxRawStrike * stunMult * specDb * worstIncomingFactor);
+      if (maxHitWhileAwake !== undefined) {
+        maxHitWhileAwake = Math.max(maxHitWhileAwake, Math.floor(maxRawStrike * specDb * worstIncomingFactor));
+      }
+      if (sp.attackCount > 1 && !hasSeparateAutoEatChecks(monster.id, sp)) {
+        worstUnseparatedDamage = Math.max(worstUnseparatedDamage, turnPeak * sp.attackCount);
+      }
       enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, turnPeak);
-      const expectedActualDmg = prob * effHitP * specAvgDmg * incomingFactor;
+      const expectedActualDmg = prob * effHitP * (specAvgDmg * incomingFactor + fixedRounding);
       weightedSpecDmg += prob * effHitP * specAvgDmg;
       bleedingTurnDamage += prob * bleedingHitP * specAvgDmg;
+      fixedDamageRounding += prob * effHitP * fixedRounding;
+      bleedingFixedDamageRounding += prob * bleedingHitP * bleedingFixedRounding;
       const bleed = BLEED_ATTACKS[sp.id ?? ""];
       if (bleed && effHitP > 0 && bleedIgnore < 1) {
         if (sp.id === "melvorF:PenetratingSpikeShot") {
@@ -2445,6 +2633,9 @@ export function evaluateDetailedMonsterFight(params: {
     const normalChance = normalMonsterChance + fallbackNormalChance;
     const normalFrac = normalChance * monsterActs;
     if (normalChance > 0) {
+      if (maxHitWhileAwake !== undefined) {
+        maxHitWhileAwake = Math.max(maxHitWhileAwake, Math.floor(monster.maxHit * worstIncomingFactor));
+      }
       enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, Math.floor(monster.maxHit * stunMult * worstIncomingFactor));
       firstHitBleed(normalFrac * monsterHitChance, monsterMinHit, monster.maxHit, 1);
       bleedingTurnDamage += normalFrac * bleedingHitChance * normalAvgHit;
@@ -2494,7 +2685,7 @@ export function evaluateDetailedMonsterFight(params: {
     !ignoresCombatEffect(monster, "melvorD:Debuff");
   const elementalRollsPerSec = canMonsterFrostburn
     ? attackDot.frostburn * playerCyclesPerSec + (loadout.style === "magic"
-      ? (wornIds.reduce((sum, id) => sum + (MAGIC_ELEMENTAL_GEAR[id] ?? 0), 0) / 300) * landedPlayerHitsPerSec
+      ? worn.elementalChance * landedPlayerHitsPerSec
       : 0)
     : 0;
   const enemyAtkSecBeforeFrostburn =
@@ -2516,6 +2707,7 @@ export function evaluateDetailedMonsterFight(params: {
   const enemyHealPerSec =
     enemyTurnHealHp / enemyAtkSec + (monster.maxHitpoints * regenPctPerTurn / 100) / (enemyAtkSec + regenSecPerTurn);
   const enemyDot = { burn: burnChance, poison: poisonChance, frostburn: frostburnChance };
+  const directDamageWindow = Math.max(worstUnseparatedDamage, enemyMaxHitAfterDr);
   let enemyDotDps = 0;
   for (const kind of ["burn", "poison"] as const) {
     if (enemyDot[kind] <= 0) continue;
@@ -2527,14 +2719,18 @@ export function evaluateDetailedMonsterFight(params: {
     const basis = kind === "burn" ? effectiveMaxHp * 0.75 : effectiveMaxHp;
     enemyDotDps += dotTick(kind, basis, incomingFactor, numberMultiplier) * ticks / cycle;
     // An application can occur at full HP before any max-HP loss. Auto Eat checks individual ticks.
-    enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, dotTick(kind, maxHp, worstIncomingFactor, numberMultiplier));
+    const peakTick = dotTick(kind, maxHp, worstIncomingFactor, numberMultiplier);
+    worstDotTick += peakTick;
+    enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, peakTick);
   }
   if (enemyDot.frostburn > 0) {
     const duration = FROSTBURN.turns / playerCyclesPerSec;
     const tick = frostburnTick(effectiveMaxHp * 0.75, incomingFactor);
     enemyDotDps += FROSTBURN.turns * tick / (duration + enemyAtkSec / enemyDot.frostburn);
     // An application can occur at full nominal HP before any max-HP loss. Auto Eat checks individual ticks.
-    enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, frostburnTick(maxHp, worstIncomingFactor));
+    const peakTick = frostburnTick(maxHp, worstIncomingFactor);
+    worstDotTick += peakTick;
+    enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, peakTick);
   }
   if (spikeChance > 0) {
     const poisonedTurns = poisonChance * blockedTurns(enemyAtkSec, poisonIgnore, 2.5);
@@ -2557,10 +2753,14 @@ export function evaluateDetailedMonsterFight(params: {
   const enemyBleedDps = weightedBleedTick * expectedTicks / ((1 + occupied) * enemyAtkSec);
   const savageDamage = savageSpikeChance * SAVAGE_SPIKE_BLEEDING_BONUS * numberMultiplier;
   const directEnemyDps = (
-    expectedEnemyDmgPerTurn * incomingFactor * (1 - playerBleedingShare) +
-    (bleedingTurnDamage + savageDamage) * bleedingFactor * playerBleedingShare
+    (expectedEnemyDmgPerTurn * incomingFactor + fixedDamageRounding) * (1 - playerBleedingShare) +
+    ((bleedingTurnDamage + savageDamage) * bleedingFactor + bleedingFixedDamageRounding) * playerBleedingShare
   ) / enemyAtkSec;
-  enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, peakBleedTick, occupied > 0 ? savagePeak : 0);
+  worstDotTick += peakBleedTick;
+  const bleedingPeak = occupied > 0 ? savagePeak : 0;
+  // Count a simultaneous tick of each DoT once, never as both a direct strike and a tick.
+  const damageWindow = Math.max(directDamageWindow, bleedingPeak) + worstDotTick;
+  enemyMaxHitAfterDr = Math.max(enemyMaxHitAfterDr, peakBleedTick, bleedingPeak);
   const enemyRawDps = directEnemyDps + enemyBleedDps + enemyDotDps;
   // Reflect cannot kill, so it contributes to food use but not the lethal Auto Eat bound.
   // It cannot trigger return reflect and has a 2s cooldown.
@@ -2579,9 +2779,9 @@ export function evaluateDetailedMonsterFight(params: {
   let directDps = effectiveAvgDamagePerHit * playerCyclesPerSec;
   const killSecBeforeBleed = monster.maxHitpoints / Math.max(1, directDps + reflectDps + summonNetDps);
   const bleedDps = outgoingBleedDps(weaponBleed, 1 / playerCyclesPerSec, ringBleed, enemyAtkSec, killSecBeforeBleed);
-  const shieldPoison = gearDot((g) => g.poisonWhenHit) * enemyFirstHitsPerTurn / enemyAtkSec;
+  const shieldPoison = worn.poisonWhenHit * enemyFirstHitsPerTurn / enemyAtkSec;
   // Dragon Enhancement rolls Burn once after each player attack, not once per strike.
-  attackDot.burn += gearStack((s) => s.burnPerAttackPct) / 100;
+  attackDot.burn += worn.stackBurnPct / 100;
   const monsterDotDps = { burn: 0, poison: 0 };
   for (const kind of ["burn", "poison"] as const) {
     const group = kind === "burn" ? "melvorD:BurnDOT" : "melvorD:PoisonDOT";
@@ -2629,14 +2829,13 @@ export function evaluateDetailedMonsterFight(params: {
   const secondsPerKill = activeCombatSec + respawnSec;
 
   const autoEatThresholdHp = (minimumMaxHp * Math.min(100, autoEatPct)) / 100;
-  const isIdleSafe = autoEatPct > 0 && enemyMaxHitAfterDr <= autoEatThresholdHp;
-
-  const effectiveKillSec = !isIdleSafe && !allowManualClears ? secondsPerKill * 1.5 : secondsPerKill;
+  const effectiveKillSec = secondsPerKill;
 
   // Damage-to-XP exact Melvor ratios: `damage / numberMultiplier`, times the live attack style's XP ratio
   // (snapshot `attackStyleXpRatios`: 4 for the pure styles in v1.3.1, 2 for split styles like Defensive) for
   // Style and 1.33 for HP. Prayer XP covers only single-attack damage (`prayerEligibleDamageShare`).
-  // Style, HP, Prayer and damage GP share the player's damage, not the target's starting HP.
+  // These are mean-rate diagnostics, not actual per-hit awards. In particular, damage
+  // shares and healing can vary by kill; never use them to certify XP transitions.
   const directDamage = (directDps * activeCombatSec) / numberMultiplier;
   const styleRatio = (skillId: string): number => snapshot.combatCatalog?.attackStyleXpRatios?.[skillId] ?? 4;
   const hpXpBase = directDamage * 1.33;
@@ -2654,7 +2853,12 @@ export function evaluateDetailedMonsterFight(params: {
   // heal() returns only the HP restored. In a sustained fight, healing cannot exceed damage taken.
   const lifestealPerKill = Math.min(enemyRawDps + enemyReflectDps, lifestealHealPerSec) * activeCombatSec;
   const remainingDamage = Math.max(0, enemyRawDps + enemyReflectDps - lifestealHealPerSec) * activeCombatSec;
-  const regenPerTick = effectiveMaxHp / 100;
+  // Hardcore has no passive regeneration. Area negation reduces the signed
+  // regeneration penalty, but cannot turn it into a bonus.
+  const areaRegenPct = area ? mitigate(area.hpRegenPct) : 0;
+  const regenPerTick = snapshot.isHardcore
+    ? 0
+    : Math.max(0, Math.floor((effectiveMaxHp / 100) * (1 + areaRegenPct / 100)));
   const regenPerKill = Math.min(remainingDamage, (secondsPerKill / 10) * regenPerTick);
   const foodHpPerKill = remainingDamage - regenPerKill;
   const eatEffMult =
@@ -2680,6 +2884,89 @@ export function evaluateDetailedMonsterFight(params: {
   const runesPerHour =
     loadout.style === "magic" ? playerActionsPerHour * runesPerCastQty * (1 - runePres) : 0;
 
+  const isViable = enemyMaxHitAfterDr < minimumMaxHp && directDps + summonNetDps > 0 &&
+    grossDps > enemyHealPerSec && Number.isFinite(secondsPerKill);
+  // .agents/references/hp-observations.md: ordinary levels give 10 HP each. The
+  // Standard controls bound the new projections; they don't test other modes,
+  // fractional penalties, or percentage order at the minimum.
+  const hpLevel = baseMaxHp / numberMultiplier;
+  const standardHp = snapshot.gamemodeId === "melvorD:Standard" && numberMultiplier === NUMBER_MULTIPLIER &&
+    Number.isInteger(hpLevel) && hpLevel >= 10 && hpLevel <= 100;
+  const unknownBase = snapshot.combat.baseMaxHitpoints === undefined && maxHpOverride === undefined;
+  const unverifiedHp = enemyMaxHitAfterDr > 0 && (
+    (unknownBase && (flatHp !== 0 || hpPct !== 0 || Object.values(snapshot.items).some((item) => {
+      if (!item.equipped) return false;
+      const gear = snapshot.combatCatalog?.equipment[item.id];
+      return (gear?.flatMaxHitpoints ?? 0) !== 0 || (gear?.maxHitpointsPct ?? 0) !== 0;
+    }))) ||
+    (maxHpOverride !== undefined && hpLevel !== 99 && !(standardHp && (hpLevel === 10 || hpLevel >= 97))) ||
+    (maxHpOverride === undefined && !standardHp && hpLevel !== 99 && maxHp !== snapshot.combat.maxHitpoints) ||
+    (hpPct !== 0 && baseMaxHp + numberMultiplier * flatHp <= numberMultiplier) ||
+    (flatHp < 0 && !(standardHp && hpLevel === 10 && [-3, -8, -11].includes(flatHp) && hpPct === 0)) ||
+    (flatHp !== 0 && hpPct !== 0 && !(standardHp && hpLevel >= 97 && flatHp === 3 && hpPct === 3))
+  );
+  const summaryOnly = !mSpecs?.length && monster.specialSummary !== undefined &&
+    (monster.specialSummary.expectedDamageMultiplier !== 1 ||
+      monster.specialSummary.peakRawHit !== monster.maxHit ||
+      monster.specialSummary.hasDragonbreath ||
+      monster.specialSummary.healPerTurnPct !== 0 ||
+      monster.specialSummary.playerSkipRatio !== 0);
+  const unknownAttack = monsterSpecs.some(({ sp, id }) =>
+    !sp.id || !KNOWN_MONSTER_ATTACKS.includes(id) ||
+    sp.damageEntries.some((entry) =>
+      !["Normal", "MaxHit", "Fixed", "MaxHP", "TargetMaxHP"].includes(entry.kind) ||
+      entry.character !== "Attacker") ||
+    sp.damageEntries.length > 1
+  );
+  const unknownPlayerAttack = activePlayerSpecs.some((sp) => {
+    if (sp.chance <= 0) return false;
+    const id = shortId(sp.id);
+    return !sp.id ||
+      !(PLAYER_ATTACK_EFFECTS[id] || PLAYER_STUNS_AND_SLOWS[id] || COMBO_STACK[id] ||
+        BLEED_ATTACKS[sp.id] || DOT_ATTACKS[sp.id]) ||
+      sp.damageEntries.length === 0 || sp.damageEntries.some((entry) =>
+        !["Normal", "MaxHit", "Fixed", "FixedPlusMaxHit50", "PoisonMax35", "MaxHitScaledByHP", "TargetMaxHP"].includes(entry.kind));
+  });
+  const unpriced = (loadout.potionChargesPerHour ?? 0) > 0 || loadout.auxiliarySpellsActive === true ||
+    (loadout.style === "magic" && ((loadout.curseDamageTakenPct ?? 0) !== 0 ||
+      (loadout.curseEvasionReductionPct ?? 0) !== 0 || (loadout.curseAccuracyReductionPct ?? 0) !== 0));
+  let safetyReason: string | undefined;
+  let eligibility: CombatEligibility;
+  if (summaryOnly || unknownAttack || unknownPlayerAttack || unverifiedHp || unpriced) {
+    eligibility = "unresolved";
+    safetyReason = summaryOnly ? "Attack summary does not establish the full attack sequence."
+      : unknownAttack || unknownPlayerAttack ? "Attack damage or effects have not been verified."
+      : unverifiedHp ? "Maximum HP for this level, mode or combination of modifiers is unverified."
+      : "Potion or auxiliary spell upkeep is unverified.";
+  } else if (maxHitWhileAwake !== undefined && maxHitWhileAwake < minimumMaxHp &&
+      maxHitWhileAwake <= autoEatThresholdHp &&
+      (enemyMaxHitAfterDr >= minimumMaxHp || enemyMaxHitAfterDr > autoEatThresholdHp)) {
+    eligibility = "unresolved";
+    safetyReason = "A hit during Sleep could exceed the safe damage limit. Attack and wake order is unverified.";
+  } else if (enemyMaxHitAfterDr >= minimumMaxHp) {
+    eligibility = "unsafe";
+    safetyReason = "A reachable incoming hit is lethal from full HP.";
+  } else if (!isViable) {
+    eligibility = "unresolved";
+    safetyReason = "Damage and healing rates do not establish a sustainable fight.";
+  } else if ((autoEatPct <= 0 && enemyMaxHitAfterDr > 0) || enemyMaxHitAfterDr > autoEatThresholdHp) {
+    eligibility = "unsafe";
+    safetyReason = "Worst modeled incoming damage exceeds the Auto Eat threshold.";
+  } else if (monsterSpecs.some(({ id }) => id === "Spores" || id === "DrowsySporesEnemy")) {
+    // The hit bound alone does not establish Drowsy's expected cadence or supply use.
+    eligibility = "unresolved";
+    safetyReason = "Drowsy timing and fight-long resource use are unverified.";
+  } else if (damageWindow >= minimumMaxHp || damageWindow > autoEatThresholdHp) {
+    eligibility = "unresolved";
+    safetyReason = "Auto Eat ordering within the reachable hit and damage-over-time sequence is unverified.";
+  } else if (enemyMaxHitAfterDr === autoEatThresholdHp && !Number.isInteger(autoEatThresholdHp)) {
+    eligibility = "unresolved";
+    safetyReason = "Fractional Auto Eat equality has not been verified.";
+  } else {
+    eligibility = "idle";
+  }
+  const isIdleSafe = eligibility === "idle";
+
   return {
     style: loadout.style,
     loadout,
@@ -2692,13 +2979,14 @@ export function evaluateDetailedMonsterFight(params: {
     worstIncomingFactor,
     autoEatThresholdHp,
     isIdleSafe,
+    eligibility,
+    ...(safetyReason ? { safetyReason } : {}),
     afflictionStacks: {
       expectedLower: afflictionExpectedLower,
       expectedUpper: afflictionExpectedUpper,
       reachable: afflictionReachable,
     },
-    isViable: enemyMaxHitAfterDr < minimumMaxHp && directDps + summonNetDps > 0 &&
-      grossDps > enemyHealPerSec && Number.isFinite(secondsPerKill),
+    isViable,
     attackCyclesPerKill: playerCycles,
     damagingHitsPerKill: playerCycles * hitsPerCycle,
     prayerRollsPerKill: playerCycles * prayerLandedHitsPerCycle,
@@ -2729,7 +3017,7 @@ export function evaluateDetailedMonsterFight(params: {
       summonDamage: (summonNetDps * activeCombatSec) / numberMultiplier,
       lifestealHits: playerCycles * (loadout.lifestealPct > 0 ? hitsPerCycle : specialLifestealHitsPerCycle),
       lifestealHealing: lifestealPerKill / numberMultiplier,
-      regenTicks: regenPerKill / regenPerTick,
+      regenTicks: regenPerTick > 0 ? regenPerKill / regenPerTick : 0,
       regenHealing: regenPerKill / numberMultiplier,
       playerDrPct: totalDr,
     },
@@ -2965,12 +3253,13 @@ export function evaluateBestMonsterFight(params: {
       ? milestoneLevelsForCombatLevel(snapshot, monster.combatLevel)
       : undefined);
 
-  const isDragonbreath = Boolean(monster.specialSummary?.hasDragonbreath);
+  const isDragonbreath = Boolean(monster.specialSummary?.hasDragonbreath ||
+    monster.specialAttacks?.some((attack) => attack.chance > 0 && attack.isDragonbreath));
   const requiredSlayerItemId = monster.slayerAreaItemReq;
   const preferredStyle =
     forcedStyle ?? counterAttackStyle(monster.attackType, snapshot.combat.attackType);
 
-  const tryStyle = (st: CombatStyle, preferDefense: boolean): DetailedMonsterFightResult => {
+  const tryStyle = (st: CombatStyle, preferDefense: boolean, baseline = false): DetailedMonsterFightResult => {
     const loadout = buildVirtualCombatLoadout({
       snapshot,
       style: st,
@@ -2981,6 +3270,7 @@ export function evaluateBestMonsterFight(params: {
       preferDragonbreathShield: isDragonbreath,
       preferDefense,
       isSlayerTask: onSlayerTask,
+      ...(baseline ? { ownedSupplies: { usePrayer: false, spellPolicy: "basic" as const } } : {}),
     });
     return evaluateDetailedMonsterFight({
       snapshot,
@@ -2997,6 +3287,17 @@ export function evaluateBestMonsterFight(params: {
 
   let res = tryStyle(preferredStyle, false);
   let preferDefense = false;
+  if (!res.isIdleSafe) {
+    const baseline = tryStyle(preferredStyle, false, true);
+    if (isBetterFight(baseline, res, allowManualClears)) res = baseline;
+    if (!res.isIdleSafe) {
+      const defensiveBaseline = tryStyle(preferredStyle, true, true);
+      if (isBetterFight(defensiveBaseline, res, allowManualClears)) {
+        res = defensiveBaseline;
+        preferDefense = true;
+      }
+    }
+  }
   if (!res.isIdleSafe && monster.combatLevel >= 100) {
     const defRes = tryStyle(preferredStyle, true);
     if (isBetterFight(defRes, res, allowManualClears)) {
@@ -3066,6 +3367,7 @@ export function evaluateBestMonsterFight(params: {
       const loadout = assembleLoadoutStats({
         snapshot, style: preferredStyle, meleeSubStyle: "Strength", progressionMode, effLevels,
         slots, prayers: res.loadout.prayers, spell, mods, passive, preferDefense,
+        ownedSupplies: res.loadout.ownedSupplies,
       });
       const fight = evaluateDetailedMonsterFight({
         snapshot, monster, loadout, mods, maxHpOverride: maxHpOver, allowManualClears, onSlayerTask,
@@ -3211,6 +3513,8 @@ export interface DungeonClearResult {
   dropMonsterId: string | undefined;
   seconds: number;
   allIdleSafe: boolean;
+  eligibility: CombatEligibility;
+  safetyReason?: string;
   minPlayerDrPct: number;
   worstEnemyHitAfterDr: number;
   xpPerClear: DetailedMonsterFightResult["xpPerKill"];
@@ -3245,7 +3549,9 @@ export function evaluateDetailedDungeonClear(params: {
       fights,
       dropMonsterId,
       seconds: 120,
-      allIdleSafe: true,
+      allIdleSafe: false,
+      eligibility: "unresolved",
+      safetyReason: "Dungeon wave roster is missing.",
       minPlayerDrPct: 0,
       worstEnemyHitAfterDr: 0,
       xpPerClear: emptyXp,
@@ -3256,7 +3562,11 @@ export function evaluateDetailedDungeonClear(params: {
   }
 
   const boss = snapshot.monsters[d.monsterIds[d.monsterIds.length - 1]!];
-  const anyDragonbreath = d.monsterIds.some((mid) => snapshot.monsters[mid]?.specialSummary?.hasDragonbreath);
+  const anyDragonbreath = d.monsterIds.some((mid) => {
+    const monster = snapshot.monsters[mid];
+    return monster?.specialSummary?.hasDragonbreath ||
+      monster?.specialAttacks?.some((attack) => attack.chance > 0 && attack.isDragonbreath);
+  });
   const effectiveOverrides =
     progressionMode === "milestone"
       ? milestoneLevelsForCombatLevel(snapshot, Math.max(boss?.combatLevel ?? 150, d.isGatekeeper ? 260 : 120))
@@ -3305,6 +3615,8 @@ export function evaluateDetailedDungeonClear(params: {
 
   let seconds = 0;
   let allIdleSafe = true;
+  let eligibility: CombatEligibility = "idle";
+  let safetyReason: string | undefined;
   let worstEnemyHitAfterDr = 0;
   let foodHpPerClear = 0;
   let prayerPointsPerClear = 0;
@@ -3315,7 +3627,7 @@ export function evaluateDetailedDungeonClear(params: {
       ? counterAttackStyle(m.attackType, bossStyle)
       : bossStyle;
     let waveLoadout = useStyleSwitch ? getStyleLoadout(waveStyle, d.isGatekeeper) : primaryLoadout;
-    const waveMaxHp = maxHpOver ? Math.max(200, Math.round(maxHpOver * hpScale)) : undefined;
+    const waveMaxHp = maxHpOver ? Math.max(numberMultiplier, Math.round(maxHpOver * hpScale)) : undefined;
     let f = evaluateDetailedMonsterFight({
       snapshot,
       monster: m,
@@ -3337,7 +3649,13 @@ export function evaluateDetailedDungeonClear(params: {
     }
     fights.push({ monster: m, fight: f, count: 1 });
     seconds += f.secondsPerKill;
-    if (!f.isIdleSafe) allIdleSafe = false;
+    if (!f.isIdleSafe) {
+      allIdleSafe = false;
+      if (eligibility === "idle" || f.eligibility === "unsafe") {
+        eligibility = f.eligibility;
+        safetyReason = `${m.name}: ${f.safetyReason ?? "Fight is not verified idle."}`;
+      }
+    }
     worstEnemyHitAfterDr = Math.max(worstEnemyHitAfterDr, f.enemyMaxHitAfterDr);
     emptyXp.attack += f.xpPerKill.attack;
     emptyXp.strength += f.xpPerKill.strength;
@@ -3356,14 +3674,25 @@ export function evaluateDetailedDungeonClear(params: {
     if (final) dropMonsterId = id;
     const monster = snapshot.monsters[id];
     if (monster) accumulateWave(monster, isMultiStyleEndgame, hpScale);
-    else seconds += 10;
+    else {
+      allIdleSafe = false;
+      if (eligibility !== "unsafe") eligibility = "unresolved";
+      safetyReason = `Missing dungeon wave: ${id}`;
+    }
   });
 
+  if (isMultiStyleEndgame) {
+    allIdleSafe = false;
+    eligibility = fights.some(({ fight }) => fight.eligibility === "unsafe") ? "unsafe" : "unresolved";
+    safetyReason = "Multi-phase event effects and equipment switches are not verified.";
+  }
   const result = {
     fights,
     dropMonsterId,
     seconds: Math.max(15, seconds),
     allIdleSafe,
+    eligibility,
+    ...(safetyReason ? { safetyReason } : {}),
     minPlayerDrPct: primaryLoadout.damageReductionPct,
     worstEnemyHitAfterDr,
     xpPerClear: emptyXp,
@@ -3443,49 +3772,37 @@ export function emptyCombatGrindCredit(): CombatGrindCredit {
   };
 }
 
-function pickTrainingMonster(
+/** Per-kill task payout diagnostic; eligibility must be checked before offering the fight. */
+export function slayerCoinsPerFight(
   snapshot: CompletionSnapshot,
-  style: CombatStyle,
-  combatLevelApprox: number,
-  slayerLevel: number,
   mods: SimModifiers,
-  onSlayerTaskOnly: boolean
-): MonsterSnapshot | undefined {
-  const candidates = Object.values(snapshot.monsters).filter((m) => {
-    if (m.isBoss || m.id.endsWith("Boss") || m.id.endsWith("Stronghold")) return false;
-    if (m.dungeonId && !m.canSlayer) return false;
-    if (onSlayerTaskOnly && !m.canSlayer) return false;
-    if (m.slayerLevelReq > slayerLevel) return false;
-    if (m.combatLevel < Math.max(10, combatLevelApprox * 0.45) || m.maxHitpoints < 150) return false;
-    if (m.slayerAreaRequiresDungeonId && (snapshot.dungeons[m.slayerAreaRequiresDungeonId]?.completions ?? 0) <= 0 && combatLevelApprox < 85) {
-      return false;
-    }
-    return true;
-  });
-  if (candidates.length === 0) return undefined;
-
-  const preferDefender: MonsterSnapshot["attackType"] =
-    style === "melee" ? "ranged" : style === "ranged" ? "magic" : "melee";
-  const maxHpEstimate = Math.min(990, Math.max(200, combatLevelApprox * 10));
-
-  let best: MonsterSnapshot | undefined;
-  let bestScore = -1;
-  for (const m of candidates) {
-    // Prefer monsters with good HP-to-defence ratio and combat-triangle advantage.
-    const tri = m.attackType === preferDefender ? 1.15 : m.attackType === "random" ? 1 : 0.9;
-    const danger = (m.specialSummary?.peakRawHit ?? m.maxHit) / Math.max(100, maxHpEstimate * 0.4);
-    if (danger > 1.8 && combatLevelApprox < 85) continue;
-    const mDef = style === "melee" ? m.evasionMelee : style === "ranged" ? m.evasionRanged : m.evasionMagic;
-    const score = ((m.maxHitpoints * tri) / Math.max(500, Math.pow(mDef, 0.45))) * (1 + (m.inSlayerArea ? 0.1 + mods.slayerAreaDamagePct / 200 : 0));
-    if (score > bestScore) {
-      bestScore = score;
-      best = m;
-    }
-  }
-  return best;
+  monster: MonsterSnapshot,
+  fight: DetailedMonsterFightResult,
+  currencyPercent: number
+): number {
+  const passive = snapshot.combat.passiveModifiers ?? emptyPassive();
+  const gainPct = (passive.slayerCoinGainPct ?? 0) + mods.slayerCoinGainPct;
+  const effectMult = Math.max(0, 1 + gainPct / 100);
+  const taskMult = Math.max(0, 1 + (gainPct + passive.slayerTaskCurrencyPct) / 100);
+  const baseReward = ((monster.maxHitpoints / (snapshot.numberMultiplier ?? NUMBER_MULTIPLIER)) * currencyPercent) / 10;
+  const taskReward = (flatPerLevel: number) =>
+    Math.floor((baseReward + flatPerLevel * monster.combatLevel) * taskMult);
+  const scPerKill =
+    monster.attackType === "melee" ? taskReward(passive.flatSlayerTaskCurrencyMelee) :
+    monster.attackType === "ranged" ? taskReward(passive.flatSlayerTaskCurrencyRanged) :
+    monster.attackType === "magic" ? taskReward(passive.flatSlayerTaskCurrencyMagic) :
+    (taskReward(passive.flatSlayerTaskCurrencyMelee) + taskReward(passive.flatSlayerTaskCurrencyRanged) +
+      taskReward(passive.flatSlayerTaskCurrencyMagic)) / 3;
+  const { damage, hits, lifestealHealing, lifestealHits } = fight.coinEvents;
+  const healingSc = lifestealHits > 0 && passive.slayerCoinLifestealPct
+    ? lifestealHits * Math.floor((lifestealHealing / lifestealHits) * passive.slayerCoinLifestealPct / 100 * effectMult)
+    : 0;
+  const magicSc = fight.style === "magic" && hits > 0 && passive.slayerCoinMagicTaskDamagePct
+    ? hits * Math.floor((damage / hits) * passive.slayerCoinMagicTaskDamagePct / 100 * effectMult)
+    : 0;
+  const hitSc = hits * Math.floor((passive.slayerCoinPerTaskHitPerResistance ?? 0) * monster.damageReductionPct * effectMult);
+  return scPerKill + healingSc + magicSc + hitSc;
 }
-
-let warnedSlayerFilterUnavailable = false;
 
 /**
  * Computes Slayer Coins / hour across eligible monsters in the highest unlocked Slayer category.
@@ -3503,33 +3820,40 @@ export function estimateSlayerCoinsPerHour(
   /** Eligible task encounters weighted by their share of one hour. */
   fightsPerHour: ScheduledFight[];
 } {
-  const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
   const passive = snapshot.combat.passiveModifiers ?? emptyPassive();
-  const gainPct = (passive.slayerCoinGainPct ?? 0) + mods.slayerCoinGainPct;
-  const effectMult = Math.max(0, 1 + gainPct / 100);
-  const taskMult = Math.max(0, 1 + (gainPct + passive.slayerTaskCurrencyPct) / 100);
   const cats = snapshot.combatCatalog?.slayerCategories ?? [];
+  const hasBypass = passive.hasSlayerBypass || mods.hasSlayerBypass || snapshot.combat.hasSlayerBypass;
+  const taskTargetUnlocked = (monster: MonsterSnapshot): boolean =>
+    monster.slayerLevelReq <= slayerLevel &&
+    (!monster.slayerAreaRequiresDungeonId ||
+      (snapshot.dungeons[monster.slayerAreaRequiresDungeonId]?.completions ?? 0) > 0) &&
+    (!monster.slayerAreaItemReq || hasBypass ||
+      Boolean(snapshot.items[monster.slayerAreaItemReq]?.bankQty || snapshot.items[monster.slayerAreaItemReq]?.equipped));
   const unlockedCat = [...cats]
-    .filter((c) => c.levelReq <= slayerLevel && c.monsterIds.length > 0)
-    .sort((a, b) => b.levelReq - a.levelReq)[0];
+    .filter((c) => !c.filterUnavailable && c.levelReq <= slayerLevel && c.monsterIds.length > 0)
+    .sort((a, b) => b.levelReq - a.levelReq)
+    .find((category) =>
+      category.monsterIds.some((id) => {
+        const monster = snapshot.monsters[id];
+        return monster !== undefined && taskTargetUnlocked(monster);
+      }) && category.monsterIds.every((id) => {
+        const monster = snapshot.monsters[id];
+        if (!monster) return false;
+        if (!taskTargetUnlocked(monster)) return true;
+        const fight = evaluateBestMonsterFight({
+          snapshot, monster, mods, progressionMode: "milestone", allowManualClears: true, onSlayerTask: true,
+        });
+        // This aggregate rate has no itemized supply plan; only zero-upkeep fights
+        // may be exported here. Current methods can price other independent setups.
+        return fight.eligibility === "idle" && fight.enemyMaxHitAfterDr <= 0 &&
+          fight.foodHpPerHour <= 0 && fight.prayerPointsPerHour <= 0 && fight.runesPerHour <= 0 &&
+          !fight.loadout.usesAmmo && !(fight.loadout.summonTabletsPerHour ?? 0);
+      }));
 
   if (!unlockedCat) {
-    // Surface a filter-unavailable category instead of silently substituting the mock fallback.
-    const unavailable = cats.find((c) => c.levelReq <= slayerLevel && c.filterUnavailable);
-    if (unavailable && !warnedSlayerFilterUnavailable) {
-      warnedSlayerFilterUnavailable = true;
-      console.warn(
-        `[Cape of Completion Estimator] Slayer category "${unavailable.id}" has no usable monster filter; slayer rates fall back to defaults.`
-      );
-    }
-    const baseHpSec = 6_000 / (1 + mods.combatDpsBoostPct / 100);
     return {
-      slayerCoinsPerHour: 45_000 * taskMult * (1 + mods.slayerAreaDamagePct / 100),
-      slayerXpPerHour: baseHpSec * 6 * (1 + mods.globalSkillXpPct / 100),
-      combatXpPerHour: baseHpSec * 4 * 6,
-      hpXpPerHour: baseHpSec * 1.33 * 6,
-      prayerXpPerHour: baseHpSec * 0.5 * 6,
-      fightsPerHour: [],
+      slayerCoinsPerHour: 0, slayerXpPerHour: 0, combatXpPerHour: 0,
+      hpXpPerHour: 0, prayerXpPerHour: 0, fightsPerHour: [],
     };
   }
 
@@ -3541,18 +3865,15 @@ export function estimateSlayerCoinsPerHour(
   const fightsPerHour: ScheduledFight[] = [];
   let count = 0;
 
-  const hasBypass = passive.hasSlayerBypass || mods.hasSlayerBypass || snapshot.combat.hasSlayerBypass;
   for (const mid of unlockedCat.monsterIds) {
     const m = snapshot.monsters[mid];
-    if (!m) continue;
-    // Skip monsters in locked Slayer areas (missing dungeon completion or required item when not bypassed).
-    if (m.slayerLevelReq > slayerLevel) continue;
-    if (m.slayerAreaRequiresDungeonId && (snapshot.dungeons[m.slayerAreaRequiresDungeonId]?.completions ?? 0) <= 0 && slayerLevel < 85) {
-      continue;
+    if (!m) {
+      return {
+        slayerCoinsPerHour: 0, slayerXpPerHour: 0, combatXpPerHour: 0,
+        hpXpPerHour: 0, prayerXpPerHour: 0, fightsPerHour: [],
+      };
     }
-    if (m.slayerAreaItemReq && !hasBypass && !(snapshot.items[m.slayerAreaItemReq]?.bankQty || snapshot.items[m.slayerAreaItemReq]?.equipped) && slayerLevel < 70) {
-      continue;
-    }
+    if (!taskTargetUnlocked(m)) continue;
     const fight = evaluateBestMonsterFight({
       snapshot,
       monster: m,
@@ -3561,29 +3882,17 @@ export function estimateSlayerCoinsPerHour(
       allowManualClears: true,
       onSlayerTask: true,
     });
+    if (fight.eligibility !== "idle") {
+      // Task targets are random; omitting a dangerous target would invent a safer distribution.
+      return {
+        slayerCoinsPerHour: 0, slayerXpPerHour: 0, combatXpPerHour: 0,
+        hpXpPerHour: 0, prayerXpPerHour: 0, fightsPerHour: [],
+      };
+    }
     const kph = 3600 / fight.secondsPerKill;
     fightsPerHour.push({ monster: m, count: kph, fight, onTask: true });
     count += 1;
-    // rewardSlayerTaskCurrency checks the enemy's style, unlike the player's Magic damage bonus.
-    const baseReward = ((m.maxHitpoints / numberMultiplier) * unlockedCat.currencyPercent) / 10;
-    const taskReward = (flatPerLevel: number) =>
-      Math.floor((baseReward + flatPerLevel * m.combatLevel) * taskMult);
-    const scPerKill =
-      m.attackType === "melee" ? taskReward(passive.flatSlayerTaskCurrencyMelee) :
-      m.attackType === "ranged" ? taskReward(passive.flatSlayerTaskCurrencyRanged) :
-      m.attackType === "magic" ? taskReward(passive.flatSlayerTaskCurrencyMagic) :
-      (taskReward(passive.flatSlayerTaskCurrencyMelee) + taskReward(passive.flatSlayerTaskCurrencyRanged) +
-        taskReward(passive.flatSlayerTaskCurrencyMagic)) / 3;
-    // The game rounds each award separately. Approximate variable rolls by the mean per eligible hit.
-    const { damage, hits, lifestealHealing, lifestealHits } = fight.coinEvents;
-    const healingSc = lifestealHits > 0 && passive.slayerCoinLifestealPct
-      ? lifestealHits * Math.floor((lifestealHealing / lifestealHits) * passive.slayerCoinLifestealPct / 100 * effectMult)
-      : 0;
-    const magicSc = fight.style === "magic" && hits > 0 && passive.slayerCoinMagicTaskDamagePct
-      ? hits * Math.floor((damage / hits) * passive.slayerCoinMagicTaskDamagePct / 100 * effectMult)
-      : 0;
-    const hitSc = hits * Math.floor((passive.slayerCoinPerTaskHitPerResistance ?? 0) * m.damageReductionPct * effectMult);
-    totalScHr += kph * (scPerKill + healingSc + magicSc + hitSc);
+    totalScHr += kph * slayerCoinsPerFight(snapshot, mods, m, fight, unlockedCat.currencyPercent);
     totalSlayerXpHr += kph * fight.xpPerKill.slayer;
     totalCombatXpHr += kph * (fight.xpPerKill.attack + fight.xpPerKill.strength + fight.xpPerKill.defence + fight.xpPerKill.ranged + fight.xpPerKill.magic);
     totalHpXpHr += kph * fight.xpPerKill.hitpoints;
@@ -3592,12 +3901,8 @@ export function estimateSlayerCoinsPerHour(
 
   if (count === 0) {
     return {
-      slayerCoinsPerHour: 50_000 * taskMult,
-      slayerXpPerHour: 60_000,
-      combatXpPerHour: 240_000,
-      hpXpPerHour: 80_000,
-      prayerXpPerHour: 60_000,
-      fightsPerHour: [],
+      slayerCoinsPerHour: 0, slayerXpPerHour: 0, combatXpPerHour: 0,
+      hpXpPerHour: 0, prayerXpPerHour: 0, fightsPerHour: [],
     };
   }
 
@@ -3613,8 +3918,52 @@ export function estimateSlayerCoinsPerHour(
 }
 
 /**
- * Full analytical Combat Completion simulation (residual Lv->99 across all 8 combat skills,
- * crediting XP from drops/dungeons/pets and estimating Food/Rune/Prayer upkeep).
+ * Bound all positive integer damage partitions, even physically unreachable ones.
+ * Only the first attempt and the retry after a miss have conditional times here;
+ * neither is a predicted level arrival. See combat-xp-observations.md.
+ */
+function plantMeleeBoundary(snapshot: CompletionSnapshot, style: string, name: string): string | undefined {
+  const plant = snapshot.monsters["melvorD:Plant"];
+  const skill = snapshot.skills[`melvorD:${name}`];
+  if (!plant || plant.maxHitpoints !== 20 || !skill || skill.level >= BASE_GAME_SKILL_CAP ||
+      !Number.isFinite(skill.xp) || skill.xp < 0 || (snapshot.numberMultiplier ?? NUMBER_MULTIPLIER) !== 10) {
+    return undefined;
+  }
+  const threshold = xpForLevel(skill.level + 1);
+  if (skill.xp > threshold) return undefined;
+  const lower = [skill.xp];
+  const upper = [skill.xp];
+  let firstHitNeeded: number | undefined;
+  for (let damage = 1; damage <= 20; damage += 1) {
+    if (firstHitNeeded === undefined && skill.xp + (damage / 10) * 4 > threshold) firstHitNeeded = damage;
+    let min = Infinity;
+    let max = -Infinity;
+    for (let hit = 1; hit <= damage; hit += 1) {
+      const award = (hit / 10) * 4;
+      min = Math.min(min, lower[damage - hit]! + award);
+      max = Math.max(max, upper[damage - hit]! + award);
+    }
+    lower.push(min);
+    upper.push(max);
+  }
+  const result = lower[20]! > threshold ? "crosses" :
+    upper[20]! <= threshold ? "does not cross" : "may or may not cross";
+  const bound = `If unboosted ${style} alone removes a fresh Plant's 20 HP without healing, ${name} ${result} level ${skill.level + 1} by kill end.`;
+  const { combat } = snapshot;
+  if (firstHitNeeded === undefined || snapshot.gamemodeId !== "melvorD:Standard" ||
+      combat.attackType !== "melee" || combat.attackIntervalMs !== 4000 || combat.monsterRespawnMs !== 3000 ||
+      plant.attackIntervalMs !== 2400 || combat.maxHit < firstHitNeeded || skill.xpModPct ||
+      snapshot.activeSummoningSynergyKey) return bound;
+  for (const id in snapshot.items) if (snapshot.items[id]!.equipped) return bound;
+  const first = (combat.monsterRespawnMs + combat.attackIntervalMs) / 1000;
+  const retry = first + combat.attackIntervalMs / 1000;
+  return `${bound} Unarmed, the first hit needs at least ${firstHitNeeded} damage to cross. ` +
+    `From selection: first attempt at ${first}s, retry at ${retry}s if it misses. Neither is an expected training time.`;
+}
+
+/**
+ * Combat completion diagnostics. Untimed or expected grind XP cannot establish
+ * training transitions; upkeep from independently supplied grinds stays separate.
  */
 export function simulateCombatCompletion(params: {
   snapshot: CompletionSnapshot;
@@ -3623,6 +3972,18 @@ export function simulateCombatCompletion(params: {
 }): CombatCompletionSimulation {
   const { snapshot, mods, grindCredit = emptyCombatGrindCredit() } = params;
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
+  const blockers: string[] = [];
+  // The first award beyond a bracket and its timing are not established by mean rates.
+  if (["Attack", "Strength", "Defence", "Ranged", "Magic", "Hitpoints", "Prayer", "Slayer"].some((name) => {
+    const skill = snapshot.skills[`melvorD:${name}`];
+    return skill !== undefined && skill.level < BASE_GAME_SKILL_CAP;
+  })) {
+    blockers.push("Combat XP bracket crossings and final awards are not verified.");
+    for (const [style, name] of [["Stab", "Attack"], ["Slash", "Strength"], ["Block", "Defence"]] as const) {
+      const boundary = plantMeleeBoundary(snapshot, style, name);
+      if (boundary) blockers.push(boundary);
+    }
+  }
 
   const ownedLoadouts: Record<CombatStyle, VirtualCombatLoadout> = {
     melee: buildVirtualCombatLoadout({ snapshot, style: "melee", mods, progressionMode: "owned" }),
@@ -3635,414 +3996,25 @@ export function simulateCombatCompletion(params: {
     magic: buildVirtualCombatLoadout({ snapshot, style: "magic", mods, progressionMode: "milestone" }),
   };
 
-  const xpMult = (skillId: string): number => {
-    const sk = snapshot.skills[skillId];
-    return Math.max(
-      0.1,
-      1 + ((sk?.xpModPct ?? 0) + mods.globalSkillXpPct + (mods.skillXpBonusPct[skillId] ?? 0)) / 100
-    );
-  };
-
-  const remAfterCredit = (skillId: string, creditXp: number): number => {
-    const s = snapshot.skills[skillId];
-    if (!s) return 0;
-    return Math.max(0, xpRemaining(s.xp, BASE_GAME_SKILL_CAP) - creditXp * xpMult(skillId));
-  };
-
-  let remAtk = remAfterCredit("melvorD:Attack", grindCredit.earnedXp.attack);
-  let remStr = remAfterCredit("melvorD:Strength", grindCredit.earnedXp.strength);
-  let remDef = remAfterCredit("melvorD:Defence", grindCredit.earnedXp.defence);
-  // Redirect any overflow melee grind XP (e.g., from an already-99 substyle) to unmaxed melee skills.
-  const totalMeleeCredit =
-    grindCredit.earnedXp.attack * xpMult("melvorD:Attack") +
-    grindCredit.earnedXp.strength * xpMult("melvorD:Strength") +
-    grindCredit.earnedXp.defence * xpMult("melvorD:Defence");
-  const rawMeleeNeed =
-    xpRemaining(snapshot.skills["melvorD:Attack"]?.xp ?? 0, BASE_GAME_SKILL_CAP) +
-    xpRemaining(snapshot.skills["melvorD:Strength"]?.xp ?? 0, BASE_GAME_SKILL_CAP) +
-    xpRemaining(snapshot.skills["melvorD:Defence"]?.xp ?? 0, BASE_GAME_SKILL_CAP);
-  const usedMeleeCredit = rawMeleeNeed - (remAtk + remStr + remDef);
-  let overflowMelee = Math.max(0, totalMeleeCredit - usedMeleeCredit);
-  if (overflowMelee > 0) {
-    const takeStr = Math.min(remStr, overflowMelee);
-    remStr -= takeStr;
-    overflowMelee -= takeStr;
-    const takeAtk = Math.min(remAtk, overflowMelee);
-    remAtk -= takeAtk;
-    overflowMelee -= takeAtk;
-    const takeDef = Math.min(remDef, overflowMelee);
-    remDef -= takeDef;
+  // Expected grind XP and average rates cannot establish an ordered award or
+  // crossing. Keep the raw distances as diagnostics, not spendable credit.
+  const remainingXpBySkill: Record<string, number> = {};
+  for (const name of ["Attack", "Strength", "Defence", "Ranged", "Magic", "Hitpoints", "Prayer", "Slayer"]) {
+    const id = `melvorD:${name}`;
+    const skill = snapshot.skills[id];
+    if (skill) remainingXpBySkill[id] = xpRemaining(skill.xp, BASE_GAME_SKILL_CAP);
   }
-  const remRng = remAfterCredit("melvorD:Ranged", grindCredit.earnedXp.ranged);
-  const remMag = remAfterCredit("melvorD:Magic", grindCredit.earnedXp.magic);
-  const remHp = remAfterCredit("melvorD:Hitpoints", grindCredit.earnedXp.hitpoints);
-  const remSlayer = remAfterCredit("melvorD:Slayer", grindCredit.earnedXp.slayer);
-  const remPray = remAfterCredit("melvorD:Prayer", grindCredit.earnedXp.prayer);
-
+  const bySkillHours: Record<string, number> = {};
+  const xpSegments: CombatXpSegment[] = [];
   const killsByMonster: Record<string, number> = {};
-
-  const simulateStyleBrackets = (
-    skillId: string,
-    remXp: number,
-    style: CombatStyle,
-    subStyle: MeleeSubStyle = "Strength"
-  ): {
-    hours: number;
-    hpXpEarned: number;
-    prayerXpEarned: number;
-    foodHpUsed: number;
-    prayerPtsUsed: number;
-    runesUsed: number;
-    segments: CombatXpSegment[];
-    fights: CombatCompletionSimulation["trainingFights"];
-  } => {
-    const fights: CombatCompletionSimulation["trainingFights"] = [];
-    if (remXp <= 0) {
-      return { hours: 0, hpXpEarned: 0, prayerXpEarned: 0, foodHpUsed: 0, prayerPtsUsed: 0, runesUsed: 0, segments: [], fights };
-    }
-    const sk = snapshot.skills[skillId];
-    const startXp = Math.max(0, (sk?.xp ?? 0) + (xpRemaining(sk?.xp ?? 0, BASE_GAME_SKILL_CAP) - remXp));
-    const brackets = [1, 40, 65, 80, 90, 99];
-    let cursorXp = startXp;
-    const endXp = xpForLevel(BASE_GAME_SKILL_CAP);
-    let hours = 0;
-    let hpXpEarned = 0;
-    let prayerXpEarned = 0;
-    let foodHpUsed = 0;
-    let prayerPtsUsed = 0;
-    let runesUsed = 0;
-    const segments: CombatXpSegment[] = [];
-    const slayerLvl = snapshot.skills["melvorD:Slayer"]?.level ?? 1;
-
-    for (let i = 0; i < brackets.length - 1; i += 1) {
-      const segEnd = xpForLevel(brackets[i + 1]!);
-      if (cursorXp >= segEnd || cursorXp >= endXp) continue;
-      const segXp = Math.min(segEnd, endXp) - cursorXp;
-      const midLvl = Math.max(sk?.level ?? 1, Math.floor((brackets[i]! + brackets[i + 1]!) / 2));
-      const target = pickTrainingMonster(snapshot, style, midLvl, slayerLvl, mods, false);
-      const lvlOver: Record<string, number> = {
-        "melvorD:Attack": Math.max(snapshot.skills["melvorD:Attack"]?.level ?? 1, midLvl),
-        "melvorD:Strength": Math.max(snapshot.skills["melvorD:Strength"]?.level ?? 1, midLvl),
-        "melvorD:Defence": Math.max(snapshot.skills["melvorD:Defence"]?.level ?? 1, midLvl),
-        "melvorD:Hitpoints": Math.max(snapshot.skills["melvorD:Hitpoints"]?.level ?? 1, midLvl),
-        "melvorD:Ranged": Math.max(snapshot.skills["melvorD:Ranged"]?.level ?? 1, midLvl),
-        "melvorD:Magic": Math.max(snapshot.skills["melvorD:Magic"]?.level ?? 1, midLvl),
-        "melvorD:Prayer": Math.max(snapshot.skills["melvorD:Prayer"]?.level ?? 1, Math.min(99, midLvl)),
-        "melvorD:Slayer": slayerLvl,
-      };
-      const loadout = buildVirtualCombatLoadout({
-        snapshot,
-        style,
-        mods,
-        progressionMode: midLvl >= 75 ? "milestone" : "owned",
-        levelOverrides: lvlOver,
-        meleeSubStyle: subStyle,
-      });
-
-      let styleXpPerHour: number;
-      let hpXpPerHr: number;
-      let prayXpPerHr: number;
-      let foodHr: number;
-      let prayPtsHr: number;
-      let runesHr: number;
-
-      if (target) {
-        const fight = evaluateDetailedMonsterFight({
-          snapshot,
-          monster: target,
-          loadout,
-          mods,
-          maxHpOverride: lvlOver["melvorD:Hitpoints"]! * numberMultiplier,
-          allowManualClears: true,
-        });
-        const killsPerHour = 3600 / fight.secondsPerKill;
-        const baseStyleKill =
-          style === "melee"
-            ? fight.xpPerKill.attack + fight.xpPerKill.strength + fight.xpPerKill.defence
-            : style === "ranged"
-              ? fight.xpPerKill.ranged
-              : fight.xpPerKill.magic;
-        styleXpPerHour = Math.max(20_000, killsPerHour * baseStyleKill * xpMult(skillId));
-        hpXpPerHr = killsPerHour * fight.xpPerKill.hitpoints;
-        prayXpPerHr = killsPerHour * fight.xpPerKill.prayer;
-        foodHr = fight.foodHpPerHour;
-        prayPtsHr = fight.prayerPointsPerHour;
-        runesHr = fight.runesPerHour;
-        fights.push({ monster: target, count: (segXp / styleXpPerHour) * killsPerHour, fight });
-      } else {
-        // Fallback when mock snapshot has no monsters populated: model standard evasion vs player accuracy.
-        const rawAvg = (loadout.minHit + loadout.maxHit) / 2;
-        const approxTargetEvasion = calcStdStat(midLvl, midLvl * 0.6);
-        const hc = computeHitChance(loadout.accuracy, approxTargetEvasion);
-        const dps = (rawAvg * hc * loadout.specialDamageMultiplier) / Math.max(0.4, loadout.attackSpeedMs / 1000);
-        styleXpPerHour = Math.max(25_000, (dps / numberMultiplier) * 4 * 3600 * xpMult(skillId));
-        hpXpPerHr = (styleXpPerHour / 4) * 1.33;
-        prayXpPerHr = (loadout.prayerPointsPerPlayerBase / 3) * (styleXpPerHour / 4);
-        foodHr = 18_000;
-        prayPtsHr = prayXpPerHr * 1.5;
-        runesHr = style === "magic" ? 2400 : 0;
-      }
-
-      const segHours = segXp / styleXpPerHour;
-      hours += segHours;
-      hpXpEarned += segHours * hpXpPerHr;
-      prayerXpEarned += segHours * prayXpPerHr;
-      segments.push({
-        label: skillId,
-        hours: segHours,
-        attackXp: skillId === "melvorD:Attack" ? segXp : 0,
-        strengthXp: skillId === "melvorD:Strength" ? segXp : 0,
-        defenceXp: skillId === "melvorD:Defence" ? segXp : 0,
-        rangedXp: skillId === "melvorD:Ranged" ? segXp : 0,
-        magicXp: skillId === "melvorD:Magic" ? segXp : 0,
-        prayerXp: segHours * prayXpPerHr * xpMult("melvorD:Prayer"),
-        hitpointsXp: segHours * hpXpPerHr * xpMult("melvorD:Hitpoints"),
-        // Filled in once the Slayer brackets resolve: main combat covers 0.75 Slayer-training hours per hour.
-        slayerXp: 0,
-        concurrent: true,
-      });
-      foodHpUsed += segHours * foodHr;
-      prayerPtsUsed += segHours * prayPtsHr;
-      runesUsed += segHours * runesHr;
-      cursorXp = segEnd;
-    }
-
-    return { hours, hpXpEarned, prayerXpEarned, foodHpUsed, prayerPtsUsed, runesUsed, segments, fights };
-  };
-
-  const atkRes = simulateStyleBrackets("melvorD:Attack", remAtk, "melee", "Attack");
-  const strRes = simulateStyleBrackets("melvorD:Strength", remStr, "melee", "Strength");
-  const defRes = simulateStyleBrackets("melvorD:Defence", remDef, "melee", "Defence");
-  const rngRes = simulateStyleBrackets("melvorD:Ranged", remRng, "ranged");
-  const magRes = simulateStyleBrackets("melvorD:Magic", remMag, "magic");
-
-  const mainCombatHours = atkRes.hours + strRes.hours + defRes.hours + rngRes.hours + magRes.hours;
-  const curSlayerLvl = snapshot.skills["melvorD:Slayer"]?.level ?? 1;
-  const slayerRates = estimateSlayerCoinsPerHour(snapshot, mods, Math.max(curSlayerLvl, 85));
-
-  // Bracket Slayer 1->99 across unlocked slayerCategories instead of staying frozen at current Slayer tier.
-  let totalSlayerHoursNeeded = 0;
-  const slayerTiers: { hours: number; fightsPerHour: ScheduledFight[] }[] = [];
-  if (remSlayer > 0) {
-    const cats = [...(snapshot.combatCatalog?.slayerCategories ?? [])]
-      .filter((c) => c.monsterIds.length > 0)
-      .sort((a, b) => a.levelReq - b.levelReq);
-    const slBounds = [...new Set([curSlayerLvl, ...cats.map((c) => Math.min(99, Math.max(1, c.levelReq))), 99])]
-      .filter((l) => l >= curSlayerLvl && l <= 99)
-      .sort((a, b) => a - b);
-    const slStartXp = Math.max(0, (snapshot.skills["melvorD:Slayer"]?.xp ?? 0) + (xpRemaining(snapshot.skills["melvorD:Slayer"]?.xp ?? 0, BASE_GAME_SKILL_CAP) - remSlayer));
-    let slCursor = slStartXp;
-    const endSlXp = xpForLevel(BASE_GAME_SKILL_CAP);
-    for (let i = 0; i < slBounds.length - 1; i += 1) {
-      const segEnd = xpForLevel(slBounds[i + 1]!);
-      if (slCursor >= segEnd || slCursor >= endSlXp) continue;
-      const segXp = Math.min(segEnd, endSlXp) - slCursor;
-      const tierRates = estimateSlayerCoinsPerHour(snapshot, mods, slBounds[i]!);
-      const tierXpHr = Math.max(5_000, tierRates.slayerXpPerHour * xpMult("melvorD:Slayer"));
-      const hours = segXp / tierXpHr;
-      totalSlayerHoursNeeded += hours;
-      slayerTiers.push({ hours, fightsPerHour: tierRates.fightsPerHour });
-      slCursor = segEnd;
-    }
-    if (slBounds.length < 2) {
-      const slXpPerHr = Math.max(5_000, slayerRates.slayerXpPerHour * xpMult("melvorD:Slayer"));
-      totalSlayerHoursNeeded = remSlayer / slXpPerHr;
-      slayerTiers.push({ hours: totalSlayerHoursNeeded, fightsPerHour: slayerRates.fightsPerHour });
-    }
-  }
-  const residualSlayerHours = Math.max(0, totalSlayerHoursNeeded - mainCombatHours * 0.75);
-  // Only the Slayer hours not overlapped by style training add kills of their own.
   const onTaskKillsByMonster: Record<string, number> = {};
   const trainingFights: ScheduledFight[] = [];
-  const scheduleTasks = (fightsPerHour: ScheduledFight[], hours: number): void => {
-    for (const sample of fightsPerHour) {
-      const count = sample.count * hours;
-      if (count <= 0) continue;
-      addKills(onTaskKillsByMonster, sample.monster.id, count);
-      trainingFights.push({ ...sample, count });
-    }
-  };
-  if (residualSlayerHours > 0) {
-    const fraction = residualSlayerHours / totalSlayerHoursNeeded;
-    for (const tier of slayerTiers) scheduleTasks(tier.fightsPerHour, tier.hours * fraction);
-  }
+  const slayerRates = estimateSlayerCoinsPerHour(snapshot, mods, snapshot.skills["melvorD:Slayer"]?.level ?? 1);
 
-  // Hitpoints gains 1.33x per 4x combat style XP concurrently with Attack/Strength/Defence/Ranged/Magic + residual Slayer.
-  const concurrentHpXp =
-    atkRes.hpXpEarned +
-    strRes.hpXpEarned +
-    defRes.hpXpEarned +
-    rngRes.hpXpEarned +
-    magRes.hpXpEarned +
-    residualSlayerHours * slayerRates.hpXpPerHour;
-  const leftoverHpXp = Math.max(0, remHp - concurrentHpXp * xpMult("melvorD:Hitpoints"));
-  // The best HP rate is either one hour of tasks or a style's entire bracket mix.
-  // Keep the matching sample of kills so only the extra HP hours repeat that mix.
-  const styleResults = [atkRes, strRes, defRes, rngRes, magRes];
-  let bestSimHpRate = slayerRates.hpXpPerHour;
-  let hpStyle: typeof atkRes | undefined;
-  for (const style of styleResults) {
-    if (style.hours <= 0) continue;
-    const hpRate = style.hpXpEarned / style.hours;
-    if (hpRate > bestSimHpRate) {
-      bestSimHpRate = hpRate;
-      hpStyle = style;
-    }
-  }
-  const residualHpHours =
-    leftoverHpXp > 0
-      ? leftoverHpXp / Math.max(10_000, (bestSimHpRate > 0 ? bestSimHpRate : 65_000) * xpMult("melvorD:Hitpoints"))
-      : 0;
-  if (residualHpHours > 0 && !hpStyle) {
-    scheduleTasks(slayerRates.fightsPerHour, residualHpHours);
-  }
-  mergeKills(killsByMonster, onTaskKillsByMonster);
-  for (const style of styleResults) {
-    const scale = style === hpStyle ? 1 + residualHpHours / style.hours : 1;
-    for (const entry of style.fights) {
-      entry.count *= scale;
-      addKills(killsByMonster, entry.monster.id, entry.count);
-      trainingFights.push(entry);
-    }
-  }
-
-  // Prayer gains XP concurrently from active combat prayers + residual combat/Altar if combat finishes early.
-  const concurrentPrayerXp =
-    atkRes.prayerXpEarned +
-    strRes.prayerXpEarned +
-    defRes.prayerXpEarned +
-    rngRes.prayerXpEarned +
-    magRes.prayerXpEarned +
-    residualSlayerHours * slayerRates.prayerXpPerHour;
-  const leftoverPrayerXp = Math.max(0, remPray - concurrentPrayerXp * xpMult("melvorD:Prayer"));
-  const prayerRateBonus = Math.max(
-    0.1,
-    1 +
-      ((snapshot.skills["melvorD:Prayer"]?.xpModPct ?? 0) +
-        mods.globalSkillXpPct +
-        (mods.skillXpBonusPct["melvorD:Prayer"] ?? 0)) /
-        100
-  );
-  const bestStylePrayerRate = Math.max(
-    slayerRates.prayerXpPerHour,
-    ...styleResults.map((r) => (r.hours > 0 ? r.prayerXpEarned / r.hours : 0))
-  );
-  const residualPrayerHours =
-    leftoverPrayerXp > 0
-      ? leftoverPrayerXp / (Math.max(15_000, bestStylePrayerRate) * prayerRateBonus)
-      : 0;
-
-  const bySkillHours: Record<string, number> = {
-    "melvorD:Attack": atkRes.hours,
-    "melvorD:Strength": strRes.hours,
-    "melvorD:Defence": defRes.hours,
-    "melvorD:Ranged": rngRes.hours,
-    "melvorD:Magic": magRes.hours,
-    "melvorD:Hitpoints": residualHpHours,
-    "melvorD:Prayer": residualPrayerHours,
-    "melvorD:Slayer": residualSlayerHours,
-  };
-  const remainingXpBySkill: Record<string, number> = {
-    "melvorD:Attack": remAtk,
-    "melvorD:Strength": remStr,
-    "melvorD:Defence": remDef,
-    "melvorD:Ranged": remRng,
-    "melvorD:Magic": remMag,
-    "melvorD:Hitpoints": remHp,
-    "melvorD:Prayer": remPray,
-    "melvorD:Slayer": remSlayer,
-  };
-
-  // Deterministic arrival sequence: Attack -> Strength -> Defence -> Ranged -> Magic -> residual Slayer ->
-  // solo residual Hitpoints/Prayer. Slayer coverage during main combat stays the 0.75 training-hours model.
-  const slayerTrainXpPerHour = remSlayer > 0 && totalSlayerHoursNeeded > 0 ? remSlayer / totalSlayerHoursNeeded : 0;
-  const concurrentSlayerXpPerHour = 0.75 * slayerTrainXpPerHour;
-  const xpSegments: CombatXpSegment[] = [
-    ...atkRes.segments,
-    ...strRes.segments,
-    ...defRes.segments,
-    ...rngRes.segments,
-    ...magRes.segments,
-  ];
-  for (const seg of xpSegments) seg.slayerXp = seg.hours * concurrentSlayerXpPerHour;
-  if (residualSlayerHours > 0) {
-    xpSegments.push({
-      label: "melvorD:Slayer",
-      hours: residualSlayerHours,
-      attackXp: 0,
-      strengthXp: 0,
-      defenceXp: 0,
-      rangedXp: 0,
-      magicXp: 0,
-      prayerXp: residualSlayerHours * slayerRates.prayerXpPerHour * xpMult("melvorD:Prayer"),
-      hitpointsXp: residualSlayerHours * slayerRates.hpXpPerHour * xpMult("melvorD:Hitpoints"),
-      slayerXp: Math.max(0, remSlayer - mainCombatHours * concurrentSlayerXpPerHour),
-      concurrent: true,
-    });
-  }
-  if (residualHpHours > 0) {
-    xpSegments.push({
-      label: "melvorD:Hitpoints",
-      hours: residualHpHours,
-      attackXp: 0,
-      strengthXp: 0,
-      defenceXp: 0,
-      rangedXp: 0,
-      magicXp: 0,
-      prayerXp: 0,
-      hitpointsXp: leftoverHpXp,
-      slayerXp: 0,
-      concurrent: false,
-    });
-  }
-  if (residualPrayerHours > 0) {
-    xpSegments.push({
-      label: "melvorD:Prayer",
-      hours: residualPrayerHours,
-      attackXp: 0,
-      strengthXp: 0,
-      defenceXp: 0,
-      rangedXp: 0,
-      magicXp: 0,
-      prayerXp: leftoverPrayerXp,
-      hitpointsXp: 0,
-      slayerXp: 0,
-      concurrent: false,
-    });
-  }
-
-  // Include consumables from residual Slayer/HP/Prayer training too.
-  const avgFoodHr = mainCombatHours > 0
-    ? (atkRes.foodHpUsed + strRes.foodHpUsed + defRes.foodHpUsed + rngRes.foodHpUsed + magRes.foodHpUsed) / mainCombatHours
-    : 15_000;
-  const avgPrayHr = mainCombatHours > 0
-    ? (atkRes.prayerPtsUsed + strRes.prayerPtsUsed + defRes.prayerPtsUsed + rngRes.prayerPtsUsed + magRes.prayerPtsUsed) / mainCombatHours
-    : 3_000;
-  const residualCombatHrs = residualSlayerHours + residualHpHours + residualPrayerHours;
-
-  const grossFoodHp =
-    grindCredit.foodHpUsed +
-    atkRes.foodHpUsed +
-    strRes.foodHpUsed +
-    defRes.foodHpUsed +
-    rngRes.foodHpUsed +
-    magRes.foodHpUsed +
-    residualCombatHrs * avgFoodHr;
-  const grossPrayerPts =
-    grindCredit.prayerPointsUsed +
-    atkRes.prayerPtsUsed +
-    strRes.prayerPtsUsed +
-    defRes.prayerPtsUsed +
-    rngRes.prayerPtsUsed +
-    magRes.prayerPtsUsed +
-    residualCombatHrs * avgPrayHr;
-  const grossRunes =
-    grindCredit.runesUsed +
-    atkRes.runesUsed +
-    strRes.runesUsed +
-    defRes.runesUsed +
-    rngRes.runesUsed +
-    magRes.runesUsed;
+  // These are separately supplied grind diagnostics, not invented training use.
+  const grossFoodHp = grindCredit.foodHpUsed;
+  const grossPrayerPts = grindCredit.prayerPointsUsed;
+  const grossRunes = grindCredit.runesUsed;
 
   // Deduct existing banked food HP, banked runes, and current player prayer points from combat upkeep.
   const cook = snapshot.skills["melvorD:Cooking"];
@@ -4106,12 +4078,11 @@ export function simulateCombatCompletion(params: {
             : Math.max(0.25, (fAct.baseIntervalMs * Math.max(0.25, 1 + (fish.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100)) / 1000);
         rawFishSec = (fSec * rawInp.quantity * (1 - cookPres)) / Math.max(1, (fAct.productQty || 1) * fishDbl);
       }
-      const successFrac = cookingSuccessRatio(
-        act.successChancePct,
-        mods.successfulCookChancePct ?? 0,
-        snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig"
-      );
-      const perfFrac = Math.max(0, Math.min(1, ((act.perfectChancePct ?? 0) + (mods.perfectCookChancePct ?? 0)) / 100));
+      const successFrac = cookingActionSuccessRatio(act, (mods.successfulCookChancePct ?? 0) -
+        (snapshot.activeCookingGloveCharges ? COOKING_GLOVE_BONUS_PCT : 0),
+        snapshot.activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig");
+      if (successFrac === undefined) continue;
+      const perfFrac = perfectCookRatio(act, mods.perfectCookChancePct);
       const effHeal = act.healsFor * numberMultiplier * (1 + 0.1 * perfFrac);
       const hpPerHr =
         (effHeal * Math.max(1, act.productQty) * successFrac * cookDbl * passiveCookYieldMult * foodSaveMult * 3600) /
@@ -4176,11 +4147,16 @@ export function simulateCombatCompletion(params: {
   const skelFishAct = fish?.masteryActions.find((a) => a.id === "melvorD:Raw_Skeleton_Fish" || a.productId === "melvorD:Raw_Skeleton_Fish");
   let skelFishPrayPerHr = 0;
   if (skelFishAct && fish && fish.level >= skelFishAct.levelReq && snapshot.fishingSecretAreaUnlocked) {
-    const skelSec =
-      skelFishAct.currentIntervalMs !== undefined
-        ? Math.max(0.25, (skelFishAct.currentIntervalMs * (1 + (mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100)) / 1000)
-        : Math.max(0.25, (skelFishAct.baseIntervalMs * Math.max(0.25, 1 + (fish.intervalModPct + mods.globalIntervalPct + (mods.skillIntervalBonusPct["melvorD:Fishing"] ?? 0)) / 100)) / 1000);
-    skelFishPrayPerHr = (3 * Math.max(1, skelFishAct.productQty) * fishDbl * 3600) / skelSec;
+    const area = fishingAreaForAction(snapshot, skelFishAct);
+    const chances = area && fishingAreaAccessible(snapshot, area)
+      ? fishingActionChances(snapshot, fish, skelFishAct, area,
+          snapshot.globalModifiers.fishingSpecialShiftPct + mods.fishingSpecialBonusPct)
+      : undefined;
+    if (chances) {
+      const skelSec = effectiveActionIntervalMs(fish, skelFishAct, mods,
+        snapshot.globalModifiers.halveSkillInterval, { globalMods: snapshot.globalModifiers }) / 1000;
+      skelFishPrayPerHr = 3 * actionOutputQuantity(fish, skelFishAct, mods) * chances.fish * 3600 / skelSec;
+    }
   }
   // Alt Magic Blessed Offering (Magic 56+): 4 Holy Dust (24 prayer pts) per 2s cast, minus rune craft time (~32k pts/hr).
   const magLvl = snapshot.skills["melvorD:Magic"]?.level ?? 1;
@@ -4188,9 +4164,12 @@ export function simulateCombatCompletion(params: {
   const prayPtsPerPrepHour = Math.max(10_000, slayerResupplyPrayPerHr, skelFishPrayPerHr, blessedOfferingPrayPerHr);
   const prayPrepHours = totalPrayerPts / prayPtsPerPrepHour;
 
+  if (grossFoodHp > 0 || grossRunes > 0 || grossPrayerPts > 0) {
+    blockers.push("Combat food, rune and prayer resupply rates are not individually verified.");
+  }
   return {
-    combatSkillsHours:
-      mainCombatHours + residualHpHours + residualPrayerHours + residualSlayerHours,
+    blockers,
+    combatSkillsHours: 0,
     bySkillHours,
     xpSegments,
     remainingXpBySkill,
@@ -4204,16 +4183,10 @@ export function simulateCombatCompletion(params: {
   };
 }
 
-/** Reads the XP a combat skill earns in an ordered segment; absent for ids that are not combat skills. */
-const COMBAT_SEGMENT_XP_READERS: Record<string, (seg: CombatXpSegment) => number> = {
-  "melvorD:Attack": (seg) => seg.attackXp,
-  "melvorD:Strength": (seg) => seg.strengthXp,
-  "melvorD:Defence": (seg) => seg.defenceXp,
-  "melvorD:Ranged": (seg) => seg.rangedXp,
-  "melvorD:Magic": (seg) => seg.magicXp,
-  "melvorD:Hitpoints": (seg) => seg.hitpointsXp,
-  "melvorD:Prayer": (seg) => seg.prayerXp,
-  "melvorD:Slayer": (seg) => seg.slayerXp,
+const COMBAT_SKILL_IDS: Record<string, true> = {
+  "melvorD:Attack": true, "melvorD:Strength": true, "melvorD:Defence": true,
+  "melvorD:Ranged": true, "melvorD:Magic": true, "melvorD:Hitpoints": true,
+  "melvorD:Prayer": true, "melvorD:Slayer": true,
 };
 
 export interface CombatSkillArrival {
@@ -4223,49 +4196,17 @@ export interface CombatSkillArrival {
   duringCombat: boolean;
 }
 
-/**
- * Combat-gated arrival time for any combat skill: walk the ordered combat sequence accumulating that skill's XP
- * until the target level is crossed. XP the simulation credits from the remaining monster/pet grinds is not
- * available at time zero: it accrues over `creditedGrindHours`, so arrival for XP that only those grinds cover is
- * the concurrent hours plus the share of the credited grind hours that produces it. Anything neither source covers
- * falls back to every concurrent hour, every credited grind hour, and the residual solo hours. Skill ids that are
- * not combat skills have no arrival stream.
- */
+/** Return zero for an attained combat level; future hit and grind timing remains unavailable. */
 export function combatSkillArrival(
   sim: CombatCompletionSimulation,
   snapshot: CompletionSnapshot,
   skillId: string,
   targetLevel: number = BASE_GAME_SKILL_CAP,
   creditedGrindHours: number = 0
-): CombatSkillArrival {
+): CombatSkillArrival | undefined {
   const sk = snapshot.skills[skillId];
-  const segmentXp = Object.hasOwn(COMBAT_SEGMENT_XP_READERS, skillId)
-    ? COMBAT_SEGMENT_XP_READERS[skillId]
-    : undefined;
-  if (!sk || !segmentXp) return { hours: 0, duringCombat: false };
-  const need = Math.max(0, xpRemaining(sk.xp, targetLevel));
-  if (need <= 0) return { hours: 0, duringCombat: true };
-
-  const remAtCap = sim.remainingXpBySkill[skillId] ?? need;
-  const creditedXp = Math.max(0, xpRemaining(sk.xp, BASE_GAME_SKILL_CAP) - remAtCap);
-
-  let accXp = 0;
-  let accHours = 0;
-  for (const seg of sim.xpSegments) {
-    const xp = segmentXp(seg);
-    if (xp > 0 && accXp + xp >= need) {
-      const frac = Math.min(1, Math.max(0, (need - accXp) / xp));
-      return { hours: accHours + seg.hours * frac, duringCombat: seg.concurrent };
-    }
-    accXp += xp;
-    accHours += seg.hours;
-  }
-
-  const stillNeeded = Math.max(0, need - accXp);
-  if (creditedXp >= stillNeeded) {
-    const share = creditedXp > 0 ? stillNeeded / creditedXp : 1;
-    return { hours: accHours + creditedGrindHours * share, duringCombat: true };
-  }
-  // Nothing else covers the shortfall: every concurrent hour, every credited grind hour, then solo training.
-  return { hours: accHours + creditedGrindHours, duringCombat: false };
+  if (!sk || !Object.hasOwn(COMBAT_SKILL_IDS, skillId)) return undefined;
+  if (sk.level >= targetLevel) return { hours: 0, duringCombat: true };
+  // Segment totals and expected grind credit do not locate an actual hit.
+  return undefined;
 }

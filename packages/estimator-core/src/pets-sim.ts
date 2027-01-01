@@ -1,3 +1,4 @@
+import { actionableInstructions, RecommendationRounds } from "./search-budget.ts";
 import {
   addClearFights,
   addDungeonClearKills,
@@ -20,27 +21,23 @@ import {
   type Quantities,
 } from "./current-method-model.ts";
 import type { CurrentMethods } from "./current-methods.ts";
+import type { CollectionRandomCredits } from "./items-sim.ts";
 import { currentSummoningMethods } from "./current-skill-methods.ts";
 import { withCurrentSkillingPotionUpkeep } from "./current-skilling-upkeep.ts";
-import { bestFarmingMasteryXpPerWallHour } from "./farming-township-sim.ts";
-import { effectiveActionIntervalMs, emptySimModifiers } from "./mastery-sim.ts";
+import { emptySimModifiers } from "./mastery-sim.ts";
 import type { SimModifiers } from "./mastery-sim.ts";
 import {
   BASE_PRESERVATION_CAP_PCT,
   STRONGHOLD_SUPERIOR_AFFLICTION_CHANCE,
   SUMMONING_MARK_LEVELS,
-  TOWNSHIP_PASSIVE_TICK_SECONDS,
   computeSkillPetExpectation,
-  geometricRollQuantiles,
   markDiscoveryChancePct,
   markEquippedModifier,
-  masteryFormulaCounts,
-  masteryXpPerAction,
   sumRngHours,
   xpForLevel,
 } from "./rates.ts";
 import type {
-  CompletionSnapshot, EstimatorConfig, PetFarmAdvice, PetFarmPick, PetSnapshot, RngRangeHours, SkillSnapshot,
+  CompletionSnapshot, EstimatorConfig, PetFarmAdvice, PetFarmPick, PetSnapshot, ExpectedHours, SummoningMarkDetail,
 } from "./types.ts";
 
 const FARMING_ID = "melvorD:Farming";
@@ -50,6 +47,45 @@ const SLAYER_COINS_ID = "melvorD:SlayerCoins";
 const DEFAULT_TOWNSHIP_PET_CHANCE = 1 / 120;
 const SAKI_MASTERY_XP = xpForLevel(120);
 
+// See .agents/references/township-economy.md: these are the six Base Game
+// Malcs Cats pets, not arbitrary Township building requirements.
+const TOWNSHIP_CAT_PETS: Record<string, { level: number; buildings: number }> = {
+  "melvorF:Marcy": { level: 35, buildings: 1 },
+  "melvorF:Roger": { level: 35, buildings: 2 },
+  "melvorF:Ace": { level: 40, buildings: 4 },
+  "melvorF:Layla": { level: 60, buildings: 6 },
+  "melvorF:MisterFuzzbutt": { level: 80, buildings: 8 },
+  "melvorF:OctaviusLepidus": { level: 95, buildings: 10 },
+};
+
+/** Prove present eligibility and price; the caller must still fund and execute the purchase. */
+export function townshipPetPurchase(snapshot: CompletionSnapshot, pet: PetSnapshot):
+  { name: string; gpCost: number } | undefined {
+  if (pet.unlocked || pet.sourceKind !== "townshipShop") return undefined;
+  const rule = TOWNSHIP_CAT_PETS[pet.id];
+  const entries = (snapshot.shopCatalog ?? []).filter((entry) => entry.containsPetId === pet.id);
+  if (!rule || entries.length !== 1) return undefined;
+  const shop = entries[0]!;
+  const skill = snapshot.skills[TOWNSHIP_ID];
+  const cats = snapshot.townshipMalcsCats;
+  if (shop.id !== pet.id || shop.gpCost !== 1_000_000 || shop.scCost !== 0 ||
+    shop.itemCosts.length !== 0 || shop.containsItemIds.length !== 0 ||
+    shop.requiresSkillId !== TOWNSHIP_ID || shop.requiresSkillLevel !== rule.level ||
+    shop.requiresTownshipBuildings !== rule.buildings ||
+    pet.requiresTownshipBuildings !== rule.buildings ||
+    !skill?.unlocked || !Number.isSafeInteger(skill.level) || skill.level < rule.level ||
+    !Number.isSafeInteger(cats) || cats! < rule.buildings ||
+    (shop.requiresTownshipTasks !== undefined &&
+      (!Number.isSafeInteger(shop.requiresTownshipTasks) || shop.requiresTownshipTasks < 0 ||
+        !Number.isSafeInteger(snapshot.townshipTasksCompleted) ||
+        snapshot.townshipTasksCompleted < shop.requiresTownshipTasks)) ||
+    shop.requiresDungeonId !== undefined || shop.requiresDungeonCount !== undefined ||
+    shop.requiresSlayerTasks !== undefined ||
+    snapshot.shopPurchasedIds.includes(shop.id) || (shop.timesBought ?? 0) !== 0 ||
+    (shop.buyLimit !== undefined && (!Number.isSafeInteger(shop.buyLimit) || shop.buyLimit < 1))) return undefined;
+  return { name: shop.name, gpCost: shop.gpCost };
+}
+
 function markLevelFourCount(snapshot: CompletionSnapshot): number {
   return snapshot.skillCatalog?.summoningMarkLevels?.[3] ?? SUMMONING_MARK_LEVELS[3];
 }
@@ -58,8 +94,15 @@ function markChance(skillIsCombat: boolean, equipped: boolean, intervalMs: numbe
   return markDiscoveryChancePct(markEquippedModifier(skillIsCombat, equipped), intervalMs, tier) / 100;
 }
 
-function townshipPetHours(chance: number): number {
-  return TOWNSHIP_PASSIVE_TICK_SECONDS / 3600 / chance;
+/** B's first roll uses the saved timer; subsequent rolls are hourly. */
+export function townshipPetHours(snapshot: CompletionSnapshot): number | undefined {
+  const clock = snapshot.townshipSavedClock;
+  const chance = snapshot.townshipPetChancePerTick ?? DEFAULT_TOWNSHIP_PET_CHANCE;
+  if (!snapshot.isSupportedMode || !snapshot.skills[TOWNSHIP_ID]?.unlocked ||
+      !clock?.active || !clock.created || clock.maxTicks !== 72_000 ||
+      !Number.isSafeInteger(clock.ticksLeft) || clock.ticksLeft < 1 || clock.ticksLeft > clock.maxTicks ||
+      chance !== DEFAULT_TOWNSHIP_PET_CHANCE) return undefined;
+  return clock.ticksLeft / 72_000 + 119;
 }
 
 export interface PetRow {
@@ -67,15 +110,13 @@ export interface PetRow {
   petName: string;
   sourceKind: string;
   expectedHours: number;
-  p50Hours: number;
-  p90Hours: number;
-  /** Wall-clock hours for pets whose requirement is concurrent/passive (farming, township). */
+  /** Wall-clock hours for concurrent pet requirements. */
   wallHours?: number;
 }
 
 const COMBAT_PETS_CACHE = new WeakMap<
   CompletionSnapshot,
-  Map<string, { rng: RngRangeHours; credit: CombatGrindCredit; rows: PetRow[]; dungeonPetClears: Record<string, number> }>
+  Map<string, { rng: ExpectedHours; credit: CombatGrindCredit; rows: PetRow[]; dungeonPetClears: Record<string, number>; blockers: string[] }>
 >();
 
 export function addCredit(
@@ -363,194 +404,6 @@ export function evaluateStrongholdClear(params: {
   return res;
 }
 
-function representativeSkillIntervalMs(
-  snapshot: CompletionSnapshot,
-  skill: SkillSnapshot | undefined,
-  mods: SimModifiers
-): number {
-  if (!skill || skill.masteryActions.length === 0) return 2400;
-  const act = skill.masteryActions[Math.floor(skill.masteryActions.length / 2)] ?? skill.masteryActions[0]!;
-  return effectiveActionIntervalMs(
-    skill,
-    act,
-    mods,
-    snapshot.globalModifiers.halveSkillInterval,
-    { level: Math.max(skill.level, 80), globalMods: snapshot.globalModifiers }
-  );
-}
-
-function estimateMarkPetHours(
-  snapshot: CompletionSnapshot,
-  mods: SimModifiers,
-  skillTotalHoursBySkill: Record<string, number>
-): RngRangeHours {
-  const details = snapshot.summoningMarks;
-  if (!details || details.length === 0) {
-    const missingMarks = Object.values(snapshot.summoningMarkCounts).filter(
-      (c) => c < markLevelFourCount(snapshot)
-    ).length;
-    if (missingMarks === 0) return { expectedHours: 0, p50Hours: 0, p90Hours: 0 };
-    const expHours = missingMarks * 1.4;
-    return { expectedHours: expHours, p50Hours: expHours * 0.85, p90Hours: expHours * 1.6 };
-  }
-
-  const markTarget = markLevelFourCount(snapshot);
-  const respawnMs = Math.max(250, snapshot.combat.monsterRespawnMs || 3000);
-  const combatAttackMs = Math.max(1000, snapshot.combat.attackIntervalMs + mods.flatAttackIntervalMs);
-  // Average ~4 attacks per monster kill before respawn downtime (~3s) reduces combat mark rolls/hr.
-  const combatActiveDuty = (combatAttackMs * 4) / (combatAttackMs * 4 + respawnMs);
-
-  // Enforce Melvor's 2-slot combat Summoning tablet budget across all combat marks.
-  const totalCombatHours = Object.entries(skillTotalHoursBySkill)
-    .filter(([sid]) => snapshot.skills[sid]?.isCombat)
-    .reduce((sum, [, h]) => sum + h, 0);
-  let remainingCombatTabletHours = totalCombatHours * 2;
-
-  const parts: RngRangeHours[] = [];
-  for (const m of details) {
-    const missing = Math.max(0, markTarget - m.count);
-    if (missing === 0) continue;
-
-    let bestPassiveCoverageRatio = 0;
-    let fastestActiveHoursPerMark = Number.POSITIVE_INFINITY;
-    let anyAssocCombat = false;
-    let bestCombatHoursUsed = 0;
-
-    for (const sid of m.skillIds) {
-      const sk = snapshot.skills[sid];
-      const remHrs = skillTotalHoursBySkill[sid] ?? 0;
-      const isCombat = Boolean(sk?.isCombat);
-      if (isCombat) anyAssocCombat = true;
-      const intMs = isCombat
-        ? combatAttackMs
-        : representativeSkillIntervalMs(snapshot, sk, mods);
-      const duty = isCombat ? combatActiveDuty : 1;
-      // Mark discovery chance per action (tablet equipped vs. not).
-      const probArmed = markChance(isCombat, true, intMs, m.tier);
-      const probUnarmed = markChance(isCombat, false, intMs, m.tier);
-      const actsPerHr = (3_600_000 / Math.max(250, intMs)) * duty;
-      const marksPerHrArmed = actsPerHr * probArmed;
-      const marksPerHrUnarmed = actsPerHr * probUnarmed;
-
-      if (marksPerHrArmed > 0) {
-        fastestActiveHoursPerMark = Math.min(fastestActiveHoursPerMark, 1 / marksPerHrArmed);
-      }
-      // After Mark 1 drops and 1 tablet batch is crafted, the player equips the tablet for the rest of the skill queue.
-      const effectiveRemHrs = isCombat ? Math.min(remHrs, remainingCombatTabletHours) : remHrs;
-      const armedShare = m.tabletDiscovered ? 0.75 : 0.6;
-      const blendedMarksPerHr = marksPerHrArmed * armedShare + marksPerHrUnarmed * (1 - armedShare);
-      const passiveExpectedMarks = effectiveRemHrs * blendedMarksPerHr;
-      const cov = passiveExpectedMarks / missing;
-      if (cov > bestPassiveCoverageRatio) {
-        bestPassiveCoverageRatio = cov;
-        if (isCombat) {
-          bestCombatHoursUsed = Math.min(effectiveRemHrs, missing / Math.max(1e-6, blendedMarksPerHr));
-        }
-      }
-    }
-    if (anyAssocCombat && bestCombatHoursUsed > 0) {
-      remainingCombatTabletHours = Math.max(0, remainingCombatTabletHours - bestCombatHoursUsed);
-    }
-
-    const residualMissing = Math.max(0, missing * Math.max(0, 1 - bestPassiveCoverageRatio * 0.95));
-    // Must craft at least 1 tablet batch after Mark 1 before Marks 2..31 can drop (~0.04h).
-    const firstCraftHours = !m.tabletDiscovered && m.count === 0 ? 0.04 : 0;
-    if (residualMissing <= 0.05 && firstCraftHours === 0) continue;
-
-    const hrPerMark = Number.isFinite(fastestActiveHoursPerMark) ? fastestActiveHoursPerMark : 1.4;
-    const expH = residualMissing * hrPerMark + firstCraftHours;
-    // Wilson-Hilferty Erlang/Gamma quantile approximation for k = residualMissing independent geometric marks.
-    const k = Math.max(1, residualMissing);
-    const inv9k = 1 / (9 * k);
-    const p50Factor = Math.pow(Math.max(0.1, 1 - inv9k), 3);
-    const p90Factor = Math.pow(1 - inv9k + 1.28155 * Math.sqrt(inv9k), 3);
-    parts.push({
-      expectedHours: expH,
-      p50Hours: residualMissing * hrPerMark * p50Factor + firstCraftHours,
-      p90Hours: residualMissing * hrPerMark * p90Factor + firstCraftHours,
-    });
-  }
-
-  return sumRngHours(parts);
-}
-
-function estimateSakiPetHours(
-  snapshot: CompletionSnapshot,
-  mods: SimModifiers,
-  estimatedRemainingActiveHours: number
-): { active: RngRangeHours; wallHours: number } {
-  let maxMasteryXp = 0;
-
-  for (const sk of Object.values(snapshot.skills)) {
-    if (!sk.hasMastery) continue;
-    for (const act of sk.masteryActions) {
-      if (act.masteryXp > maxMasteryXp) maxMasteryXp = act.masteryXp;
-    }
-  }
-
-  // Saki unlocks at Mastery 120; `xpForLevel(120)` is exactly 104,273,167 XP.
-  const sakiTargetMasteryXp = SAKI_MASTERY_XP;
-  if (maxMasteryXp >= sakiTargetMasteryXp) {
-    return { active: { expectedHours: 0, p50Hours: 0, p90Hours: 0 }, wallHours: 0 };
-  }
-
-  // Concurrent Farming Tree push (best live tree/crop in parallel plots) often finishes Lv 120 Mastery passively.
-  const farm = snapshot.skills["melvorD:Farming"];
-  const bestFarm = bestFarmingMasteryXpPerWallHour(snapshot, mods);
-  const remFromFarming = Math.max(0, sakiTargetMasteryXp - bestFarm.currentXp);
-  const treeWallHours = farm && (farm.level >= 75 || estimatedRemainingActiveHours > 120)
-    ? remFromFarming / Math.max(1, bestFarm.mxpPerWallHour)
-    : Infinity;
-
-  if (estimatedRemainingActiveHours > 1 && treeWallHours <= estimatedRemainingActiveHours * 0.9) {
-    return {
-      active: { expectedHours: 0.15, p50Hours: 0.15, p90Hours: 0.25 },
-      wallHours: treeWallHours,
-    };
-  }
-
-  // Evaluate each individual action's own remaining XP divided by its own MXP/hr (never mix XP from skill A with rate of skill B).
-  let bestActiveHours = Number.POSITIVE_INFINITY;
-  for (const sk of Object.values(snapshot.skills)) {
-    if (!sk.hasMastery || sk.isCombat || sk.id === "melvorD:Farming") continue;
-    for (const act of sk.masteryActions) {
-      const intMs = effectiveActionIntervalMs(
-        sk,
-        act,
-        mods,
-        snapshot.globalModifiers.halveSkillInterval,
-        { level: 99, globalMods: snapshot.globalModifiers }
-      );
-      // Shared game-faithful formula inputs (rates.masteryFormulaCounts).
-      const counts = masteryFormulaCounts(sk);
-      const mxp = masteryXpPerAction({
-        unlockedActions: counts.unlockedActions,
-        totalCurrentMasteryLevels: counts.totalCurrentLevels,
-        trueMaxMasteryLevels: counts.trueTotalActions * 99,
-        trueTotalActions: counts.trueTotalActions,
-        actionMasteryLevel: 99,
-        modifiedIntervalMs: intMs,
-        masteryXpModPct: sk.masteryXpModPct + mods.globalMasteryXpPct + (mods.skillMasteryBonusPct[sk.id] ?? 0),
-        skillLevel: Math.max(sk.level, 99),
-        halveMasteryXp: snapshot.globalModifiers.halveMasteryXp,
-      });
-      const rate = (mxp.actionMasteryXp * 3_600_000) / Math.max(250, intMs);
-      if (rate > 0) {
-        const hrs = Math.max(0, sakiTargetMasteryXp - act.masteryXp) / rate;
-        if (hrs < bestActiveHours) bestActiveHours = hrs;
-      }
-    }
-  }
-
-  const activeHours = Number.isFinite(bestActiveHours)
-    ? bestActiveHours
-    : (sakiTargetMasteryXp - maxMasteryXp) / 500_000;
-  return {
-    active: { expectedHours: activeHours, p50Hours: activeHours, p90Hours: activeHours },
-    wallHours: 0,
-  };
-}
-
 function serializeCreditRecord(rec?: Record<string, number>): string {
   if (!rec) return "";
   const entries = Object.entries(rec).filter(([, v]) => v > 0);
@@ -573,7 +426,8 @@ export function simulateCombatPets(params: {
   strongholdClearsCredited?: Record<string, number>;
   strongholdPrerequisiteClearsCredited?: Record<string, number>;
   monsterKillsCredited?: Record<string, number>;
-}): RngRangeHours & { rows: PetRow[]; dungeonPetClears: Record<string, number> } {
+  randomCredits?: CollectionRandomCredits;
+}): ExpectedHours & { rows: PetRow[]; dungeonPetClears: Record<string, number>; blockers: string[] } {
   const {
     snapshot,
     mods,
@@ -591,7 +445,10 @@ export function simulateCombatPets(params: {
     combatCache = new Map();
     COMBAT_PETS_CACHE.set(snapshot, combatCache);
   }
-  const combatKey = `${allowManualBossClears ? 1 : 0}|${combatModsCacheKey(mods)}|d:${serializeCreditRecord(dungeonClearsCredited)}|s:${serializeCreditRecord(slayerAreaKillsCredited)}|h:${serializeCreditRecord(strongholdClearsCredited)}|p:${serializeCreditRecord(strongholdPrerequisiteClearsCredited)}|m:${serializeCreditRecord(monsterKillsCredited)}`;
+  const random = params.randomCredits;
+  const randomKey = random ? [random.dungeons, random.monsters, random.strongholds, random.slayerAreas]
+    .map((ids) => [...ids].sort().join(",")).join("|") : "";
+  const combatKey = `${allowManualBossClears ? 1 : 0}|${combatModsCacheKey(mods)}|d:${serializeCreditRecord(dungeonClearsCredited)}|s:${serializeCreditRecord(slayerAreaKillsCredited)}|h:${serializeCreditRecord(strongholdClearsCredited)}|p:${serializeCreditRecord(strongholdPrerequisiteClearsCredited)}|m:${serializeCreditRecord(monsterKillsCredited)}|r:${randomKey}`;
   const cachedCombat = combatCache.get(combatKey);
   if (cachedCombat) {
     if (grindCredit) {
@@ -606,21 +463,41 @@ export function simulateCombatPets(params: {
       cachedCombat.credit.prayerPointsUsed,
       cachedCombat.credit.runesUsed
     );
-    return { ...cachedCombat.rng, rows: cachedCombat.rows, dungeonPetClears: cachedCombat.dungeonPetClears };
+    return { ...cachedCombat.rng, rows: cachedCombat.rows, dungeonPetClears: cachedCombat.dungeonPetClears, blockers: cachedCombat.blockers };
   }
 
-  const combatParts: RngRangeHours[] = [];
+  const combatParts: ExpectedHours[] = [];
   const rows: PetRow[] = [];
+  const blockers: string[] = [];
   const localCombatCredit = emptyCombatGrindCredit();
   const dungeonPetClears: Record<string, number> = {};
 
   for (const pet of Object.values(snapshot.pets)) {
     if (pet.unlocked) continue;
+    if (!["stronghold", "dungeon", "slayerArea", "monster"].includes(pet.sourceKind)) continue;
+    const id = pet.sourceId;
+    if (!id || !Number.isFinite(pet.weight) || !(pet.weight! >= 1)) {
+      blockers.push(`Pet ${pet.id}: source or roll weight is missing.`);
+      continue;
+    }
+    if (pet.id === "melvorD:GoldenGolbin") {
+      blockers.push(`Pet ${pet.id}: Raid kill progress and the post-Raid Village trigger are not captured.`);
+      continue;
+    }
+    const credited = pet.sourceKind === "dungeon" ? dungeonClearsCredited?.[id] ?? 0 :
+      pet.sourceKind === "stronghold" ? strongholdClearsCredited?.[id] ?? 0 :
+      pet.sourceKind === "slayerArea" ? slayerAreaKillsCredited?.[id] ?? 0 : monsterKillsCredited?.[id] ?? 0;
+    const randomSource = pet.sourceKind === "dungeon" ? random?.dungeons.has(id) :
+      pet.sourceKind === "stronghold" ? random?.strongholds.has(id) :
+      pet.sourceKind === "slayerArea" ? random?.slayerAreas.has(id) : random?.monsters.has(id);
+    if (credited > 0 && (randomSource || !Number.isSafeInteger(credited))) {
+      blockers.push(`Pet ${pet.id}: joint distribution of prior ${id} encounters and pet rolls is unresolved.`);
+      continue;
+    }
 
     if (pet.sourceKind === "stronghold") {
       const shId = pet.sourceId;
       const weight = Math.max(1, pet.weight ?? 250);
-      const q = geometricRollQuantiles(1 / weight);
       const clear = shId
         ? evaluateStrongholdClear({ snapshot, strongholdId: shId, mods, allowManualClears: allowManualBossClears })
         : {
@@ -631,9 +508,22 @@ export function simulateCombatPets(params: {
             prayerPointsPerClear: 0,
             runesPerClear: 0,
           };
-      const hoursPerClear = clear.seconds / 3600;
       const sh = pet.sourceId ? snapshot.strongholds?.[pet.sourceId] : undefined;
+      if (!sh?.monsterIds.length || sh.monsterIds.some((mid) => !snapshot.monsters[mid]) ||
+        clear.fights.some((f) => !f.fight.isIdleSafe || !f.fight.isViable)) {
+        blockers.push(`Pet ${pet.id}: repeated stronghold farming is not proven idle-safe.`);
+        continue;
+      }
+      const hoursPerClear = clear.seconds / 3600;
       const reqTiers = sh?.tierRequiredItems;
+      if (!reqTiers || [reqTiers.standard, reqTiers.augmented, reqTiers.superior]
+        .some((ids) => ids.some((itemId) => {
+          const item = snapshot.items[itemId];
+          return !item || !(item.bankQty > 0 || item.equipped || item.inactiveSetOnly);
+        }))) {
+        blockers.push(`Pet ${pet.id}: stronghold prerequisite reward events are unresolved.`);
+        continue;
+      }
       let prereqClears = reqTiers
         ? [reqTiers.standard, reqTiers.augmented, reqTiers.superior]
             .filter((ids) => ids.some((id) => !snapshot.items[id]?.discovered)).length
@@ -641,14 +531,12 @@ export function simulateCombatPets(params: {
       prereqClears = Math.max(0, prereqClears - (shId ? strongholdPrerequisiteClearsCredited?.[shId] ?? 0 : 0));
       const credited = shId ? strongholdClearsCredited?.[shId] ?? 0 : 0;
       const pMiss = Math.pow(1 - 1 / weight, credited);
-      const expectedClears = prereqClears + q.expected * pMiss;
+      const expectedClears = prereqClears + weight * pMiss;
       for (const mid of sh?.monsterIds ?? []) addKills(localCombatCredit.killsByMonster, mid, expectedClears);
       addClearFights(localCombatCredit, clear, expectedClears);
       addCredit(localCombatCredit, clear.xpPerClear, expectedClears, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
       const strongholdPart = {
         expectedHours: expectedClears * hoursPerClear,
-        p50Hours: (prereqClears + Math.max(0, q.p50 - credited)) * hoursPerClear,
-        p90Hours: (prereqClears + Math.max(0, q.p90 - credited)) * hoursPerClear,
       };
       combatParts.push(strongholdPart);
       rows.push({
@@ -671,6 +559,11 @@ export function simulateCombatPets(params: {
           progressionMode: "milestone",
           allowManualClears: allowManualBossClears,
         });
+        if (!dg?.monsterIds.length || dg.monsterIds.some((mid) => !snapshot.monsters[mid]) ||
+          !clear.allIdleSafe || clear.fights.some((f) => !f.fight.isViable)) {
+          blockers.push(`Pet ${pet.id}: repeated dungeon farming is not proven idle-safe.`);
+          continue;
+        }
         const hoursPerAttempt = clear.seconds / 3600;
         const creditedClears = dungeonClearsCredited?.[pet.sourceId] ?? 0;
         if (dg?.fixedPetClears || weight === 1) {
@@ -683,8 +576,6 @@ export function simulateCombatPets(params: {
           addDungeonClearKills(localCombatCredit, clear, uncreditedClears);
           const fixedDungeonPart = {
             expectedHours: uncreditedClears * hoursPerAttempt,
-            p50Hours: uncreditedClears * hoursPerAttempt,
-            p90Hours: uncreditedClears * hoursPerAttempt,
           };
           combatParts.push(fixedDungeonPart);
           rows.push({
@@ -694,16 +585,13 @@ export function simulateCombatPets(params: {
             ...fixedDungeonPart,
           });
         } else {
-          const q = geometricRollQuantiles(1 / weight);
-          const pMiss = creditedClears > 0 ? Math.exp(-creditedClears / weight) : 1;
-          const residualExp = q.expected * pMiss;
+          const pMiss = Math.pow(1 - 1 / weight, creditedClears);
+          const residualExp = weight * pMiss;
           dungeonPetClears[pet.sourceId] = residualExp;
           addCredit(localCombatCredit, clear.xpPerClear, residualExp, clear.foodHpPerClear, clear.prayerPointsPerClear, clear.runesPerClear);
           addDungeonClearKills(localCombatCredit, clear, residualExp);
           const dungeonPart = {
             expectedHours: residualExp * hoursPerAttempt,
-            p50Hours: Math.max(0, q.p50 - creditedClears) * hoursPerAttempt,
-            p90Hours: Math.max(0, q.p90 - creditedClears) * hoursPerAttempt,
           };
           combatParts.push(dungeonPart);
           rows.push({
@@ -721,6 +609,10 @@ export function simulateCombatPets(params: {
         const m = snapshot.monsters[pet.sourceId];
         const remKills = Math.max(0, weight - (m?.killCount ?? 0) - (monsterKillsCredited?.[pet.sourceId] ?? 0));
         let hoursPerAttempt = 0.004;
+        if (!m) {
+          blockers.push(`Pet ${pet.id}: monster is missing from the catalog.`);
+          continue;
+        }
         if (m) {
           const fight = evaluateBestMonsterFight({
             snapshot,
@@ -729,6 +621,10 @@ export function simulateCombatPets(params: {
             progressionMode: "milestone",
             allowManualClears: allowManualBossClears,
           });
+          if (!fight.isIdleSafe || !fight.isViable) {
+            blockers.push(`Pet ${pet.id}: repeated monster farming is not proven idle-safe.`);
+            continue;
+          }
           hoursPerAttempt = fight.secondsPerKill / 3600;
           addKills(localCombatCredit.killsByMonster, m.id, remKills);
           if (remKills > 0) localCombatCredit.fights.push({ monster: m, count: remKills, fight });
@@ -743,8 +639,6 @@ export function simulateCombatPets(params: {
         }
         const monsterPart = {
           expectedHours: remKills * hoursPerAttempt,
-          p50Hours: remKills * hoursPerAttempt,
-          p90Hours: remKills * hoursPerAttempt,
         };
         combatParts.push(monsterPart);
         rows.push({
@@ -757,10 +651,9 @@ export function simulateCombatPets(params: {
       }
 
       if (pet.sourceKind === "slayerArea") {
-        const q = geometricRollQuantiles(1 / weight);
         const creditedKills = pet.sourceId ? (slayerAreaKillsCredited?.[pet.sourceId] ?? 0) : 0;
-        const pMiss = creditedKills > 0 ? Math.exp(-creditedKills / weight) : 1;
-        const residualExp = q.expected * pMiss;
+        const pMiss = Math.pow(1 - 1 / weight, creditedKills);
+        const residualExp = weight * pMiss;
         let hoursPerAttempt = 10 / 3600;
         const areaMonsters = pet.sourceId
           ? Object.values(snapshot.monsters).filter((m) => m.slayerAreaId === pet.sourceId)
@@ -776,7 +669,7 @@ export function simulateCombatPets(params: {
               progressionMode: "milestone",
               allowManualClears: allowManualBossClears,
             });
-            if (!fastest || f.secondsPerKill < fastest.secondsPerKill) {
+            if (f.isIdleSafe && f.isViable && (!fastest || f.secondsPerKill < fastest.secondsPerKill)) {
               fastest = f;
               fastestMonster = am;
             }
@@ -796,10 +689,15 @@ export function simulateCombatPets(params: {
             hoursPerAttempt = h;
           }
         }
+        if (!areaMonsters.length || !areaMonsters.some((am) => {
+          const f = evaluateBestMonsterFight({ snapshot, monster: am, mods, progressionMode: "milestone", allowManualClears: allowManualBossClears });
+          return f.isIdleSafe && f.isViable;
+        })) {
+          blockers.push(`Pet ${pet.id}: no proven idle-safe Slayer area farm.`);
+          continue;
+        }
         const slayerPart = {
           expectedHours: residualExp * hoursPerAttempt,
-          p50Hours: Math.max(0, q.p50 - creditedKills) * hoursPerAttempt,
-          p90Hours: Math.max(0, q.p90 - creditedKills) * hoursPerAttempt,
         };
         combatParts.push(slayerPart);
         rows.push({
@@ -813,7 +711,7 @@ export function simulateCombatPets(params: {
   }
 
   const combatRng = sumRngHours(combatParts);
-  combatCache.set(combatKey, { rng: combatRng, credit: localCombatCredit, rows, dungeonPetClears });
+  combatCache.set(combatKey, { rng: combatRng, credit: localCombatCredit, rows, dungeonPetClears, blockers });
   if (grindCredit) {
     mergeKills(grindCredit.killsByMonster, localCombatCredit.killsByMonster);
     grindCredit.fights.push(...localCombatCredit.fights);
@@ -826,29 +724,16 @@ export function simulateCombatPets(params: {
     localCombatCredit.prayerPointsUsed,
     localCombatCredit.runesUsed
   );
-  return { ...combatRng, rows, dungeonPetClears };
+  return { ...combatRng, rows, dungeonPetClears, blockers };
 }
 
-/**
- * Evaluates Skill Pets (including all 8 Combat Skill Pets), Ty, Mark, Saki, Larry, and Township pets
- * using the complete skill hour map (non-combat + combat).
- */
-export function simulateNonCombatPets(params: {
-  snapshot: CompletionSnapshot;
-  mods: SimModifiers;
-  skillTotalHoursBySkill: Record<string, number>;
-  totalActiveRunHours?: number;
-}): { activeRng: RngRangeHours; wallHours: number; rows: PetRow[] } {
-  const { snapshot, mods, skillTotalHoursBySkill, totalActiveRunHours } = params;
-  const parts: RngRangeHours[] = [];
+/** Skill hours alone do not establish eligible rolls or mastery gains. */
+export function simulateNonCombatPets(snapshot: CompletionSnapshot): {
+  wallHours: number; rows: PetRow[]; blockers: string[];
+} {
   const rows: PetRow[] = [];
+  const blockers: string[] = [];
   let wallHours = 0;
-
-  const totalNonCombatRemHours = Object.entries(skillTotalHoursBySkill)
-    .filter(([sid]) => !snapshot.skills[sid]?.isCombat)
-    .reduce((sum, [, h]) => sum + h, 0);
-  const totalEstimatedActiveRun =
-    totalActiveRunHours ?? Object.values(skillTotalHoursBySkill).reduce((a, b) => a + b, 0);
 
   for (const pet of Object.values(snapshot.pets)) {
     if (pet.unlocked) continue;
@@ -862,189 +747,52 @@ export function simulateNonCombatPets(params: {
     }
 
     if (pet.sourceKind === "townshipTick") {
-      // Melvor `Township.chanceForPet` is rolled once per passive tick (3,600s); the live chance is
-      // captured when available, otherwise the base-game 1 / 120 per tick is assumed.
-      const chancePerTick = snapshot.townshipPetChancePerTick;
-      const expectedHours = townshipPetHours(
-        chancePerTick && chancePerTick > 0 ? chancePerTick : DEFAULT_TOWNSHIP_PET_CHANCE,
-      );
+      const expectedHours = pet.id === "melvorF:B" ? townshipPetHours(snapshot) : undefined;
+      if (expectedHours === undefined) {
+        blockers.push(`Pet ${pet.id}: an active Township timer and verified per-tick chance are required.`);
+        continue;
+      }
       wallHours = Math.max(wallHours, expectedHours);
       rows.push({
         petId: pet.id,
         petName: pet.name,
         sourceKind: pet.sourceKind,
         expectedHours: 0,
-        p50Hours: 0,
-        p90Hours: 0,
         wallHours: expectedHours,
       });
       continue;
     }
 
     if (pet.sourceKind === "townshipShop") {
-      const built = snapshot.townshipBuildingCount ?? 0;
-      const reqB = pet.requiresTownshipBuildings ?? 10;
-      const buildingGap = Math.max(0, reqB - built);
-      const shopWall = buildingGap * 3.5;
-      wallHours = Math.max(wallHours, shopWall);
-      rows.push({
-        petId: pet.id,
-        petName: pet.name,
-        sourceKind: pet.sourceKind,
-        expectedHours: 0,
-        p50Hours: 0,
-        p90Hours: 0,
-        wallHours: shopWall,
-      });
+      const purchase = townshipPetPurchase(snapshot, pet);
+      blockers.push(purchase
+        ? `Pet ${pet.id}: requires a ${purchase.gpCost.toLocaleString("en-US")} GP Township Shop purchase; shared funding is not established here.`
+        : `Pet ${pet.id}: Township building requirements and shop purchase are not proven.`);
       continue;
     }
 
     if (pet.sourceKind === "summoningMark4") {
-      const markRng = estimateMarkPetHours(snapshot, mods, skillTotalHoursBySkill);
-      parts.push(markRng);
-      rows.push({
-        petId: pet.id,
-        petName: pet.name,
-        sourceKind: pet.sourceKind,
-        expectedHours: markRng.expectedHours,
-        p50Hours: markRng.p50Hours,
-        p90Hours: markRng.p90Hours,
-      });
+      blockers.push(`Pet ${pet.id}: shared Summoning mark rolls and tablet upkeep are unresolved.`);
       continue;
     }
 
     if (pet.sourceKind === "mastery120") {
-      const saki = estimateSakiPetHours(snapshot, mods, totalEstimatedActiveRun);
-      parts.push(saki.active);
-      wallHours = Math.max(wallHours, saki.wallHours);
-      rows.push({
-        petId: pet.id,
-        petName: pet.name,
-        sourceKind: pet.sourceKind,
-        expectedHours: saki.active.expectedHours,
-        p50Hours: saki.active.p50Hours,
-        p90Hours: saki.active.p90Hours,
-        ...(saki.wallHours > 0 ? { wallHours: saki.wallHours } : {}),
-      });
-      continue;
-    }
-
-    // Standard skill pet or Ty (mastery): exact action-survival overlap `exp(-remActions * probPerAction)`.
-    const skill = pet.skillId ? snapshot.skills[pet.skillId] : undefined;
-    const isFarming = pet.skillId === "melvorD:Farming";
-    let farmingGrowthMs = 10_800_000;
-    if (isFarming) {
-      const crops = skill?.masteryActions ?? [];
-      if (crops.length > 0) {
-        let sumGrowth = 0;
-        let count = 0;
-        for (const c of crops) {
-          const g = c.growthMs ?? c.baseIntervalMs;
-          if (g > 0) {
-            sumGrowth += g;
-            count += 1;
-          }
-        }
-        if (count > 0) farmingGrowthMs = sumGrowth / count;
-      }
-    }
-    const intervalMs = isFarming
-      ? farmingGrowthMs
-      : skill?.isCombat
-        ? Math.max(1000, snapshot.combat.attackIntervalMs + mods.flatAttackIntervalMs)
-        : representativeSkillIntervalMs(snapshot, skill, mods);
-
-    let avgPoolPct = 75;
-    let avgMasteryVirtualLevel = 99;
-    if (pet.scaleWithMasteryPool) {
-      let poolSum = 0;
-      let vLvlSum = 0;
-      let poolCount = 0;
-      for (const sk of Object.values(snapshot.skills)) {
-        if (!sk.hasMastery || sk.masteryActions.length === 0) continue;
-        const poolCap = sk.baseMasteryPoolCap > 0 ? sk.baseMasteryPoolCap : sk.masteryActions.length * 500_000;
-        const curPct = Math.min(100, (sk.masteryPoolXp / poolCap) * 100);
-        // Mastery completion holds pool high (~80%) across the majority of actions.
-        poolSum += Math.max(curPct, 75);
-        vLvlSum += Math.max(sk.virtualLevel, 99);
-        poolCount += 1;
-      }
-      if (poolCount > 0) {
-        avgPoolPct = poolSum / poolCount;
-        avgMasteryVirtualLevel = vLvlSum / poolCount;
-      }
-    }
-
-    const remQueueHours = pet.skillId
-      ? (skillTotalHoursBySkill[pet.skillId] ?? 0)
-      : totalNonCombatRemHours;
-
-    // Account for virtualLevel progression during remaining queue instead of freezing early saves at Lv 10.
-    let effectiveVirtualLevel = avgMasteryVirtualLevel;
-    if (skill) {
-      if (skill.virtualLevel >= 99 || remQueueHours <= 0.1) {
-        effectiveVirtualLevel = skill.virtualLevel;
-      } else if (skill.hasMastery) {
-        // Most mastery actions occur at Lv 99+; blend toward 99.
-        effectiveVirtualLevel = Math.max(skill.virtualLevel, (skill.virtualLevel + 99 * 3) / 4);
+      // The automatic unlock requires strictly more XP than the level-120 threshold.
+      const earned = Object.values(snapshot.skills).some((skill) =>
+        skill.unlocked && skill.hasMastery && skill.masteryActions.some((action) =>
+          skill.level >= action.levelReq && action.masteryXp > SAKI_MASTERY_XP));
+      if (earned) {
+        rows.push({ petId: pet.id, petName: pet.name, sourceKind: pet.sourceKind, expectedHours: 0 });
       } else {
-        // Combat skills train from current level to 99.
-        effectiveVirtualLevel = Math.max(skill.virtualLevel, (skill.virtualLevel + 99) / 2);
+        blockers.push(`Pet ${pet.id}: mastery progression and recurring supplies through virtual Mastery 120 are unverified.`);
       }
-    }
-
-    const petLocPct =
-      (skill?.petLocationChancePct ?? snapshot.globalModifiers.skillPetLocationChancePct ?? 0) +
-      (mods.skillPetLocationChancePct ?? 0);
-
-    const exp = computeSkillPetExpectation({
-      intervalMs,
-      virtualLevel: effectiveVirtualLevel,
-      petLocationChancePct: petLocPct,
-      masteryPoolProgressPct: pet.scaleWithMasteryPool ? avgPoolPct : undefined,
-      scaleWithMasteryPool: pet.scaleWithMasteryPool,
-      isFarming,
-    });
-
-    if (isFarming) {
-      const plots = Math.max(1, snapshot.farmingPlotCount || 6);
-      const expectedFarmWall = (exp.expectedActions * (intervalMs / 3_600_000)) / plots;
-      wallHours = Math.max(wallHours, expectedFarmWall);
-      rows.push({
-        petId: pet.id,
-        petName: pet.name,
-        sourceKind: pet.sourceKind,
-        expectedHours: 0,
-        p50Hours: 0,
-        p90Hours: 0,
-        wallHours: expectedFarmWall,
-      });
       continue;
     }
 
-    const hoursPerAction = intervalMs / 3_600_000;
-    const rawExpectedHours = exp.expectedActions * hoursPerAction;
-    const remActions = remQueueHours / Math.max(1e-5, hoursPerAction);
-    const probMissedDuringQueue = Math.exp(-remActions * exp.probPerAction);
-
-    const residualExp = rawExpectedHours * probMissedDuringQueue;
-    const rawP50 = exp.p50Actions * hoursPerAction;
-    const rawP90 = exp.p90Actions * hoursPerAction;
-    const skillPart = {
-      expectedHours: residualExp,
-      p50Hours: Math.max(0, rawP50 - remQueueHours),
-      p90Hours: Math.max(0, rawP90 - remQueueHours),
-    };
-    parts.push(skillPart);
-    rows.push({
-      petId: pet.id,
-      petName: pet.name,
-      sourceKind: pet.sourceKind,
-      ...skillPart,
-    });
+    blockers.push(`Pet ${pet.id}: eligible future actions and joint skill rolls are unresolved.`);
   }
 
-  return { activeRng: sumRngHours(parts), wallHours, rows };
+  return { wallHours, rows, blockers };
 }
 
 /**
@@ -1055,14 +803,14 @@ export function simulateRemainingPets(params: {
   snapshot: CompletionSnapshot;
   mods: SimModifiers;
   allowManualBossClears: boolean;
-  skillTotalHoursBySkill: Record<string, number>;
   dungeonClearsCredited?: Record<string, number>;
   slayerAreaKillsCredited?: Record<string, number>;
   grindCredit?: CombatGrindCredit;
   strongholdClearsCredited?: Record<string, number>;
   strongholdPrerequisiteClearsCredited?: Record<string, number>;
   monsterKillsCredited?: Record<string, number>;
-}): { activeRng: RngRangeHours; wallHours: number; rows: PetRow[] } {
+  randomCredits?: CollectionRandomCredits;
+}): { activeRng: ExpectedHours; wallHours: number; rows: PetRow[]; blockers: string[] } {
   const combatRng = simulateCombatPets({
     snapshot: params.snapshot,
     mods: params.mods,
@@ -1073,16 +821,14 @@ export function simulateRemainingPets(params: {
     strongholdClearsCredited: params.strongholdClearsCredited,
     strongholdPrerequisiteClearsCredited: params.strongholdPrerequisiteClearsCredited,
     monsterKillsCredited: params.monsterKillsCredited,
+    randomCredits: params.randomCredits,
   });
-  const nonCombat = simulateNonCombatPets({
-    snapshot: params.snapshot,
-    mods: params.mods,
-    skillTotalHoursBySkill: params.skillTotalHoursBySkill,
-  });
+  const nonCombat = simulateNonCombatPets(params.snapshot);
   return {
-    activeRng: sumRngHours([combatRng, nonCombat.activeRng]),
+    activeRng: { expectedHours: combatRng.expectedHours },
     wallHours: nonCombat.wallHours,
     rows: [...combatRng.rows, ...nonCombat.rows],
+    blockers: [...combatRng.blockers, ...nonCombat.blockers],
   };
 }
 
@@ -1100,7 +846,10 @@ interface FarmPath {
 
 interface FarmFunding {
   unit: CurrentSupplyPlan;
+  startingGp: number;
+  pairStartingGp: number;
   netGp: number;
+  pairGp: number;
   hours: number;
 }
 
@@ -1154,29 +903,91 @@ function hasUnresolvedInputs(method: CurrentMethod): boolean {
   return false;
 }
 
+/** Only cash and whole items assured by the ordered supply steps can pay a pet farm's invoice. */
+function farmProceeds(ctx: FarmContext, unit: CurrentSupplyPlan): FarmFunding | undefined {
+  const stock: Record<string, number> = {};
+  let cash = 0;
+  let startingGp = 0;
+  for (const { method, batches } of unit.steps) {
+    if (method.progressionBlocker || hasUnresolvedInputs(method) || !Number.isSafeInteger(batches)) return;
+    for (const id in method.firstBatchInputs) {
+      if ((stock[id] ?? 0) < method.firstBatchInputs![id]!) return;
+    }
+    for (const id in method.inputs) {
+      const needed = Math.ceil(method.inputs[id]!) * batches;
+      if ((stock[id] ?? 0) < needed) return;
+      stock[id] = (stock[id] ?? 0) - needed;
+    }
+    for (const id in method.guaranteedOutputs) {
+      const quantity = method.guaranteedOutputs![id]!;
+      if (Number.isSafeInteger(quantity) && quantity > 0) stock[id] = (stock[id] ?? 0) + quantity * batches;
+    }
+    const net = (method.guaranteedGp ?? 0) - method.gpCost;
+    startingGp = Math.max(startingGp, method.gpCost - cash - Math.min(0, net) * (batches - 1));
+    cash += net * batches;
+  }
+  const netGp = cash + ctx.methods.saleValue(stock, "direct");
+  // Two identical units produce even log stacks. All larger stacks decompose into pairs and a tail.
+  for (const id in stock) stock[id]! *= 2;
+  const pairGp = 2 * cash + ctx.methods.saleValue(stock, "direct");
+  const hours = farmPlanHours(ctx, unit);
+  if (!(pairGp > 0) || !Number.isFinite(pairGp) || !(hours > 0) || !Number.isFinite(hours)) return;
+  return { unit, netGp, pairGp, hours, startingGp, pairStartingGp: startingGp - Math.min(0, cash) };
+}
+
 function* farmFunding(ctx: FarmContext): Generator<void, FarmFunding[]> {
   if (ctx.funding) return ctx.funding;
   const funding: FarmFunding[] = [];
   for (const method of ctx.methods.candidates) {
     yield;
     if ((!method.idleSafe && !ctx.allowManual) || hasUnresolvedInputs(method) ||
-      !(method.gp + ctx.methods.saleValue(method.outputs) > method.gpCost)) continue;
+      !((method.guaranteedGp ?? 0) + ctx.methods.saleValue(method.guaranteedOutputs ?? {}, "recurring") > 0)) continue;
     // No bank stock is spent on these repeatable earning batches; it remains available to the pet route.
     for (const unit of yield* ctx.methods.solve(method, { discrete: true, manual: ctx.allowManual, economy: true })) {
       yield;
-      if (unit.steps.some(({ method: step }) => hasUnresolvedInputs(step))) continue;
-      const netGp = unit.gp + ctx.methods.saleValue(unit.stock) - unit.gpCost;
-      const hours = farmPlanHours(ctx, unit);
-      if (netGp > 0 && Number.isFinite(netGp) && hours > 0 && Number.isFinite(hours)) {
-        funding.push({ unit, netGp, hours });
-      }
+      const proceeds = farmProceeds(ctx, unit);
+      if (proceeds) funding.push(proceeds);
     }
   }
   return (ctx.funding = funding);
 }
 
+/**
+ * Mark phases share a ledger. Only deterministic prep steps can add assured outputs; an
+ * expected number of rolls says nothing about how many actions occurred before discovery.
+ * Costs for the rolling phase remain expected costs, not a bound on its random stopping time.
+ */
+function markPhaseLedger(
+  plan: CurrentSupplyPlan, from: FarmLedger, target: CurrentMethod, randomTarget: boolean,
+): { ledger: FarmLedger; startingGp: number } | undefined {
+  const stock: Record<string, number> = { ...from.stock };
+  let cash = 0;
+  let startingGp = 0;
+  for (const { method, batches } of plan.steps) {
+    const random = randomTarget && method === target;
+    if (method.progressionBlocker || (!random && !Number.isSafeInteger(batches))) return;
+    for (const id of new Set([...Object.keys(method.inputs), ...Object.keys(method.firstBatchInputs ?? {})])) {
+      const input = method.inputs[id] ?? 0;
+      const consumed = random ? input * batches : Math.ceil(input) * batches;
+      const needed = Math.max(consumed, method.firstBatchInputs?.[id] ?? 0);
+      if ((stock[id] ?? 0) + SUPPLY_EPSILON < needed) return;
+      stock[id] = (stock[id] ?? 0) - consumed;
+    }
+    if (!random) for (const id in method.guaranteedOutputs) {
+      const quantity = method.guaranteedOutputs![id]!;
+      if (Number.isSafeInteger(quantity) && quantity > 0) stock[id] = (stock[id] ?? 0) + quantity * batches;
+    }
+    const gp = random ? 0 : method.guaranteedGp ?? 0;
+    const net = gp - method.gpCost;
+    startingGp = Math.max(startingGp, method.gpCost - cash - Math.min(0, net) * Math.max(0, batches - 1));
+    cash += net * batches;
+  }
+  return { ledger: { stock, gp: from.gp + cash }, startingGp };
+}
+
 function* farmPaths(
   ctx: FarmContext, method: CurrentMethod, expectedBatches: number, from: FarmLedger, manual: boolean,
+  markPhase = false, randomTarget = false,
 ): Generator<void, FarmPath[]> {
   if (!(expectedBatches > 0) || !Number.isFinite(expectedBatches) || (!method.idleSafe && !manual) ||
     hasUnresolvedInputs(method)) return [];
@@ -1189,18 +1000,29 @@ function* farmPaths(
     if (plan.steps.some(({ method: step }) => hasUnresolvedInputs(step))) continue;
     const hours = farmPlanHours(ctx, plan);
     if (!Number.isFinite(hours)) continue;
-    const balance = from.gp + plan.gp - plan.gpCost;
-    const short = plan.startingGp - from.gp;
+    const assured = markPhase ? markPhaseLedger(plan, from, method, randomTarget) : undefined;
+    if (markPhase && !assured) continue;
+    const ledger = assured?.ledger ?? { stock: plan.stock, gp: from.gp + plan.gp - plan.gpCost };
+    const short = (assured?.startingGp ?? plan.startingGp) - from.gp;
     if (short <= SUPPLY_EPSILON) {
-      result.push({ hours, steps: plan.steps, ledger: { stock: plan.stock, gp: balance }, idleSafe: plan.idleSafe });
+      result.push({ hours, steps: plan.steps, ledger, idleSafe: plan.idleSafe });
       continue;
     }
     let safe: FarmPath | undefined;
     let unsafe: FarmPath | undefined;
-    for (const { unit, netGp, hours: unitHours } of yield* farmFunding(ctx)) {
+    for (const { unit, netGp, pairGp, startingGp, pairStartingGp, hours: unitHours } of yield* farmFunding(ctx)) {
       yield;
-      if ((!unit.idleSafe && !manual) || unit.startingGp > from.gp + SUPPLY_EPSILON) continue;
-      const repeats = Math.ceil(short / netGp);
+      if ((!unit.idleSafe && !manual) || startingGp > from.gp + SUPPLY_EPSILON) continue;
+      // Sell singly only until we can afford to pool two batches, or until the invoice is met.
+      const bridge = Math.min(short, Math.max(0, pairStartingGp - from.gp));
+      if (bridge > 0 && !(netGp > 0)) continue;
+      const singles = bridge > 0 ? Math.ceil(bridge / netGp) : 0;
+      const remaining = Math.max(0, short - singles * netGp);
+      const pairs = Math.floor(remaining / pairGp);
+      const tail = remaining - pairs * pairGp;
+      const extra = tail <= 0 ? 0 : tail <= netGp ? 1 : 2;
+      const repeats = singles + pairs * 2 + extra;
+      const proceeds = singles * netGp + pairs * pairGp + (extra === 2 ? pairGp : extra * netGp);
       const total = hours + repeats * unitHours;
       const idleSafe = unit.idleSafe && plan.idleSafe;
       const previous = idleSafe ? safe : unsafe;
@@ -1211,7 +1033,7 @@ function* farmPaths(
           ...unit.steps.map((step) => ({ method: step.method, batches: step.batches * repeats })),
           ...plan.steps,
         ],
-        ledger: { stock: plan.stock, gp: balance + repeats * netGp },
+        ledger: { stock: ledger.stock, gp: ledger.gp + proceeds },
         idleSafe,
       };
       if (idleSafe) safe = path;
@@ -1251,6 +1073,47 @@ function compareFarms(a: RankedFarm, b: RankedFarm): number {
     a.pick.petId.localeCompare(b.pick.petId) || a.stepCount - b.stepCount || a.key.localeCompare(b.key);
 }
 
+/**
+ * Additional deterministic encounters after whole, eligible scheduled events.
+ * Random stopping times cannot be passed as fractional or assumed fixed credits.
+ */
+export function remainingPetThreshold(
+  snapshot: CompletionSnapshot,
+  pet: PetSnapshot,
+  monsterKills: Readonly<Record<string, number>>,
+  dungeonClears: Readonly<Record<string, number>>,
+): number | undefined {
+  const id = pet.sourceId;
+  const weight = pet.weight;
+  if (!id || !Number.isSafeInteger(weight) || !(weight! > 0)) return undefined;
+  if (pet.id === "melvorD:GoldenGolbin") {
+    if (pet.sourceKind !== "monster" || id !== "melvorD:Golbin" || weight !== 42_069) return undefined;
+    const saved = snapshot.monsters[id]?.killCount;
+    const credit = monsterKills[id] ?? 0;
+    if (!Number.isSafeInteger(saved) || saved! < 42_068 ||
+        !Number.isSafeInteger(credit) || credit < 0) return undefined;
+    // A generic credit may include dungeon waves, whose Village eligibility is not captured.
+    if (credit && Object.values(snapshot.dungeons).some((dungeon) => dungeon.monsterIds.includes(id))) return undefined;
+    return credit > 0 ? 0 : 1;
+  }
+  if (pet.sourceKind === "monster") {
+    const monster = snapshot.monsters[id];
+    const credit = monsterKills[id] ?? 0;
+    if (!monster || !Number.isSafeInteger(credit) || credit < 0 ||
+        !Number.isSafeInteger(monster.killCount) || monster.killCount < 0) return undefined;
+    return Math.max(0, weight! - monster.killCount - credit);
+  }
+  if (pet.sourceKind === "dungeon") {
+    const dungeon = snapshot.dungeons[id];
+    const credit = dungeonClears[id] ?? 0;
+    if (!dungeon || !(dungeon.fixedPetClears || weight === 1) ||
+        !Number.isSafeInteger(credit) || credit < 0 ||
+        !Number.isSafeInteger(dungeon.completions) || dungeon.completions < 0) return undefined;
+    return Math.max(0, weight! - dungeon.completions - credit);
+  }
+  return undefined;
+}
+
 function combatFarmBatches(snapshot: CompletionSnapshot, pet: PetSnapshot, method: CurrentMethod): number {
   const { sourceId } = pet;
   const weight = pet.weight ?? (pet.sourceKind === "monster" ? 0 : 250);
@@ -1258,7 +1121,7 @@ function combatFarmBatches(snapshot: CompletionSnapshot, pet: PetSnapshot, metho
   switch (pet.sourceKind) {
     case "monster":
       if (method.sourceKind !== "monster" || method.sourceId !== sourceId) return 0;
-      return Math.max(0, weight - (snapshot.monsters[sourceId]?.killCount ?? 0));
+      return remainingPetThreshold(snapshot, pet, {}, {}) ?? 0;
     case "dungeon": {
       if (method.sourceKind !== "dungeon" || method.sourceId !== sourceId) return 0;
       const dungeon = snapshot.dungeons[sourceId];
@@ -1319,7 +1182,7 @@ function* craftTablets(
     const perBatch = craft.outputs[restock.tablet] ?? 0;
     if (!(perBatch > 0)) continue;
     const batches = Math.max(1, Math.ceil(shortfall / perBatch - SUPPLY_EPSILON));
-    for (const path of yield* farmPaths(ctx, craft, batches, from, manual)) {
+    for (const path of yield* farmPaths(ctx, craft, batches, from, manual, true)) {
       best = betterFarmPath(best, path);
     }
   }
@@ -1358,7 +1221,7 @@ function* markRolls(
     if (!(chance > 0)) continue;
     const batches = missing / chance;
     if (!best || farmBatchHours(ctx, method) * batches <= best.hours) {
-      for (const path of yield* farmPaths(ctx, method, batches, from, manual)) best = betterFarmPath(best, path);
+      for (const path of yield* farmPaths(ctx, method, batches, from, manual, true, true)) best = betterFarmPath(best, path);
     }
     // Combat tablet use depends on the loadout and summon cadence; only use the actual indexed
     // variant above. An otherwise tablet-free skilling setup can equip this mark's tablet.
@@ -1379,11 +1242,11 @@ function* markRolls(
     if (shortfall > SUPPLY_EPSILON && restock && ctx.methods.producing(tablet).length === 0) {
       const crafted = yield* craftTablets(ctx, restock, shortfall, from, manual);
       if (!crafted) continue;
-      for (const path of yield* farmPaths(ctx, armed, armedBatches, crafted.ledger, manual)) {
+      for (const path of yield* farmPaths(ctx, armed, armedBatches, crafted.ledger, manual, true, true)) {
         best = betterFarmPath(best, joinFarmPaths(crafted, path));
       }
     } else {
-      for (const path of yield* farmPaths(ctx, armed, armedBatches, from, manual)) {
+      for (const path of yield* farmPaths(ctx, armed, armedBatches, from, manual, true, true)) {
         best = betterFarmPath(best, path);
       }
     }
@@ -1398,17 +1261,16 @@ function joinFarmPaths(first: FarmPath, next: FarmPath): FarmPath {
   };
 }
 
-function* markFarm(ctx: FarmContext, manual: boolean): Generator<void, FarmPath | undefined> {
+function* markFarm(
+  ctx: FarmContext, marks: readonly SummoningMarkDetail[], target: number, manual: boolean,
+): Generator<void, FarmPath | undefined> {
   const { snapshot } = ctx;
   const summoning = snapshot.skills[SUMMONING_ID];
-  if (!snapshot.summoningMarks?.length || (summoning && !summoning.unlocked)) return undefined;
   let total: FarmPath = { hours: 0, steps: [], ledger: ctx.start, idleSafe: true };
-  const target = markLevelFourCount(snapshot);
   const mods = emptySimModifiers();
-  for (const mark of snapshot.summoningMarks) {
+  for (const mark of marks) {
     yield;
     if (!isBaseId(mark.id) || mark.count >= target) continue;
-    if (summoning && mark.levelReq > summoning.level) return undefined;
     const action = summoning?.masteryActions.find((candidate) => candidate.id === mark.id);
     const skills = new Set(mark.skillIds.filter(isBaseId));
     const candidates = new Set<CurrentMethod>();
@@ -1420,7 +1282,7 @@ function* markFarm(ctx: FarmContext, manual: boolean): Generator<void, FarmPath 
     const afterFirst: CompletionSnapshot = mark.count > 0 ? snapshot : {
       ...snapshot,
       summoningMarkCounts: { ...snapshot.summoningMarkCounts, [mark.id]: 1 },
-      summoningMarks: snapshot.summoningMarks.map((entry) => entry === mark ? { ...entry, count: 1 } : entry),
+      summoningMarks: marks.map((entry) => entry === mark ? { ...entry, count: 1 } : entry),
     };
     const tablet = action?.productId;
     const crafts: CurrentMethod[] = [];
@@ -1442,7 +1304,7 @@ function* markFarm(ctx: FarmContext, manual: boolean): Generator<void, FarmPath 
       let best: FarmPath | undefined;
       for (const craft of crafts) {
         yield;
-        for (const prepared of yield* farmPaths(ctx, craft, 1, total.ledger, manual)) {
+        for (const prepared of yield* farmPaths(ctx, craft, 1, total.ledger, manual, true)) {
           best = betterFarmPath(best, prepared);
         }
       }
@@ -1460,8 +1322,41 @@ function* markFarm(ctx: FarmContext, manual: boolean): Generator<void, FarmPath 
   return total.hours > 0 ? total : undefined;
 }
 
+/** Independent lane clocks for one shared farm scan. Unknown lanes remain unresolved. */
+export function createPetFarmRounds(): {
+  readonly revision: number;
+  charge(activeMs: number, advice: () => PetFarmAdvice): boolean;
+} {
+  const lanes = (["active", "passive", "manual"] as const).map((key) => ({
+    key, rounds: new RecommendationRounds(), stable: false, identity: undefined as string | undefined,
+  }));
+  let revision = 0;
+  return {
+    get revision() { return revision; },
+    charge(activeMs, advice) {
+      const current = advice();
+      for (const lane of lanes) {
+        const instructions = actionableInstructions(current[lane.key]);
+        const identity = instructions === undefined ? undefined : JSON.stringify(instructions);
+        if (lane.stable && identity !== lane.identity) {
+          lane.rounds = new RecommendationRounds();
+          lane.stable = false;
+          revision++;
+        }
+        const previous = lane.rounds.round;
+        if (lane.rounds.charge(activeMs, () => instructions)) lane.stable = true;
+        if (lane.rounds.round !== previous) revision++;
+        lane.identity = identity;
+      }
+      return lanes.every((lane) => lane.stable);
+    },
+  };
+}
+
 export interface PetFarmJob {
+  readonly revision: number;
   stepBatch(budgetMs: number): boolean;
+  snapshot(): PetFarmAdvice;
   finalize(): PetFarmAdvice;
 }
 
@@ -1478,13 +1373,17 @@ export function createPetFarmJob(
   const safe: Partial<Record<FarmLane, RankedFarm>> = {};
   const unsafe: Partial<Record<FarmLane, RankedFarm>> = {};
   let advice: PetFarmAdvice | undefined;
+  let revision = 0;
 
   function record(lane: FarmLane, candidate: RankedFarm, idleSafe: boolean): void {
     const expected = candidate.pick.expectedHours;
     if (!(expected >= 0) || !Number.isFinite(expected)) return;
     const ranking = idleSafe ? safe : unsafe;
     const previous = ranking[lane];
-    if (!previous || compareFarms(candidate, previous) < 0) ranking[lane] = candidate;
+    if (!previous || compareFarms(candidate, previous) < 0) {
+      ranking[lane] = candidate;
+      revision++;
+    }
   }
 
   function* scorePetMethod(pet: PetSnapshot, method: CurrentMethod, batches: number): Generator<void> {
@@ -1512,21 +1411,28 @@ export function createPetFarmJob(
       yield;
       if (pet.unlocked || !isBaseId(pet.id) || pet.sourceKind === "townshipShop") continue;
       if (pet.sourceKind === "townshipTick") {
-        if (snapshot.skills[TOWNSHIP_ID]?.unlocked === false) continue;
-        const chance = snapshot.townshipPetChancePerTick ?? DEFAULT_TOWNSHIP_PET_CHANCE;
-        if (!(chance > 0) || !Number.isFinite(chance)) continue;
+        const expectedHours = pet.id === "melvorF:B" ? townshipPetHours(snapshot) : undefined;
+        if (expectedHours === undefined) continue;
         record("passive", {
           pick: {
             petId: pet.id, petName: pet.name, method: "Township hourly tick",
-            expectedHours: townshipPetHours(chance), setup: [],
+            expectedHours, setup: [],
           },
           stepCount: 1, key: TOWNSHIP_ID,
         }, true);
         continue;
       }
       if (pet.sourceKind === "summoningMark4") {
+        const marks = snapshot.summoningMarks;
+        const summoning = snapshot.skills[SUMMONING_ID];
+        if (!marks?.length || (summoning && !summoning.unlocked)) continue;
+        const target = markLevelFourCount(snapshot);
+        // Both scans need every unfinished base mark. Their ledger never raises Summoning,
+        // so a locked late mark rules out even the first mark's supply search.
+        if (summoning && marks.some((mark) =>
+          isBaseId(mark.id) && !(mark.count >= target) && mark.levelReq > summoning.level)) continue;
         for (const manual of ctx.allowManual ? [false, true] : [false]) {
-          const path = yield* markFarm(ctx, manual);
+          const path = yield* markFarm(ctx, marks, target, manual);
           if (!path) continue;
           record(farmPathLane(path), {
             pick: {
@@ -1539,34 +1445,8 @@ export function createPetFarmJob(
         }
         continue;
       }
-      if (pet.sourceKind === "mastery120") {
-        const masteryXp = new Map<string, number>();
-        let earned = false;
-        for (const skill of Object.values(snapshot.skills)) {
-          if (!skill.hasMastery || !skill.unlocked || !isBaseId(skill.id)) continue;
-          for (const action of skill.masteryActions) {
-            yield;
-            masteryXp.set(action.id, action.masteryXp);
-            if (action.masteryXp >= SAKI_MASTERY_XP) earned = true;
-          }
-        }
-        if (earned) continue;
-        for (const method of methods.candidates) {
-          yield;
-          if (!(method.hours > 0) || (!method.idleSafe && !ctx.allowManual)) continue;
-          let batches = 0;
-          for (const id in method.masteryByAction) {
-            yield;
-            const current = masteryXp.get(id);
-            const perBatch = method.masteryByAction[id]!;
-            if (current === undefined || current >= SAKI_MASTERY_XP || !(perBatch > 0)) continue;
-            const needed = Math.ceil((SAKI_MASTERY_XP - current) / perBatch);
-            if (!batches || needed < batches) batches = needed;
-          }
-          yield* scorePetMethod(pet, method, batches);
-        }
-        continue;
-      }
+      // A current batch's mastery gain is not a funded projection through virtual Mastery 120.
+      if (pet.sourceKind === "mastery120") continue;
       const isSkill = pet.sourceKind === "skill" || pet.sourceKind === "mastery";
       if (pet.sourceKind === "skill" && !pet.skillId) continue;
       const candidates = pet.sourceKind === "skill"
@@ -1603,6 +1483,7 @@ export function createPetFarmJob(
   }
 
   const job: PetFarmJob = {
+    get revision() { return revision; },
     stepBatch(budgetMs) {
       if (advice) return true;
       const deadline = performance.now() + Math.max(0, budgetMs);
@@ -1612,6 +1493,9 @@ export function createPetFarmJob(
         return true;
       } while (performance.now() < deadline);
       return false;
+    },
+    snapshot() {
+      return advice ?? { ...buildAdvice(), searchStopped: true };
     },
     /** Return the farms found so far; a scan cut before its end is flagged `searchStopped`. */
     finalize() {

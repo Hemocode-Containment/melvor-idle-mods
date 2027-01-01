@@ -25,9 +25,14 @@ export interface CurrentMethods {
   readonly candidates: readonly CurrentMethod[];
   forSkill(skillId: string): readonly CurrentMethod[];
   producing(itemId: string): readonly CurrentMethod[];
+  /** Possible direct suppliers per input for a stock-free recurring GP solve, not necessarily feasible together. */
+  gpSuppliers?(parent: CurrentMethod, manual: boolean): Iterable<CurrentMethod>;
   /** Yields during the dependency search; returns an ordered frontier, not just the fastest supplier. */
   solve(method: CurrentMethod, options?: CurrentSupplyOptions): CurrentSupplySearch;
-  saleValue(stock: Quantities): number;
+  /** Whole boosted log stacks by default; recurring rates pool sales, direct sales never open chests. */
+  saleValue(stock: Quantities, mode?: "recurring" | "direct"): number;
+  /** True only when valuing one basket cannot change another basket's opening prices. */
+  hasAcyclicOpeningPrices?(): boolean;
 }
 
 export interface CurrentMethodsJob {
@@ -67,6 +72,41 @@ interface SupplyMemo {
   size: number;
 }
 
+interface EconomyFrontierIndex {
+  /** Returns hull peers in a ranked scan, or all comparable plans for the general comparator. */
+  select(path: CurrentSupplyPlan): CurrentSupplyPlan[] | undefined;
+  readonly ranked: boolean;
+  readonly dominated: CurrentSupplyPlan[];
+  append(): void;
+  remove(plan: CurrentSupplyPlan): void;
+}
+
+interface StockLayout {
+  ids: string[];
+  positions: Map<string, number>;
+  prices: number[];
+  joins: WeakMap<StockLayout, { overlap: number[]; extra: number[] }>;
+}
+
+interface StockVector {
+  layout: StockLayout;
+  quantities: number[];
+}
+
+type StockJoinFactory = (outside: Quantities) =>
+  (stock: Quantities, scale: number) => Record<string, number>;
+
+const WIDE_FRONTIER = 12;
+
+function trimSupplyMemo(memo: SupplyMemo, capacity: number): void {
+  if (memo.size <= capacity) return;
+  for (const [key, old] of memo.entries) {
+    memo.entries.delete(key);
+    memo.size -= old.size;
+    if (memo.size <= capacity) break;
+  }
+}
+
 /** Bound retained cache data, never the search or its returned frontier. */
 function rememberSupplyPlans(
   memo: SupplyMemo, key: string, plans: readonly CurrentSupplyPlan[], capacity: number,
@@ -76,11 +116,13 @@ function rememberSupplyPlans(
     size += 1 + (stepsLink(plan)?.length ?? 0) + Object.keys(plan.stock).length + Object.keys(plan.xp).length;
   }
   if (size > capacity) return;
-  for (const [oldKey, old] of memo.entries) {
-    if (memo.size + size <= capacity) break;
-    memo.entries.delete(oldKey);
-    memo.size -= old.size;
+  // Two suspended searches can finish the same key in either order.
+  const previous = memo.entries.get(key);
+  if (previous) {
+    memo.entries.delete(key);
+    memo.size -= previous.size;
   }
+  trimSupplyMemo(memo, capacity - size);
   memo.entries.set(key, { plans, size });
   memo.size += size;
 }
@@ -109,10 +151,63 @@ function eligibleSource(snapshot: CompletionSnapshot, source: DropSourceSnapshot
     snapshot.townshipBuildingCount >= (source.requiresTownshipBuildings ?? 0);
 }
 
+// Ledger refreshes replace item, shop and dungeon tables when their contents change.
+// Skills are rebuilt for mastery too; only unlocks and levels gate transformations.
+interface PreparedTransformation {
+  method: CurrentMethod;
+  inputs: string[];
+  outputs: string[];
+}
+
+interface TransformationCache {
+  items: CompletionSnapshot["items"];
+  shops: CompletionSnapshot["shopCatalog"];
+  dungeons: CompletionSnapshot["dungeons"];
+  tasks: number;
+  buildings: number;
+  levels: Map<string, number>;
+  methods: (PreparedTransformation | undefined)[];
+}
+
+const completedTransformations = new WeakMap<CurrentMethods, TransformationCache>();
+
+function sameTransformationGates(cache: TransformationCache, snapshot: CompletionSnapshot): boolean {
+  if (cache.items !== snapshot.items || cache.shops !== snapshot.shopCatalog || cache.dungeons !== snapshot.dungeons ||
+    cache.tasks !== snapshot.townshipTasksCompleted || cache.buildings !== snapshot.townshipBuildingCount) return false;
+  let unlocked = 0;
+  for (const id in snapshot.skills) {
+    const skill = snapshot.skills[id]!;
+    if (!skill.unlocked) continue;
+    if (cache.levels.get(id) !== skill.level) return false;
+    unlocked++;
+  }
+  return unlocked === cache.levels.size;
+}
+
 /** Buy, open and upgrade edges are supply work, not independently farmable activities. */
 function* transformations(snapshot: CompletionSnapshot): Generator<CurrentMethod> {
+  // Charges are an inventory distinct from the equipment item: one purchase adds 2,000.
+  if (snapshot.skills["melvorD:Mining"]?.unlocked) {
+    const charges = { "charge:melvorD:Gem_Gloves": 2000 };
+    yield {
+      id: "shop:gem-glove-charges", name: "Shop: Gem Gloves charges", setup: [],
+      leadSkillIds: [], hours: 0, lane: "active", xp: {}, outputs: charges,
+      guaranteedOutputs: charges, inputs: {}, gp: 0, gpCost: 500_000, idleSafe: true,
+      sourceKind: "shop", sourceId: "melvorD:Gem_Gloves",
+    };
+    const miningCharges = { "charge:melvorD:Mining_Gloves": 500 };
+    yield {
+      id: "shop:mining-glove-charges", name: "Shop: Mining Gloves charges", setup: [],
+      leadSkillIds: [], hours: 0, lane: "active", xp: {}, outputs: miningCharges,
+      guaranteedOutputs: miningCharges, inputs: {}, gp: 0, gpCost: 75_000, idleSafe: true,
+      sourceKind: "shop", sourceId: "melvorD:Mining_Gloves",
+    };
+  }
   const shops = new Map((snapshot.shopCatalog ?? []).map((entry) => [entry.id, entry]));
-  const methods = new Map<string, CurrentMethod & { outputs: Record<string, number> }>();
+  const methods = new Map<string, CurrentMethod & {
+    outputs: Record<string, number>;
+    guaranteedOutputs?: Record<string, number>;
+  }>();
   for (const item of Object.values(snapshot.items)) {
     if (!isBaseId(item.id)) continue;
     for (const source of item.sources) {
@@ -152,6 +247,10 @@ function* transformations(snapshot: CompletionSnapshot): Generator<CurrentMethod
         methods.set(id, method);
       }
       method.outputs[item.id] = (method.outputs[item.id] ?? 0) + quantity;
+      if (kind !== "chest" && source.probability === 1 && Number.isInteger(quantity)) {
+        const minimum = method.guaranteedOutputs ??= {};
+        minimum[item.id] = (minimum[item.id] ?? 0) + quantity;
+      }
     }
   }
   yield* methods.values();
@@ -162,6 +261,7 @@ interface StepLink {
   readonly step: CurrentMethodStep;
   readonly previous?: StepLink;
   readonly length: number;
+  readonly hasShop: boolean;
 }
 
 const stepLinks = new WeakMap<CurrentSupplyPlan, StepLink | null>();
@@ -169,28 +269,88 @@ const stepLinks = new WeakMap<CurrentSupplyPlan, StepLink | null>();
 function stepsLink(plan: CurrentSupplyPlan): StepLink | undefined {
   const known = stepLinks.get(plan);
   if (known !== undefined) return known ?? undefined;
-  let tail: StepLink | undefined;
-  for (const step of plan.steps) tail = { step, previous: tail, length: (tail?.length ?? 0) + 1 };
+  const tail = plan instanceof ScaledSupply ? plan.link() : appendSteps(undefined, plan.steps);
   stepLinks.set(plan, tail ?? null);
   return tail;
 }
 
-function appendSteps(plan: CurrentSupplyPlan, steps: Iterable<CurrentMethodStep>): StepLink | undefined {
-  let tail = stepsLink(plan);
-  for (const step of steps) tail = { step, previous: tail, length: (tail?.length ?? 0) + 1 };
+function appendSteps(tail: StepLink | undefined, steps: Iterable<CurrentMethodStep>, scale = 1): StepLink | undefined {
+  for (const source of steps) {
+    const step = scale === 1 ? source : { method: source.method, batches: source.batches * scale };
+    tail = {
+      step, previous: tail, length: (tail?.length ?? 0) + 1,
+      hasShop: tail?.hasShop || (step.method.sourceKind === "shop" && step.method.hours === 0),
+    };
+  }
   return tail;
+}
+
+// Let the existing frontier reject a scaled join before merging XP or building
+// scaled steps. Goals, shop bills and exact ties still force the relevant detail.
+// Resolve the prefix here so residual chains never recurse through lazy getters.
+class ScaledSupply implements CurrentSupplyPlan {
+  readonly activeHours: number;
+  readonly passiveHours: number;
+  readonly batchHours: number;
+  readonly gp: number;
+  readonly gpCost: number;
+  readonly startingGp: number;
+  readonly stock: Quantities;
+  readonly idleSafe: boolean;
+  readonly hasShop: boolean;
+  private readonly prefix: StepLink | undefined;
+  private readonly baseXp: Quantities;
+  private readonly unitXp: Quantities;
+  private readonly unitSteps: readonly CurrentMethodStep[];
+  private readonly scale: number;
+  private mergedXp?: Quantities;
+
+  constructor(from: CurrentSupplyPlan, unit: CurrentSupplyPlan, scale: number, stock: Quantities) {
+    this.activeHours = from.activeHours + unit.activeHours * scale;
+    this.passiveHours = from.passiveHours + unit.passiveHours * scale;
+    this.batchHours = from.batchHours + unit.batchHours * scale;
+    this.gp = from.gp + unit.gp * scale;
+    this.gpCost = from.gpCost + unit.gpCost * scale;
+    this.startingGp = Math.max(from.startingGp, from.gpCost - from.gp + unit.startingGp * scale);
+    this.stock = stock;
+    this.idleSafe = from.idleSafe && unit.idleSafe;
+    this.prefix = stepsLink(from);
+    this.hasShop = !!(this.prefix?.hasShop || stepsLink(unit)?.hasShop);
+    this.baseXp = from.xp;
+    this.unitXp = unit.xp;
+    this.unitSteps = unit.steps;
+    this.scale = scale;
+  }
+
+  get xp(): Quantities {
+    if (!this.mergedXp) {
+      const xp = { ...this.baseXp };
+      addQuantities(xp, this.unitXp, this.scale);
+      this.mergedXp = xp;
+    }
+    return this.mergedXp;
+  }
+
+  link(): StepLink | undefined {
+    return appendSteps(this.prefix, this.unitSteps, this.scale);
+  }
+
+  get steps(): readonly CurrentMethodStep[] {
+    return expandSteps(stepsLink(this));
+  }
+}
+
+function expandSteps(tail: StepLink | undefined) {
+  const steps = new Array<CurrentMethodStep>(tail?.length ?? 0);
+  for (let link = tail; link; link = link.previous) steps[link.length - 1] = link.step;
+  return steps;
 }
 
 function withSteps(plan: Omit<CurrentSupplyPlan, "steps">, tail: StepLink | undefined): CurrentSupplyPlan {
   let materialized: readonly CurrentMethodStep[] | undefined;
   const result: CurrentSupplyPlan = {
     get steps() {
-      if (!materialized) {
-        const steps = new Array<CurrentMethodStep>(tail?.length ?? 0);
-        for (let link = tail; link; link = link.previous) steps[link.length - 1] = link.step;
-        materialized = steps;
-      }
-      return materialized;
+      return materialized ??= expandSteps(tail);
     },
     ...plan,
   };
@@ -226,9 +386,31 @@ function validMethod(method: CurrentMethod): boolean {
     (!method.firstBatchInputs || finiteQuantities(method.firstBatchInputs));
 }
 
+const BASE_LOGS = new Set(["Normal", "Oak", "Willow", "Teak", "Maple", "Mahogany", "Yew", "Magic", "Redwood"]
+  .map((tree) => `melvorD:${tree}_Logs`));
+
+/** Controlled Standard bank quotes for the nine Base logs; the catalog stores unmodified prices. */
+export function hasWoodcuttingSaleBonus(snapshot: CompletionSnapshot, itemId: string): boolean {
+  const skill = snapshot.skills["melvorD:Woodcutting"];
+  return snapshot.gamemodeId === "melvorD:Standard" && !!skill && skill.baseMasteryPoolCap > 0 &&
+    skill.masteryPoolXp >= skill.baseMasteryPoolCap * 0.5 && BASE_LOGS.has(itemId);
+}
+
+function saleRate(snapshot: CompletionSnapshot, itemId: string): number {
+  const base = snapshot.items[itemId]?.sellsForGp ?? 0;
+  if (!Number.isFinite(base) || base <= 0) return 0;
+  return hasWoodcuttingSaleBonus(snapshot, itemId) ? base * 1.5 : base;
+}
+
+/** Bank proceeds from a known stack, not a mean quantity or the expected contents of a chest. */
+export function directStackSaleGp(snapshot: CompletionSnapshot, itemId: string, quantity: number): number {
+  if (!(quantity > 0) || !Number.isSafeInteger(quantity)) return 0;
+  return Math.floor(quantity * saleRate(snapshot, itemId));
+}
+
 function createIndex(snapshot: CompletionSnapshot): {
   methods: CurrentMethods;
-  add(method: CurrentMethod): void;
+  add(method: CurrentMethod, prepared?: PreparedTransformation): void;
 } {
   const candidates: CurrentMethod[] = [];
   const byItem = new Map<string, CurrentMethod[]>();
@@ -237,13 +419,19 @@ function createIndex(snapshot: CompletionSnapshot): {
   const opening = new Map<string, Quantities>();
   let openingAcyclic: boolean | undefined;
   const indexed = new Map<string, CurrentMethod>();
-  const inputIds = new Set<string>();
+  const inputConsumers = new Map<string, number>();
   const netFlows = new WeakMap<CurrentMethod, { inputs: Quantities; outputs: Quantities }>();
   const cash = new Map<string, number>();
   let saleValues = new WeakMap<Quantities, number>();
   const recurring = new Map<CurrentMethod, Partial<Record<"safe" | "manual", readonly CurrentSupplyPlan[]>>>();
   const repeatable = new Map<boolean, ReadonlySet<string>>();
   const units: SupplyMemo = { entries: new Map(), size: 0 };
+  // Protect stock-free inputs shared by several products from churn caused by
+  // many distinct stocked variants. Both tiers share one bounded unit budget.
+  const sharedUnits: SupplyMemo = { entries: new Map(), size: 0 };
+  // Different products can consume exactly the same ordered basket. Keep
+  // prepared inputs separate from each product's XP, proceeds and final step.
+  const baskets: SupplyMemo = { entries: new Map(), size: 0 };
   let seeded = new WeakMap<Quantities, Map<boolean, ReadonlySet<string>>>();
   const seedClosures = new Map<string, ReadonlySet<string>>();
   const methodEdges = new WeakMap<CurrentMethod, SupplierEdges>();
@@ -272,7 +460,7 @@ function createIndex(snapshot: CompletionSnapshot): {
     let available: Set<string>;
     if (stock) {
       const base = potentiallyAvailable(manual);
-      const extra = Object.keys(stock).filter((id) => stock[id]! > SUPPLY_EPSILON && inputIds.has(id) && !base.has(id));
+      const extra = Object.keys(stock).filter((id) => stock[id]! > SUPPLY_EPSILON && inputConsumers.has(id) && !base.has(id));
       if (!extra.length) {
         cache?.set(manual, base);
         return base;
@@ -363,6 +551,8 @@ function createIndex(snapshot: CompletionSnapshot): {
       const candidateAllowed = allowed(candidate);
       return !all.some((other) => {
         if (other === candidate || (!other.idleSafe && candidate.idleSafe)) return false;
+        if ((candidate.sourceKind === "shop" && candidate.hours === 0) ||
+            (other.sourceKind === "shop" && other.hours === 0)) return false;
         if (candidateAllowed && !allowed(other)) return false;
         const a = other.outputs[id]! - (other.inputs[id] ?? 0);
         if (!(a > 0) || other.hours * b > candidate.hours * a ||
@@ -522,6 +712,45 @@ function createIndex(snapshot: CompletionSnapshot): {
     return flows;
   }
 
+  function* gpSuppliers(parent: CurrentMethod, manual: boolean): Iterable<CurrentMethod> {
+    const available = potentiallyAvailable(manual);
+    function grounded(method: CurrentMethod): boolean {
+      if (!manual && !method.idleSafe) return false;
+      // Like run, check both recurring and first-batch requirements before scaling.
+      for (const input of edgesForMethod(method).needs) {
+        if (!available.has(input) && !hasSavedStarter(method, input)) return false;
+      }
+      return true;
+    }
+
+    if (!grounded(parent)) return;
+    const { inputs } = steadyFlow(parent);
+    for (const id in inputs) {
+      // A later batch can scale even a sub-epsilon requirement into a deficit.
+      if (!(inputs[id]! > 0) || !available.has(id)) continue;
+      const anchors = anchorsFor(manual);
+      const cyclic = anchors.cyclic(id);
+      for (const source of sourcesForUnit(id, manual)) {
+        const rate = source.outputs[id]! - (source.inputs[id] ?? 0);
+        if (!(rate > 0) || !grounded(source)) continue;
+        // acquire normalizes to one unit except for a sole shop. jointSupplies
+        // can also use a smaller count that passes a different anchor check.
+        if (cyclic && !(source.sourceKind === "shop" && byItem.get(id)?.length === 1) &&
+          !anchors.allows(id, source, EMPTY.stock, 1 / rate, false)) {
+          let joint = false;
+          for (const other in inputs) {
+            if (other !== id && inputs[other]! > 0 && (source.outputs[other] ?? 0) > (source.inputs[other] ?? 0)) {
+              joint = true;
+              break;
+            }
+          }
+          if (!joint) continue;
+        }
+        yield source;
+      }
+    }
+  }
+
 
 
   function hasAcyclicOpeningPrices(): boolean {
@@ -552,8 +781,7 @@ function createIndex(snapshot: CompletionSnapshot): {
   function price(id: string, visiting?: Set<string>): number {
     const known = cash.get(id);
     if (known !== undefined) return known;
-    const sale = snapshot.items[id]?.sellsForGp ?? 0;
-    const direct = Number.isFinite(sale) && sale > 0 ? sale : 0;
+    const direct = saleRate(snapshot, id);
     const contents = opening.get(id);
     if (!contents) {
       cash.set(id, direct);
@@ -570,18 +798,116 @@ function createIndex(snapshot: CompletionSnapshot): {
     return best;
   }
 
-  function saleValue(stock: Quantities): number {
+  function saleValue(stock: Quantities, mode?: "recurring" | "direct"): number {
     let value = 0;
-    for (const item in stock) if (stock[item]! > 0) value += stock[item]! * price(item);
+    for (const item in stock) {
+      const quantity = stock[item]!;
+      if (!(quantity > 0)) continue;
+      if (mode === "direct" || (!mode && hasWoodcuttingSaleBonus(snapshot, item))) {
+        value += directStackSaleGp(snapshot, item, quantity);
+      } else {
+        // Pooling sales across batches loses at most 0.5 GP per boosted log type per sale.
+        // Even an integer mean cannot determine a finite stack's probability of odd parity.
+        value += quantity * price(item);
+      }
+    }
     return value;
   }
 
-  function cachedSaleValue(stock: Quantities): number {
+  function cachedSaleValue(stock: Quantities, stats?: CurrentSupplyOptions["frontierStats"]): number {
+    if (stats) stats.saleLookups++;
     let value = saleValues.get(stock);
     if (value !== undefined) return value;
-    value = saleValue(stock);
+    if (stats) stats.saleCacheMisses++;
+    // Supply frontiers carry mean flows; reserved inputs and the upper hull use these same linear rates.
+    value = saleValue(stock, "recurring");
     saleValues.set(stock, value);
     return value;
+  }
+
+  // Combat suppliers often return the same long, ordered loot tables with different
+  // quantities. Resolve their shared items once per pair of layouts, not once per
+  // pair of plans. Keep the original enumeration order for floating-point sales.
+  function stockJoins() {
+    const layouts = new Map<string, StockLayout>();
+    const units = new WeakMap<Quantities, StockVector>();
+
+    function vector(stock: Quantities): StockVector {
+      const ids = Object.keys(stock);
+      const key = JSON.stringify(ids);
+      let layout = layouts.get(key);
+      if (!layout) {
+        // Array-index keys sort ahead of ordinary properties even when appended.
+        // Use the ordinary sale pass for such a table.
+        const prices = ids.some((id) => id === "__proto__" || Number.isInteger(Number(id)))
+          ? [] : ids.map((id) => price(id));
+        layout = { ids, positions: new Map(ids.map((id, i) => [id, i])), prices, joins: new WeakMap() };
+        if (layouts.size >= 512) layouts.clear();
+        layouts.set(key, layout);
+      }
+      return { layout, quantities: ids.map((id) => stock[id]!) };
+    }
+
+    return (outside: Quantities) => {
+      const left = vector(outside);
+      const a = left.layout;
+      return (stock: Quantities, scale: number) => {
+        let right = units.get(stock);
+        if (!right) units.set(stock, right = vector(stock));
+        const b = right.layout;
+        if (a.prices.length !== a.ids.length || b.prices.length !== b.ids.length) {
+          const result = { ...outside };
+          addQuantities(result, stock, scale);
+          return result;
+        }
+        let join = a.joins.get(b);
+        if (!join) {
+          const overlap = a.ids.map((id) => b.positions.get(id) ?? -1);
+          const extra: number[] = [];
+          for (let i = 0; i < b.ids.length; i++) if (!a.positions.has(b.ids[i]!)) extra.push(i);
+          join = { overlap, extra };
+          a.joins.set(b, join);
+        }
+        const result: Record<string, number> = {};
+        let sale = 0;
+        for (let i = 0; i < a.ids.length; i++) {
+          const j = join.overlap[i]!;
+          const q = j < 0 ? left.quantities[i]! : left.quantities[i]! + right.quantities[j]! * scale;
+          if (j >= 0 && !(q > SUPPLY_EPSILON)) continue;
+          result[a.ids[i]!] = q;
+          if (q > 0) sale += q * a.prices[i]!;
+        }
+        for (const j of join.extra) {
+          const q = right.quantities[j]! * scale;
+          if (!(q > SUPPLY_EPSILON)) continue;
+          result[b.ids[j]!] = q;
+          sale += q * b.prices[j]!;
+        }
+        saleValues.set(result, sale);
+        return result;
+      };
+    };
+  }
+
+  const shopSignatures = new WeakMap<CurrentSupplyPlan, string>();
+  function shopSignature(plan: CurrentSupplyPlan): string {
+    // Do not force a lazy step array for every rejected plan without a purchase.
+    if (plan instanceof ScaledSupply ? !plan.hasShop : !stepsLink(plan)?.hasShop) return "[]";
+    const cached = shopSignatures.get(plan);
+    if (cached !== undefined) return cached;
+    const counts = new Map<string, number>();
+    for (const step of plan.steps) {
+      if (step.method.sourceKind !== "shop" || step.method.hours > 0) continue;
+      counts.set(step.method.id, (counts.get(step.method.id) ?? 0) + step.batches);
+    }
+    const signature = JSON.stringify([...counts].sort(([a], [b]) => a.localeCompare(b)));
+    shopSignatures.set(plan, signature);
+    return signature;
+  }
+
+  function winsOnValue(a: CurrentSupplyPlan, b: CurrentSupplyPlan, netA: number, netB: number, strict: boolean) {
+    return netA + SUPPLY_EPSILON >= netB &&
+      (strict || netA > netB + SUPPLY_EPSILON || compareSteps(a, b) <= 0);
   }
 
   function dominates(
@@ -590,20 +916,41 @@ function createIndex(snapshot: CompletionSnapshot): {
     keep: ReadonlySet<string>,
     options: CurrentSupplyOptions,
   ): boolean {
+    const stats = options.frontierStats;
+    if (stats) {
+      stats.comparisons++;
+      if (options.economy) stats.economyComparisons++;
+    }
     const timeA = options.economy ? a.batchHours : a.activeHours;
     const timeB = options.economy ? b.batchHours : b.activeHours;
+    // Fractional pack accounting is not a proof that whole-purchase startup costs agree.
+    if (options.economy && shopSignature(a) !== shopSignature(b)) return false;
     if ((!a.idleSafe && b.idleSafe) || timeA > timeB || (!options.economy && a.passiveHours > b.passiveHours) ||
-      (options.discrete && a.startingGp > b.startingGp)) return false;
-    if (options.cashFirstForecast && !options.economy &&
+      ((options.discrete || options.economy) && a.startingGp > b.startingGp)) {
+      if (stats) stats.rejectBasic++;
+      return false;
+    }
+    // Cash is an independent dominance requirement outside economy mode.
+    // Keep the instrumented order, and only skip price evaluation when its cache is order-independent.
+    if (!options.economy && !stats &&
       !(a.gp - a.gpCost >= b.gp - b.gpCost) && hasAcyclicOpeningPrices()) return false;
     let strict = timeA < timeB || (!options.economy && a.passiveHours < b.passiveHours) ||
-      (a.idleSafe && !b.idleSafe) || (options.discrete && a.startingGp < b.startingGp);
-    let saleA = options.economy ? cachedSaleValue(a.stock) : 0;
-    let saleB = options.economy ? cachedSaleValue(b.stock) : 0;
+      (a.idleSafe && !b.idleSafe) || ((options.discrete || options.economy) && a.startingGp < b.startingGp);
+    const nonEconomyStats = stats && !options.economy ? stats : undefined;
+    let strictWithoutStock = Boolean(nonEconomyStats && strict);
+    let saleA = options.economy ? cachedSaleValue(a.stock, stats) : 0;
+    let saleB = options.economy ? cachedSaleValue(b.stock, stats) : 0;
     for (const id of keep) {
       const qb = b.stock[id] ?? 0;
       if (!(qb > 0)) continue;
-      if ((a.stock[id] ?? 0) + SUPPLY_EPSILON < qb) return false;
+      if ((a.stock[id] ?? 0) + SUPPLY_EPSILON < qb) {
+        if (stats) stats.rejectStock++;
+        if (nonEconomyStats && a.gp - a.gpCost < b.gp - b.gpCost) {
+          nonEconomyStats.cashRejectAfterBasic++;
+          nonEconomyStats.cashRejectAlsoStock++;
+        }
+        return false;
+      }
       if (options.economy) saleB -= qb * price(id);
     }
     for (const id of keep) {
@@ -612,39 +959,246 @@ function createIndex(snapshot: CompletionSnapshot): {
       if (qa > (b.stock[id] ?? 0) + SUPPLY_EPSILON) strict = true;
       if (options.economy) saleA -= qa * price(id);
     }
+    const stockStrictChecks = nonEconomyStats ? keep.size : 0;
+    if (nonEconomyStats) nonEconomyStats.stockStrictChecks += stockStrictChecks;
     if (options.goals) {
       for (const skillId of options.goals) {
         const xpA = a.xp[skillId] ?? 0;
         const xpB = b.xp[skillId] ?? 0;
-        if (xpA + SUPPLY_EPSILON < xpB) return false;
-        if (xpA > xpB + SUPPLY_EPSILON) strict = true;
+        if (xpA + SUPPLY_EPSILON < xpB) {
+          if (stats) stats.rejectXp++;
+          if (nonEconomyStats) {
+            nonEconomyStats.avoidableStockStrictChecks += stockStrictChecks;
+            if (a.gp - a.gpCost < b.gp - b.gpCost) {
+              nonEconomyStats.cashRejectAfterBasic++;
+              nonEconomyStats.cashRejectAlsoXp++;
+            }
+          }
+          return false;
+        }
+        if (xpA > xpB + SUPPLY_EPSILON) {
+          strict = true;
+          if (nonEconomyStats) strictWithoutStock = true;
+        }
       }
     }
     // Reserved stock is not cash until the parent chain has met its demand.
+    let passed: boolean;
     if (options.economy) {
       const netA = a.gp - a.gpCost + saleA;
       const netB = b.gp - b.gpCost + saleB;
-      return netA + SUPPLY_EPSILON >= netB &&
-        (strict || netA > netB + SUPPLY_EPSILON || compareSteps(a, b) <= 0);
+      passed = winsOnValue(a, b, netA, netB, strict ?? false);
+    } else {
+      saleA = cachedSaleValue(a.stock, stats);
+      saleB = cachedSaleValue(b.stock, stats);
+      const cashA = a.gp - a.gpCost;
+      const cashB = b.gp - b.gpCost;
+      passed = cashA >= cashB && saleA >= saleB &&
+        (strict || cashA > cashB || saleA > saleB || compareSteps(a, b) <= 0);
+      if (nonEconomyStats) {
+        if (cashA < cashB) {
+          nonEconomyStats.cashRejectAfterBasic++;
+          nonEconomyStats.cashRejectWithSale++;
+        }
+        if (a.stock === b.stock) nonEconomyStats.sameStockSalePairs++;
+        if (!(cashA >= cashB && saleA >= saleB) || strictWithoutStock ||
+          cashA > cashB || saleA > saleB) {
+          nonEconomyStats.avoidableStockStrictChecks += stockStrictChecks;
+        }
+      }
     }
-    saleA = cachedSaleValue(a.stock);
-    saleB = cachedSaleValue(b.stock);
-    const cashA = a.gp - a.gpCost;
-    const cashB = b.gp - b.gpCost;
-    return cashA >= cashB && saleA >= saleB &&
-      (strict || cashA > cashB || saleA > saleB || compareSteps(a, b) <= 0);
+    if (stats) {
+      if (passed) stats.passes++;
+      else stats.rejectValue++;
+    }
+    return passed;
   }
 
-  function keepPlan(
-    frontier: CurrentSupplyPlan[],
+  // Each frontier has one fixed set of reserved items (for residuals, one missing-item
+  // key). Project just those quantities once instead of probing entire loot tables
+  // for every pair. The result stays in insertion order; only this secondary
+  // index is ordered by time, with stable ties for the hull's time sort.
+  function indexEconomyFrontier(
+    plans: CurrentSupplyPlan[], reserve: ReadonlySet<string>, ranked: boolean,
+  ): EconomyFrontierIndex {
+    const ids = [...reserve];
+    const prices = ranked ? ids.map((id) => price(id)) : [];
+    interface Entry { plan: CurrentSupplyPlan; stock: number[]; net: number }
+    function project(plan: CurrentSupplyPlan): Entry {
+      const stock = ids.map((id) => plan.stock[id] ?? 0);
+      let sale = 0;
+      if (ranked) {
+        // Preserve the exact subtraction order of dominates, including the
+        // final cash addition. The hull separately values the full basket.
+        sale = cachedSaleValue(plan.stock);
+        for (let i = 0; i < stock.length; i++) if (stock[i]! > 0) sale -= stock[i]! * prices[i]!;
+      }
+      return { plan, stock, net: plan.gp - plan.gpCost + sale };
+    }
+    interface Block { entries: Entry[]; min: number; max: number }
+    const groups = new Map<string, Block[]>();
+    function bounds(entries: Entry[]): Block {
+      let min = Infinity;
+      let max = -Infinity;
+      for (const { stock } of entries) {
+        min = Math.min(min, stock[0] ?? 0);
+        max = Math.max(max, stock[0] ?? 0);
+      }
+      return { entries, min, max };
+    }
+    function record(entry: Entry) {
+      const plan = entry.plan;
+      const key = shopSignature(plan);
+      let group = groups.get(key);
+      if (!group) groups.set(key, group = []);
+      if (!group.length) {
+        group.push(bounds([entry]));
+        return;
+      }
+      // Insert after every equal-time entry, including ties across a split.
+      let lo = 0;
+      let hi = group.length;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (group[mid]!.entries[0]!.plan.batchHours <= plan.batchHours) lo = mid;
+        else hi = mid;
+      }
+      const block = group[lo]!;
+      const entries = block.entries;
+      let pos = entries.length;
+      while (pos > 0 && entries[pos - 1]!.plan.batchHours > plan.batchHours) pos--;
+      entries.splice(pos, 0, entry);
+      if (entries.length > 64) {
+        const right = entries.splice(32);
+        group.splice(lo, 1, bounds(entries), bounds(right));
+      } else {
+        block.min = Math.min(block.min, entry.stock[0] ?? 0);
+        block.max = Math.max(block.max, entry.stock[0] ?? 0);
+      }
+    }
+    for (const plan of plans) record(project(plan));
+
+    let pending: Entry;
+    let pivot = 0;
+    const peers: CurrentSupplyPlan[] = [];
+    const dominated: CurrentSupplyPlan[] = [];
+    return {
+      ranked, dominated,
+      select(path: CurrentSupplyPlan) {
+        peers.length = dominated.length = 0;
+        pending = project(path);
+        const group = groups.get(shopSignature(path));
+        if (!group) return peers;
+        const quantities = pending.stock;
+        const q = quantities[0] ?? 0;
+        // Reuse the last decisive secondary item for this scan. Learn the next
+        // one below without changing the projection or sale subtraction order.
+        const other = pivot;
+        const q2 = quantities[other] ?? 0;
+        for (const { entries, min, max } of group) {
+          // A strictly faster block with too little of one required item
+          // cannot dominate, be dominated, or share this path's hull.
+          // Check subtraction separately: epsilon addition may round differently.
+          if ((q > 0 && max + SUPPLY_EPSILON < q && q - max > SUPPLY_EPSILON &&
+              entries[entries.length - 1]!.plan.batchHours < path.batchHours) ||
+            (min > 0 && q + SUPPLY_EPSILON < min && min - q > SUPPLY_EPSILON &&
+              entries[0]!.plan.batchHours > path.batchHours)) continue;
+          for (const { plan, stock, net } of entries) {
+            if (plan.batchHours < path.batchHours) {
+              if (q > 0 && stock[0]! + SUPPLY_EPSILON < q && q - stock[0]! > SUPPLY_EPSILON) continue;
+              if (q2 > 0 && stock[other]! + SUPPLY_EPSILON < q2 && q2 - stock[other]! > SUPPLY_EPSILON) continue;
+            } else if (plan.batchHours > path.batchHours) {
+              if (stock[0]! > 0 && q + SUPPLY_EPSILON < stock[0]! && stock[0]! - q > SUPPLY_EPSILON) continue;
+              if (stock[other]! > 0 && q2 + SUPPLY_EPSILON < stock[other]! && stock[other]! - q2 > SUPPLY_EPSILON) continue;
+            }
+            let earlier = !(plan.batchHours > path.batchHours);
+            let later = !(path.batchHours > plan.batchHours);
+            let same = true;
+            for (let i = 0; i < ids.length; i++) {
+              const a = stock[i]!;
+              const b = quantities[i]!;
+              if (b > 0 && a + SUPPLY_EPSILON < b) earlier = false;
+              if (a > 0 && b + SUPPLY_EPSILON < a) later = false;
+              if (Math.abs(a - b) > SUPPLY_EPSILON) same = false;
+              if (!earlier && !later && !same) {
+                if (i > 0) pivot = i;
+                break;
+              }
+            }
+            if (!earlier && !later && !same) continue;
+            if (!ranked) {
+              peers.push(plan);
+              continue;
+            }
+            // A failed reverse comparison means a strict time or stock
+            // advantage. Use the two directional epsilon tests above, not
+            // `same`: the hull uses subtraction, which can round differently.
+            const equalCosts = plan.startingGp === path.startingGp && plan.idleSafe === path.idleSafe;
+            if (earlier && (plan.idleSafe || !path.idleSafe) && plan.startingGp <= path.startingGp &&
+              winsOnValue(plan, path, net, pending.net, !later || !equalCosts)) return undefined;
+            // Do not evict anything until the path survives every incumbent.
+            if (later && (path.idleSafe || !plan.idleSafe) && path.startingGp <= plan.startingGp &&
+              winsOnValue(path, plan, pending.net, net, !earlier || !equalCosts)) dominated.push(plan);
+            else if (same && equalCosts) peers.push(plan);
+          }
+        }
+        return peers;
+      },
+      append() {
+        plans.push(pending.plan);
+        record(pending);
+      },
+      remove(plan: CurrentSupplyPlan) {
+        plans.splice(plans.indexOf(plan), 1);
+        const group = groups.get(shopSignature(plan))!;
+        for (let i = 0; i < group.length; i++) {
+          const { entries } = group[i]!;
+          const pos = entries.findIndex((entry) => entry.plan === plan);
+          if (pos < 0) continue;
+          entries.splice(pos, 1);
+          if (!entries.length) group.splice(i, 1);
+          else group[i] = bounds(entries);
+          break;
+        }
+      },
+    };
+  }
+
+  function insertPlan(
+    plans: CurrentSupplyPlan[],
     path: CurrentSupplyPlan,
     reserve: ReadonlySet<string>,
     options: CurrentSupplyOptions,
+    index?: EconomyFrontierIndex,
   ): boolean {
-    if (frontier.some((old) => dominates(old, path, reserve, options))) return false;
-    for (let i = frontier.length - 1; i >= 0; i--) {
-      if (dominates(path, frontier[i]!, reserve, options)) frontier.splice(i, 1);
+    const stats = options.frontierStats;
+    if (stats) {
+      const size = plans.length;
+      stats.candidateCount++;
+      stats.sizeSum += size;
+      stats.sizeMax = Math.max(stats.sizeMax, size);
+      if (size < 32) stats.size0To31++;
+      else if (size < 256) stats.size32To255++;
+      else if (size < 2048) stats.size256To2047++;
+      else stats.size2048Plus++;
     }
+    const frontier = index ? index.select(path) : plans;
+    if (!frontier) return false;
+    if (index?.ranked) {
+      for (const old of index.dominated) index.remove(old);
+    } else {
+      if (frontier.some((old) => dominates(old, path, reserve, options))) {
+        if (stats) stats.candidateRejectDominated++;
+        return false;
+      }
+      for (let i = frontier.length - 1; i >= 0; i--) {
+        if (dominates(path, frontier[i]!, reserve, options)) {
+          index?.remove(frontier[i]!);
+          frontier.splice(i, 1);
+        }
+      }
+    }
+    index?.append();
     frontier.push(path);
     if (!options.economy || frontier.length < 3) return true;
 
@@ -652,13 +1206,14 @@ function createIndex(snapshot: CompletionSnapshot): {
     // and reserved stock are added. This avoids a Cartesian product of equivalent
     // suppliers without putting a fixed limit on the time/GP trade-off search.
     const group = (candidate: CurrentSupplyPlan) => {
-      if (candidate.idleSafe !== path.idleSafe) return false;
+      if (candidate.idleSafe !== path.idleSafe || candidate.startingGp !== path.startingGp ||
+          shopSignature(candidate) !== shopSignature(path)) return false;
       for (const id of reserve) {
         if (Math.abs((candidate.stock[id] ?? 0) - (path.stock[id] ?? 0)) > SUPPLY_EPSILON) return false;
       }
       return true;
     };
-    const same = frontier.filter(group);
+    const same = index?.ranked ? frontier : frontier.filter(group);
     if (same.length < 3) return true;
     same.sort((a, b) => a.batchHours - b.batchHours);
     const hull: CurrentSupplyPlan[] = [];
@@ -679,9 +1234,14 @@ function createIndex(snapshot: CompletionSnapshot): {
     }
     if (!discarded.size) return true;
     for (let i = frontier.length - 1; i >= 0; i--) {
-      if (discarded.has(frontier[i]!)) frontier.splice(i, 1);
+      if (discarded.has(frontier[i]!)) {
+        index?.remove(frontier[i]!);
+        frontier.splice(i, 1);
+      }
     }
-    return !discarded.has(path);
+    const kept = !discarded.has(path);
+    if (stats && !kept) stats.candidateRejectHull++;
+    return kept;
   }
 
   function* solve(method: CurrentMethod, options: CurrentSupplyOptions = {}): CurrentSupplySearch {
@@ -700,7 +1260,23 @@ function createIndex(snapshot: CompletionSnapshot): {
     const dependenciesFor = (id: string) => supplierDependencies(id, manual, available, options.stock, discrete);
     const activeItems = new Set<string>();
     const exactSupplies: SupplyMemo = { entries: new Map(), size: 0 };
+    const unitBudget = Math.max(4096, indexed.size * 160);
     const required = new Set(options.reserve);
+    let wide: WeakMap<CurrentSupplyPlan[], EconomyFrontierIndex> | undefined;
+    let joins: StockJoinFactory | undefined;
+    let joinPrices = saleValues;
+
+    function keepPlan(plans: CurrentSupplyPlan[], path: CurrentSupplyPlan, reserve: ReadonlySet<string>) {
+      let index = wide?.get(plans);
+      // A cyclic chest price can depend on which plan is priced first. Do not
+      // skip even a losing comparison there. Small frontiers need no index.
+      if (!index && options.economy && plans.length >= WIDE_FRONTIER && hasAcyclicOpeningPrices()) {
+        index = indexEconomyFrontier(plans, reserve, !options.goals && !options.frontierStats);
+        (wide ??= new WeakMap()).set(plans, index);
+      }
+      return insertPlan(plans, path, reserve, options, index);
+    }
+
     let start = EMPTY;
     const carriedOutsideSearch: Record<string, number> = {};
     if (options.stock) {
@@ -752,7 +1328,21 @@ function createIndex(snapshot: CompletionSnapshot): {
         if (options.discrete) for (const id in target.firstBatchInputs) {
           if (!(id in demand)) demand[id] = target.firstBatchInputs![id]!;
         }
-        states = yield* prepare(demand, from, keep, anchoredProduct);
+        // Only a root demand starts with no stock, no active ancestors and
+        // no reserved outputs. Preserve key order: supplier traversal uses it.
+        const basketKey = anchorEconomy && target === method && from === EMPTY && !activeItems.size &&
+          hasAcyclicOpeningPrices() ? JSON.stringify([mode, demand]) : undefined;
+        const prepared = basketKey && baskets.entries.get(basketKey);
+        if (prepared) {
+          states = prepared.plans.slice();
+        } else {
+          states = yield* prepare(demand, from, keep, anchoredProduct);
+          if (basketKey && states.length) {
+            rememberSupplyPlans(baskets, basketKey, states, Math.max(4096, indexed.size * 16));
+            // The final action below replaces elements, never the input plans.
+            if (baskets.entries.has(basketKey)) states = states.slice();
+          }
+        }
       }
       for (let i = 0; i < states.length; i++) {
         const state = states[i]!;
@@ -761,7 +1351,7 @@ function createIndex(snapshot: CompletionSnapshot): {
         addQuantities(stock, flow.outputs, count);
         const active = target.lane === "active" ? target.hours : (target.activityHours ?? 0);
         const xp = { ...state.xp };
-        addQuantities(xp, target.xp, count);
+        if (!target.xpTransitionBlocker) addQuantities(xp, target.xp, count);
         states[i] = withSteps({
           activeHours: state.activeHours + active * count,
           passiveHours: state.passiveHours + (target.lane === "passive" ? target.hours * count : 0),
@@ -775,7 +1365,7 @@ function createIndex(snapshot: CompletionSnapshot): {
           stock,
           xp,
           idleSafe: state.idleSafe && target.idleSafe,
-        }, appendSteps(state, [{ method: target, batches: count }]));
+        }, appendSteps(stepsLink(state), [{ method: target, batches: count }]));
       }
       return states;
     }
@@ -850,7 +1440,7 @@ function createIndex(snapshot: CompletionSnapshot): {
       })) return [];
       const frontier = seen.get(progress);
       if (frontier) {
-        if (!keepPlan(frontier, from, useful, options)) return [];
+        if (!keepPlan(frontier, from, useful)) return [];
       } else seen.set(progress, [from]);
       if (!old.length) onPath.set(progress, old);
       old.push(from);
@@ -885,13 +1475,22 @@ function createIndex(snapshot: CompletionSnapshot): {
           }
         }
         const paths = yield* acquire(id, demand[id]!, from, preserve);
-        for (const path of paths) {
-          const prepared = yield path;
-          for (const full of prepared) keepPlan(solutions, full, keep, options);
+        // A supplier may have consumed a previously filled ingredient. Only
+        // a fully funded basket can go straight to dominance testing, before
+        // expanding the residual frame or realizing its deferred XP and steps.
+        nextPath: for (const path of paths) {
+          for (const item in demand) {
+            if (demand[item]! > (path.stock[item] ?? 0) + SUPPLY_EPSILON) {
+              const prepared = yield path;
+              for (const full of prepared) keepPlan(solutions, full, keep);
+              continue nextPath;
+            }
+          }
+          keepPlan(solutions, path, keep);
         }
         if (missing.length > 1) for (const path of yield* jointSupplies(id, demand, missing, from, preserve)) {
           const prepared = yield path;
-          for (const full of prepared) keepPlan(solutions, full, keep, options);
+          for (const full of prepared) keepPlan(solutions, full, keep);
         }
       }
       old.pop();
@@ -927,7 +1526,7 @@ function createIndex(snapshot: CompletionSnapshot): {
           if (cyclic && !(discrete && stockCanRun(producer, starterStock, count) && stockCanRun(producer, from.stock, count)) &&
             !anchors.allows(id, producer, EMPTY.stock, count, discrete)) continue;
           for (const path of yield* run(producer, count, from, keep, cyclic ? id : undefined)) {
-            keepPlan(paths, path, keep, options);
+            keepPlan(paths, path, keep);
           }
         }
       }
@@ -935,7 +1534,9 @@ function createIndex(snapshot: CompletionSnapshot): {
       return paths;
     }
 
-    function* acquire(id: string, amount: number, from: CurrentSupplyPlan, keep: ReadonlySet<string>): Generator<void, CurrentSupplyPlan[]> {
+    function* acquire(
+      id: string, amount: number, from: CurrentSupplyPlan, keep: ReadonlySet<string>,
+    ): Generator<void, CurrentSupplyPlan[]> {
       const short = amount - (from.stock[id] ?? 0);
       if (short <= SUPPLY_EPSILON) return [from];
       if (activeItems.has(id) || !available.has(id)) return [];
@@ -959,7 +1560,11 @@ function createIndex(snapshot: CompletionSnapshot): {
         ? dependencies.directYields.has(item) || (dependencies.yields.has(item) && !anchors.cyclic(item))
         : dependencies.yields.has(item)) || item in inside).sort();
       const context = [id, retained];
-      const cache = scaleUnit ? units : exactSupplies;
+      // Direct requests have no active cycle exclusions. Keep the exact key:
+      // sibling obligations can still reserve different outputs.
+      const shared = anchorEconomy && !activeItems.size && !stockIds.length &&
+        (inputConsumers.get(id) ?? 0) > 1 && hasAcyclicOpeningPrices();
+      const cache = shared ? sharedUnits : scaleUnit ? units : exactSupplies;
       const key = scaleUnit
         ? JSON.stringify([mode, Boolean(options.economy), stockIds.map((item) => [item, inside[item]! / unitSize]), ...context])
         : JSON.stringify([amount, stockIds.map((item) => [item, inside[item]]), ...context]);
@@ -969,14 +1574,27 @@ function createIndex(snapshot: CompletionSnapshot): {
         const seed = stockIds.length ? { ...EMPTY, stock: inside } : EMPTY;
         cached = yield* searchSuppliers(id, scaleUnit ? 1 : amount, scaleUnit ? 1 : short, seed, new Set(retained));
         if (!scaleUnit || cached.length) {
-          rememberSupplyPlans(cache, key, cached, Math.max(4096, indexed.size * (scaleUnit ? 160 : 32)));
+          const capacity = shared ? unitBudget / 2 :
+            scaleUnit ? unitBudget - sharedUnits.size : Math.max(4096, indexed.size * 32);
+          rememberSupplyPlans(cache, key, cached, capacity);
+          if (shared) trimSupplyMemo(units, unitBudget - sharedUnits.size);
         }
       }
       const scale = scaleUnit ? unitSize : 1;
       if (scale === 1 && from === EMPTY) return [...cached];
+      // Only pre-price a merge when pricing cannot depend on traversal order.
+      // Leave the diagnostic path's lazy sale-cache observations unchanged.
+      if (joinPrices !== saleValues) {
+        joins = undefined;
+        joinPrices = saleValues;
+      }
+      const merge = anchorEconomy && !options.frontierStats && cached.length > 1 && hasAcyclicOpeningPrices()
+        ? (joins ??= stockJoins())(outside) : undefined;
+      const defer = options.economy && !options.goals && !options.frontierStats && hasAcyclicOpeningPrices();
       return cached.map((unit) => {
-        const stock = { ...outside };
-        addQuantities(stock, unit.stock, scale);
+        const stock = merge ? merge(unit.stock, scale) : { ...outside };
+        if (!merge) addQuantities(stock, unit.stock, scale);
+        if (defer) return new ScaledSupply(from, unit, scale, stock);
         const xp = { ...from.xp };
         addQuantities(xp, unit.xp, scale);
         return withSteps({
@@ -989,7 +1607,7 @@ function createIndex(snapshot: CompletionSnapshot): {
           stock,
           xp,
           idleSafe: from.idleSafe && unit.idleSafe,
-        }, appendSteps(from, scale === 1 ? unit.steps : unit.steps.map(
+        }, appendSteps(stepsLink(from), scale === 1 ? unit.steps : unit.steps.map(
           ({ method, batches }) => ({ method, batches: batches * scale }),
         )));
       });
@@ -1015,7 +1633,7 @@ function createIndex(snapshot: CompletionSnapshot): {
         if (cyclic && !(discrete && stockCanRun(source, starterStock, count) && stockCanRun(source, from.stock, count)) &&
           !anchors.allows(id, source, EMPTY.stock, count, discrete)) continue;
         for (const path of yield* run(source, count, from, keep, cyclic ? id : undefined)) {
-          if ((path.stock[id] ?? 0) + SUPPLY_EPSILON >= amount) keepPlan(frontier, path, keep, options);
+          if ((path.stock[id] ?? 0) + SUPPLY_EPSILON >= amount) keepPlan(frontier, path, keep);
         }
       }
       activeItems.delete(id);
@@ -1051,26 +1669,42 @@ function createIndex(snapshot: CompletionSnapshot): {
     return result;
   }
 
+  function recordInput(id: string): void {
+    inputConsumers.set(id, (inputConsumers.get(id) ?? 0) + 1);
+  }
+
   return {
     methods: {
       candidates,
       forSkill: (id) => bySkill.get(id) ?? NONE,
       producing: (id) => byItem.get(id) ?? NONE,
+      gpSuppliers,
       solve,
       saleValue,
+      hasAcyclicOpeningPrices,
     },
-    add(method) {
-      if (indexed.has(method.id) || !validMethod(method)) return;
+    add(method, prepared) {
+      if (indexed.has(method.id) || (!prepared && !validMethod(method))) return;
       for (const id of method.leadSkillIds) if (!isBaseId(id) || !snapshot.skills[id]?.unlocked) return;
       for (const id in method.minimumLevels) if ((snapshot.skills[id]?.level ?? 0) < method.minimumLevels[id]!) return;
       indexed.set(method.id, method);
-      for (const id in method.inputs) if (method.inputs[id]! > SUPPLY_EPSILON) inputIds.add(id);
-      for (const id in method.firstBatchInputs) if (method.firstBatchInputs![id]! > SUPPLY_EPSILON) inputIds.add(id);
+      if (prepared) {
+        for (const id of prepared.inputs) recordInput(id);
+      } else {
+        for (const id in method.inputs) if (method.inputs[id]! > SUPPLY_EPSILON) recordInput(id);
+        for (const id in method.firstBatchInputs) {
+          if (method.firstBatchInputs![id]! > SUPPLY_EPSILON && !((method.inputs[id] ?? 0) > SUPPLY_EPSILON)) recordInput(id);
+        }
+      }
       if (repeatable.size) {
         repeatable.clear();
         recurring.clear();
         units.entries.clear();
         units.size = 0;
+        sharedUnits.entries.clear();
+        sharedUnits.size = 0;
+        baskets.entries.clear();
+        baskets.size = 0;
         seeded = new WeakMap();
         seedClosures.clear();
         supplierNodes = new WeakMap();
@@ -1093,16 +1727,26 @@ function createIndex(snapshot: CompletionSnapshot): {
           if (method.xp[id]! > 0 && !method.leadSkillIds.includes(id)) indexBy(bySkill, id, method);
         }
       }
-      for (const id in method.outputs) if (method.outputs[id]! > 0) indexBy(byItem, id, method);
+      if (!method.progressionBlocker) {
+        if (prepared) {
+          for (const id of prepared.outputs) indexBy(byItem, id, method);
+        } else {
+          for (const id in method.outputs) if (method.outputs[id]! > 0) indexBy(byItem, id, method);
+        }
+      }
     },
   };
 }
 
 /** Build the same index from pre-evaluated methods without resampling rates. */
-export function indexCurrentMethods(snapshot: CompletionSnapshot, candidates: Iterable<CurrentMethod>): CurrentMethods {
+export function indexCurrentMethods(
+  snapshot: CompletionSnapshot,
+  candidates: Iterable<CurrentMethod>,
+  options?: { includeTransformations?: boolean }
+): CurrentMethods {
   const { methods, add } = createIndex(snapshot);
   for (const method of candidates) add(method);
-  for (const method of transformations(snapshot)) add(method);
+  if (options?.includeTransformations !== false) for (const method of transformations(snapshot)) add(method);
   return methods;
 }
 
@@ -1110,8 +1754,10 @@ export interface CurrentMethodChanges {
   previous: CurrentMethods;
   /** Skills whose mechanical rates or availability changed; include externally affected skills. */
   skills: ReadonlySet<string>;
-  /** Combat setup and eligibility share a loadout across encounters. */
-  combat: boolean;
+  /** Combat setup and eligibility share a loadout; "omit" is only for strict progression with combat XP goals complete. */
+  combat: boolean | "omit";
+  /** Caller guarantees item, shop and dungeon tables are immutable across this refresh and its predecessor. */
+  immutableCatalog?: true;
   /** Cumulative effects of acquired upgrades, beyond saved live modifiers. */
   mods?: SimModifiers;
 }
@@ -1122,7 +1768,11 @@ export function createCurrentMethodsJob(
   changes?: CurrentMethodChanges,
 ): CurrentMethodsJob {
   const { methods, add } = createIndex(snapshot);
+  // Only reuse prepared edges from a completed job. Recheck ID conflicts:
+  // the new candidate prefix may differ.
+  let preparedEdge: PreparedTransformation | undefined;
   const sources = (function* () {
+    const previous = changes?.immutableCatalog && completedTransformations.get(changes.previous);
     if (changes) {
       for (const old of changes.previous.candidates) {
         const combat = old.id.startsWith("combat:");
@@ -1137,20 +1787,51 @@ export function createCurrentMethodsJob(
         yield withCurrentSkillingPotionUpkeep(snapshot, method, changes?.mods);
       }
     }
-    if (!changes || changes.combat) yield* currentCombatMethods(snapshot, config, changes?.mods);
-    yield* transformations(snapshot);
+    if (!changes || changes.combat === true) {
+      yield* currentCombatMethods(snapshot, config, changes?.mods);
+    }
+    if (previous && sameTransformationGates(previous, snapshot)) {
+      for (const prepared of previous.methods) {
+        preparedEdge = prepared;
+        yield prepared?.method;
+      }
+      completedTransformations.set(methods, previous);
+      return;
+    }
+    const levels = new Map<string, number>();
+    for (const id in snapshot.skills) {
+      const skill = snapshot.skills[id]!;
+      if (skill.unlocked) levels.set(id, skill.level);
+    }
+    const edges: TransformationCache["methods"] = [];
+    for (const method of transformations(snapshot)) {
+      // Retain the source's position even if the catalog supplied malformed costs.
+      const prepared = validMethod(method) ? {
+        method,
+        inputs: Object.keys(method.inputs).filter((id) => method.inputs[id]! > SUPPLY_EPSILON),
+        outputs: Object.keys(method.outputs).filter((id) => method.outputs[id]! > 0),
+      } : undefined;
+      edges.push(prepared);
+      preparedEdge = prepared;
+      yield prepared?.method;
+    }
+    completedTransformations.set(methods, {
+      items: snapshot.items, shops: snapshot.shopCatalog, dungeons: snapshot.dungeons,
+      tasks: snapshot.townshipTasksCompleted, buildings: snapshot.townshipBuildingCount, levels, methods: edges,
+    });
   })();
   let done = false;
   return {
     methods,
     stepBatch(budgetMs) {
       if (done) return true;
-      const end = budgetMs === Infinity ? Infinity : performance.now() + Math.max(0, budgetMs);
+      const single = budgetMs <= 0;
+      const end = single || budgetMs === Infinity ? Infinity : performance.now() + budgetMs;
       do {
         const next = sources.next();
         if (next.done) return (done = true);
-        add(next.value);
-      } while (performance.now() < end);
+        if (next.value) add(next.value, preparedEdge);
+      } while (!single && (end === Infinity || performance.now() < end));
       return false;
     },
   };

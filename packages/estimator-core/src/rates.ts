@@ -1,5 +1,5 @@
 import type { CombatStyle } from "./combat-sim.ts";
-import type { CompletionSnapshot, MasteryActionSnapshot, RngRangeHours, SkillSnapshot } from "./types.ts";
+import type { CompletionSnapshot, ExpectedHours, MasteryActionSnapshot, SkillSnapshot } from "./types.ts";
 
 export const TICK_INTERVAL_MS = 50;
 export const MIN_ACTION_INTERVAL_MS = 250;
@@ -13,6 +13,11 @@ export const BASE_THIEVING_STUN_MS = 3000;
 export const MASTERY_TOKEN_POOL_FRACTION = 0.001;
 export const TOWNSHIP_PASSIVE_TICK_SECONDS = 3600;
 export const NUMBER_MULTIPLIER = 10;
+
+/** Standard v1.3.1, .agents/references/hp-observations.md. Flat bonuses are in raw level units. */
+export function playerMaxHitpoints(baseHp: number, flat: number, percent: number, scale = NUMBER_MULTIPLIER): number {
+  return Math.max(scale, Math.floor((baseHp + scale * flat) * (100 + percent) / 100));
+}
 /**
  * NPC perception used when a Thieving action carries no live `perception` (every base-game action
  * does in v1.3.1; the smallest live value is 110).
@@ -21,19 +26,94 @@ export const DEFAULT_THIEVING_PERCEPTION = 100;
 /** Summoning mark levels by tier (`Summoning.markLevels`); index 3 (31) is the completion target. */
 export const SUMMONING_MARK_LEVELS = [1, 6, 16, 31, 46, 61] as const;
 
-/**
- * Cooking success chance (%) for recipes without a captured `successChancePct`.
- * `Cooking.getRecipeSuccessChance` is `Cooking.baseSuccessChance (70) + successfulCookChance`
- * modifiers and does not vary with mastery level.
- */
-export const FALLBACK_COOKING_SUCCESS_PCT = 70;
+// Standard v1.3.1 Shrimp controls: .agents/references/cooking-thresholds.md.
+export const COOKING_GLOVE_BONUS_PCT = 10;
+export const COOKING_GLOVE_CHARGE = "charge:melvorD:Cooking_Gloves";
+export const COOKING_CAP_BLOCKER =
+  "Cooking: the recipe success chance is missing or a capped reading hides the raw chance needed for this change.";
+export const FISHING_ROLL_BLOCKER =
+  "Fishing: the roll is unverified with a scoped special bonus, or at mastery 50+ with an additional simulated special shift or less than 3% positive junk.";
 
-/** Chance an active Cooking attempt succeeds. Captured chance includes live bonuses and cap. */
-export function cookingSuccessRatio(capturedPct: number | undefined, extraPct = 0, pigMole = false): number {
-  return Math.min(pigMole ? 0.75 : 1, Math.max(0, ((capturedPct ?? FALLBACK_COOKING_SUCCESS_PCT) + extraPct) / 100));
+/** The displayed chance loses excess above the cap. Apply new modifiers to raw success, not that display. */
+export function cookingActionSuccessRatio(
+  act: MasteryActionSnapshot,
+  extraPct = 0,
+  pigMole = false,
+  masteryLevel = act.masteryLevel
+): number | undefined {
+  const cap = pigMole ? 75 : 100;
+  const captured = act.successChancePct;
+  let raw: number;
+  if (act.cookingBaseSuccessPct !== undefined) {
+    raw = act.cookingBaseSuccessPct + 0.6 * masteryLevel + extraPct;
+  } else if (captured === undefined) {
+    return undefined;
+  } else {
+    const change = extraPct + 0.6 * (masteryLevel - (act.capturedMasteryLevel ?? act.masteryLevel));
+    if ((captured >= cap && change < 0) || (captured === 0 && change > 0)) return undefined;
+    raw = captured + change;
+  }
+  return Math.max(0, Math.min(cap, raw)) / 100;
 }
 
+/** The perfect-food roll is conditional on a successful cook, and may be switched off. */
+export function perfectCookRatio(act: MasteryActionSnapshot, extraPct = 0, masteryLevel = act.masteryLevel): number {
+  if (!act.perfectProductId || act.perfectCookingEnabled === false) return 0;
+  const bonus = (level: number): number => 5 * Math.floor(level / 10) + (level >= 99 ? 50 : 0);
+  const start = act.capturedMasteryLevel ?? act.masteryLevel;
+  const pct = (act.perfectChancePct ?? bonus(start)) + bonus(masteryLevel) - bonus(start) + extraPct;
+  return Math.max(0, Math.min(100, pct)) / 100;
+}
+
+/** Cap the normal roll before applying gem-table weights. */
+export function miningGemChancePct(miningBonus: number, offItemPct: number): number {
+  return Math.max(0, Math.min(100, (1 + miningBonus) * (1 + offItemPct / 100)));
+}
+
+/** Base Game v1.3.1 catch intervals, in ms; see .agents/references/fishing-thresholds.md. */
+export const FISHING_BASE_INTERVALS: Readonly<Record<string, readonly [number, number]>> = {
+  "melvorD:Raw_Blowfish": [3000, 8000],
+  "melvorD:Raw_Poison_Fish": [3000, 10000],
+  "melvorD:Raw_Seahorse": [3000, 10000],
+  "melvorD:Leaping_Trout": [3000, 10000],
+  "melvorD:Leaping_Salmon": [3000, 12000],
+  "melvorD:Raw_Shrimp": [4000, 8000],
+  "melvorD:Raw_Sardine": [4000, 8000],
+  "melvorD:Raw_Herring": [4000, 8000],
+  "melvorD:Raw_Trout": [4000, 10000],
+  "melvorD:Raw_Salmon": [4000, 10000],
+  "melvorD:Raw_Fanfish": [4000, 10000],
+  "melvorD:Raw_Lobster": [4000, 11000],
+  "melvorD:Leaping_Broad_Fish": [4000, 12000],
+  "melvorD:Raw_Swordfish": [5000, 12000],
+  "melvorD:Raw_Anglerfish": [5000, 12000],
+  "melvorD:Raw_Crab": [5000, 12000],
+  "melvorD:Raw_Carp": [6000, 15000],
+  "melvorD:Raw_Shark": [7000, 15000],
+  "melvorD:Raw_Skeleton_Fish": [7000, 15000],
+  "melvorD:Raw_Cave_Fish": [8000, 15000],
+  "melvorD:Raw_Manta_Ray": [9000, 25000],
+  "melvorD:Raw_Whale": [10000, 25000],
+  "melvorD:Raw_Magic_Fish": [12000, 30000],
+};
+
 type FishingArea = NonNullable<CompletionSnapshot["skillCatalog"]>["fishingAreas"][number];
+
+/** Web saves track worn expansion gear separately from Base Game item log entries. */
+export function fishingNetEquipped(snapshot: CompletionSnapshot): boolean {
+  const id = "melvorAoD:Fishing_Net";
+  if (snapshot.expansion) return snapshot.expansion.activeEquipmentIds.includes(id);
+  const item = snapshot.items[id];
+  return !!item?.equipped && !item.inactiveSetOnly;
+}
+
+/** The durable Net rolls one of the four Trench fish after any primary result, including locked fish. */
+export function trenchNetFishChance(snapshot: CompletionSnapshot, area: FishingArea): number {
+  return (snapshot.gamemodeId === "melvorD:Standard" || snapshot.gamemodeId === "melvorF:Hardcore") &&
+    area.id === "melvorD:TrenchOfDespair" && area.fishIds.length === 4 && fishingNetEquipped(snapshot)
+    ? 0.10 / area.fishIds.length
+    : 0;
+}
 
 /** A banked or previously discovered item is not an active Fishing unlock. */
 export function fishingAreaAccessible(snapshot: CompletionSnapshot, area: FishingArea): boolean {
@@ -51,39 +131,55 @@ export function fishingAreaForAction(snapshot: CompletionSnapshot, act: MasteryA
 }
 
 /**
- * Evaluate a raw area for the selected fish, not the live roll for another selected action.
- * M50 with junk still possible is unresolved: the wiki does not establish which outcome the
- * bonus displaces. Do not publish a point estimate for that combination.
+ * Evaluate a raw Melvor area for the selected fish, not the live roll for another action.
+ * See .agents/references/fishing-thresholds.md and cave-fish-discovery-controls.md.
  */
 export function fishingActionChances(
-  snapshot: CompletionSnapshot,
-  skill: SkillSnapshot,
-  act: MasteryActionSnapshot,
+  snapshot: Pick<CompletionSnapshot, "activeSummoningSynergyKey" | "synergyCatalog"> & {
+    globalModifiers: Pick<CompletionSnapshot["globalModifiers"], "cannotFishJunk" | "fishingSpecialShiftPct">;
+  },
+  skill: Pick<SkillSnapshot, "baseMasteryPoolCap" | "masteryPoolXp">,
+  act: Pick<MasteryActionSnapshot, "masteryLevel">,
   area: FishingArea,
-  specialShiftPct = 0,
+  specialShiftPct = snapshot.globalModifiers.fishingSpecialShiftPct,
   masteryLevel = act.masteryLevel,
   poolXp = skill.masteryPoolXp
 ): { fish: number; junk: number; special: number } | undefined {
+  // Scoped bonuses, including Ent + Octopus, are not the captured global shift.
+  if (snapshot.activeSummoningSynergyKey === "melvorF:Ent|melvorF:Octopus" ||
+      snapshot.synergyCatalog?.some((synergy) =>
+        synergy.key === snapshot.activeSummoningSynergyKey &&
+        synergy.modifiers.some((modifier) => modifier.modifierId === "melvorD:bonusFishingSpecialChance"))) return undefined;
   const noJunk = snapshot.globalModifiers.cannotFishJunk || masteryLevel >= 65 ||
     (skill.baseMasteryPoolCap > 0 && poolXp >= skill.baseMasteryPoolCap * 0.25);
-  if (masteryLevel >= 50 && !noJunk && area.junkChance > 0) return undefined;
-  return fishingCatchChances(area, noJunk, specialShiftPct + (masteryLevel >= 50 ? 3 : 0));
+  if (masteryLevel < 50) return fishingCatchChances(area, noJunk, specialShiftPct);
+  if (specialShiftPct !== snapshot.globalModifiers.fishingSpecialShiftPct) return undefined;
+  const { fishChance, junkChance, specialChance } = area;
+  // No verified control with a positive base junk chance below the full mastery bonus.
+  if (junkChance > 0 && junkChance < 3) return undefined;
+  const fromJunk = Math.min(junkChance, 3);
+  const fromFish = Math.min(fishChance, 3 - fromJunk);
+  return shiftedFishingChances(fishChance - fromFish, junkChance - fromJunk, specialChance + fromJunk + fromFish,
+    noJunk, specialShiftPct);
 }
 
-/** The three mutually exclusive outcomes of an area roll, after reassigning junk and shifting specials. */
+function shiftedFishingChances(fish: number, junk: number, special: number, cannotFishJunk: boolean, specialShiftPct: number) {
+  const shift = Math.max(-special, Math.min(fish, specialShiftPct));
+  const total = Math.max(1, fish + junk + special);
+  return {
+    fish: (fish - shift + (cannotFishJunk ? junk : 0)) / total,
+    junk: cannotFishJunk ? 0 : junk / total,
+    special: (special + shift) / total,
+  };
+}
+
+/** Apply the global fish-to-special shift before reassigning any disabled junk to fish. */
 export function fishingCatchChances(
   area: { fishChance: number; junkChance: number; specialChance: number },
   cannotFishJunk: boolean,
   specialShiftPct = 0
 ): { fish: number; junk: number; special: number } {
-  const startingFish = area.fishChance + (cannotFishJunk ? area.junkChance : 0);
-  const shift = Math.max(-area.specialChance, Math.min(startingFish, specialShiftPct));
-  const total = Math.max(1, area.fishChance + area.junkChance + area.specialChance);
-  return {
-    fish: (startingFish - shift) / total,
-    junk: (cannotFishJunk ? 0 : area.junkChance) / total,
-    special: (area.specialChance + shift) / total,
-  };
+  return shiftedFishingChances(area.fishChance, area.junkChance, area.specialChance, cannotFishJunk, specialShiftPct);
 }
 
 /**
@@ -534,20 +630,35 @@ export const BLEED_GEAR: Record<
   "melvorF:Spiked_Shell_Gloves": { ignoreChancePct: 10 },
 };
 
-/**
- * Mastery-formula action counts — the single convention shared by every `masteryXpPerAction`
- * call site (approved remediation plan §1.1, live-verified in round 1): the modeled BASE-GAME
- * action set drives `U` (unlocked by the player's current skill level) and `N_total`/`M_max`,
- * because realm counters may include unmodeled expansion actions; `C_total` stays realm-preferred
- * to match the game's realm-wide level sum. Mock/partial snapshots fall back to modeled values.
- */
+/** Count mastery unlocks at the saved or projected skill level, including active realm expansions. */
+export function unlockedMasteryActions(skill: SkillSnapshot, level: number): number {
+  const saved = skill.realmUnlockedMasteryActions;
+  if (level === skill.level && saved > 0) return saved;
+  const levels = skill.realmMasteryUnlockLevels;
+  if (levels) {
+    let count = 0;
+    for (const req of levels) if (req <= level) count++;
+    return count;
+  }
+  // Without expansion thresholds, retain earned unlocks and add only known level crossings.
+  const advance = level > skill.level && saved > 0;
+  let count = advance ? saved : 0;
+  for (const action of skill.masteryActions) {
+    if (action.levelReq <= level && (!advance || action.levelReq > skill.level)) count++;
+  }
+  return count;
+}
+
+/** Mastery XP uses the action's entire realm, even when only Base Game actions are goals. */
 export function masteryFormulaCounts(skill: SkillSnapshot): {
   unlockedActions: number;
   trueTotalActions: number;
   totalCurrentLevels: number;
 } {
-  const trueTotalActions = skill.masteryActions.length;
-  const unlockedActions = skill.masteryActions.filter((a) => a.levelReq <= skill.level).length;
+  const trueTotalActions = skill.realmTotalMasteryActions > 0
+    ? skill.realmTotalMasteryActions
+    : skill.realmMasteryUnlockLevels?.length ?? skill.masteryActions.length;
+  const unlockedActions = unlockedMasteryActions(skill, skill.level);
   const totalCurrentLevels =
     skill.realmCurrentMasteryLevels > 0
       ? skill.realmCurrentMasteryLevels
@@ -583,7 +694,7 @@ const XP_TABLE: number[] = (() => {
 })();
 
 /**
- * Returns the cumulative XP required to reach a standard Melvor/RuneScape level.
+ * Tabulated XP threshold. Levels above 1 are earned strictly above this value.
  */
 export function xpForLevel(level: number): number {
   const clamped = Math.max(1, Math.min(130, Math.floor(level)));
@@ -591,7 +702,7 @@ export function xpForLevel(level: number): number {
 }
 
 /**
- * Returns remaining XP required from `currentXp` to `targetLevel` (clamped >= 0).
+ * Distance to the tabulated threshold. Zero alone does not imply the level was earned.
  */
 export function xpRemaining(currentXp: number, targetLevel: number): number {
   return Math.max(0, xpForLevel(targetLevel) - Math.max(0, currentXp));
@@ -679,27 +790,6 @@ export function effectiveDoublingMultiplier(doublingPct: number, disabled = fals
 }
 
 /**
- * Geometric distribution expectation and P50/P90 quantile counts for a single-roll probability `p` in `(0, 1]`.
- */
-export function geometricRollQuantiles(probPerAttempt: number): {
-  expected: number;
-  p50: number;
-  p90: number;
-} {
-  if (probPerAttempt <= 0) {
-    return { expected: Number.POSITIVE_INFINITY, p50: Number.POSITIVE_INFINITY, p90: Number.POSITIVE_INFINITY };
-  }
-  if (probPerAttempt >= 1) {
-    return { expected: 1, p50: 1, p90: 1 };
-  }
-  const expected = 1 / probPerAttempt;
-  const lnFail = Math.log(1 - probPerAttempt);
-  const p50 = Math.max(1, Math.ceil(Math.log(0.5) / lnFail));
-  const p90 = Math.max(1, Math.ceil(Math.log(0.1) / lnFail));
-  return { expected, p50, p90 };
-}
-
-/**
  * Exact `PetManager.prototype.rollForSkillPet` expectation (supports standard skills, `Ty` pool scaling, and Farming).
  */
 export function computeSkillPetExpectation(params: {
@@ -709,7 +799,7 @@ export function computeSkillPetExpectation(params: {
   masteryPoolProgressPct?: number;
   scaleWithMasteryPool?: boolean;
   isFarming?: boolean;
-}): { probPerAction: number; expectedActions: number; p50Actions: number; p90Actions: number } {
+}): { probPerAction: number; expectedActions: number } {
   let effectiveInterval = Math.max(MIN_ACTION_INTERVAL_MS, params.intervalMs);
   if (params.scaleWithMasteryPool && params.masteryPoolProgressPct !== undefined) {
     effectiveInterval *= 1 + Math.max(0, params.masteryPoolProgressPct) / 100;
@@ -723,139 +813,72 @@ export function computeSkillPetExpectation(params: {
     ? ((intervalSec * levelFactor) / 25_000_000) * bonus
     : ((intervalSec * levelFactor) / 250_000) * bonus;
   const probPerAction = Math.max(0, Math.min(1, chancePct / 100));
-  const q = geometricRollQuantiles(probPerAction);
-  return {
-    probPerAction,
-    expectedActions: q.expected,
-    p50Actions: q.p50,
-    p90Actions: q.p90,
-  };
+  return { probPerAction, expectedActions: 1 / probPerAction };
 }
 
 /**
- * Multi-item chest / drop-table coupon-collector expectation via Poissonized quadrature:
- * E[T] = integral_0^inf (1 - prod_i (1 - exp(-p_i * t))) dt,
- * plus P50/P90 opens via monotone bisection on the Poisson completion CDF.
+ * Expected additional events for a mutually exclusive weighted table, conditional
+ * on the still-missing IDs. Each event pays a fixed stack, optionally doubled.
+ * Only whole, guaranteed future opportunities may be prepaid; past failures are
+ * already reflected in the missing set. The caller must establish the draw law.
  */
-export function computeCouponCollectorOpens(itemProbs: readonly number[]): {
-  expectedOpens: number;
-  p50Opens: number;
-  p90Opens: number;
-} {
-  const probs = itemProbs.filter((p) => p > 0);
-  if (probs.length === 0) {
-    return { expectedOpens: 0, p50Opens: 0, p90Opens: 0 };
+export function expectedCollectionEvents(
+  probabilities: readonly number[],
+  { bankedOpens = 0, copies = 1, doubleChance = 0, prepaidEvents = 0 } = {},
+): number | undefined {
+  if (!probabilities.length) return 0;
+  if (!Number.isSafeInteger(copies) || copies < 1 || !(doubleChance >= 0 && doubleChance <= 1) ||
+    !Number.isSafeInteger(bankedOpens) || bankedOpens < 0 ||
+    !Number.isSafeInteger(prepaidEvents) || prepaidEvents < 0) return undefined;
+  let total = 0;
+  for (const p of probabilities) {
+    if (!(p > 0 && p <= 1)) return undefined;
+    total += p;
   }
-  if (probs.length === 1) {
-    const q = geometricRollQuantiles(probs[0]!);
-    return { expectedOpens: q.expected, p50Opens: q.p50, p90Opens: q.p90 };
-  }
+  if (total > 1 + Number.EPSILON * probabilities.length) return undefined;
 
-  const minP = Math.min(...probs);
-  // Truncate integral well past tail where all items have >99.9999% completion probability.
-  const upperT = Math.max(100, (Math.log(probs.length) + 14) / minP);
-
-  const cdfAt = (t: number): number => {
-    let prod = 1;
-    for (let i = 0; i < probs.length; i += 1) {
-      const p = probs[i]!;
-      prod *= 1 - Math.exp(-p * t);
+  // Avoid exponential work on long tables. The Poisson integral has the same
+  // mean as single draws, but cannot substitute for discrete prepaid batches.
+  if (probabilities.length > 14) {
+    if (bankedOpens || prepaidEvents || copies !== 1 || doubleChance) return undefined;
+    const upper = (Math.log(probabilities.length) + 24) / Math.min(...probabilities);
+    const steps = 256;
+    let integral = 0;
+    for (let i = 1; i < steps; i++) {
+      const u = i / steps;
+      const time = upper * u * u;
+      let cdf = 1;
+      for (const p of probabilities) cdf *= -Math.expm1(-p * time);
+      integral += (i % 2 ? 4 : 2) * (1 - cdf) * 2 * upper * u;
     }
-    return prod;
-  };
-
-  // Transform t = upperT * u^2 to concentrate quadrature points near small t where 1 - F(t) changes rapidly.
-  const steps = 160;
-  let integral = 0;
-  for (let i = 0; i < steps; i += 1) {
-    const u0 = i / steps;
-    const u1 = (i + 1) / steps;
-    const um = (u0 + u1) / 2;
-    const du = u1 - u0;
-    const tm = upperT * um * um;
-    const dtdU = 2 * upperT * um;
-    integral += (1 - cdfAt(tm)) * dtdU * du;
+    return integral / (3 * steps);
   }
 
-  const bisectQuantile = (targetCdf: number): number => {
-    let lo = 0;
-    let hi = upperT;
-    for (let iter = 0; iter < 48; iter += 1) {
-      const mid = (lo + hi) / 2;
-      if (cdfAt(mid) < targetCdf) {
-        lo = mid;
-      } else {
-        hi = mid;
-      }
+  // For each nonempty subset S, P(no hit on S in one event) is the
+  // probability-generating function of the stack size at 1 - sum(p_i in S).
+  // Sum that geometric tail over time, then use inclusion-exclusion over S.
+  let expected = 0;
+  function visit(start: number, mass: number, sign: number): void {
+    for (let i = start; i < probabilities.length; i++) {
+      const subset = Math.min(1, mass + probabilities[i]!);
+      const logMiss = Math.log1p(-subset);
+      const hit = -Math.expm1(copies * logMiss);
+      const eventHit = hit * (1 + doubleChance * (1 - hit));
+      const afterBank = bankedOpens ? Math.exp(logMiss * bankedOpens) : 1;
+      const afterPrepaid = prepaidEvents ? Math.exp(Math.log1p(-Math.min(1, eventHit)) * prepaidEvents) : 1;
+      expected += sign * afterBank * afterPrepaid / eventHit;
+      visit(i + 1, subset, -sign);
     }
-    return Math.max(1, Math.ceil(hi));
-  };
-
-  return {
-    expectedOpens: Math.max(probs.length, integral),
-    p50Opens: bisectQuantile(0.5),
-    p90Opens: bisectQuantile(0.9),
-  };
+  }
+  visit(0, 0, 1);
+  return Math.max(0, expected);
 }
 
-/**
- * Exact residual opens `E[max(0, T - alreadyDone)]` and shifted P50/P90 quantiles
- * when `alreadyDone` draws are already occurring passively (e.g., Fishing Mastery catches
- * or Dungeon/Slayer item grinds overlapping pets).
- */
-export function computeShiftedCouponCollectorOpens(
-  itemProbs: readonly number[],
-  alreadyDone: number
-): {
-  expectedOpens: number;
-  p50Opens: number;
-  p90Opens: number;
-} {
-  const done = Math.max(0, alreadyDone);
-  if (done <= 0) return computeCouponCollectorOpens(itemProbs);
-  const probs = itemProbs.filter((p) => p > 0);
-  if (probs.length === 0) {
-    return { expectedOpens: 0, p50Opens: 0, p90Opens: 0 };
-  }
-  if (probs.length === 1) {
-    const p = probs[0]!;
-    const q = geometricRollQuantiles(p);
-    const pMiss = Math.exp(-p * done);
-    return {
-      expectedOpens: q.expected * pMiss,
-      p50Opens: Math.max(0, q.p50 - done),
-      p90Opens: Math.max(0, q.p90 - done),
-    };
-  }
-  const minP = Math.min(...probs);
-  const upperExtra = Math.max(100, (Math.log(probs.length) + 14) / minP);
-  const cdfAt = (t: number): number => {
-    let prod = 1;
-    for (let i = 0; i < probs.length; i += 1) {
-      prod *= 1 - Math.exp(-probs[i]! * t);
-    }
-    return prod;
-  };
-  if (cdfAt(done) >= 0.999999) {
-    return { expectedOpens: 0, p50Opens: 0, p90Opens: 0 };
-  }
-  const steps = 160;
-  let integral = 0;
-  for (let i = 0; i < steps; i += 1) {
-    const u0 = i / steps;
-    const u1 = (i + 1) / steps;
-    const um = (u0 + u1) / 2;
-    const du = u1 - u0;
-    const extra = upperExtra * um * um;
-    const dExtra = 2 * upperExtra * um;
-    integral += (1 - cdfAt(done + extra)) * dExtra * du;
-  }
-  const base = computeCouponCollectorOpens(probs);
-  return {
-    expectedOpens: Math.max(0, integral),
-    p50Opens: Math.max(0, base.p50Opens - done),
-    p90Opens: Math.max(0, base.p90Opens - done),
-  };
+/** Mean opens for a valid single-selection table of missing rewards. */
+export function computeCouponCollectorOpens(itemProbs: readonly number[]): { expectedOpens: number } {
+  const expectedOpens = expectedCollectionEvents(itemProbs);
+  if (expectedOpens === undefined) throw new RangeError("Invalid mutually exclusive reward probabilities");
+  return { expectedOpens };
 }
 
 /**
@@ -913,7 +936,7 @@ export function combatTriangleDrMultiplier(
 }
 
 /**
- * Thieving expected seconds per successful pickpocket including stun recovery.
+ * Thieving expected seconds per successful pickpocket when automatically continuing after a stun.
  */
 export function evaluateThievingCycleSeconds(params: {
   actionIntervalMs: number;
@@ -928,40 +951,35 @@ export function evaluateThievingCycleSeconds(params: {
   );
   const stunChance = Math.max(0, Math.min(1, 1 - (params.stunAvoidancePct ?? 0) / 100));
   const actionSec = params.actionIntervalMs / 1000;
-  const stunSec = params.stunIntervalMs / 1000;
-  const expectedSecondsPerSuccess = (actionSec + (1 - successRate) * stunChance * stunSec) / successRate;
+  const stunTicks = Math.floor(params.stunIntervalMs / TICK_INTERVAL_MS);
+  // The next attempt consumes its first action tick on the final stun tick.
+  const stunWaitSec = Math.max(0, stunTicks - 1) * TICK_INTERVAL_MS / 1000;
+  const expectedSecondsPerSuccess = (actionSec + (1 - successRate) * stunChance * stunWaitSec) / successRate;
   return { successRate, expectedSecondsPerSuccess };
 }
 
-/**
- * Aggregates independent additive RNG expectations + approximate P50/P90 bounds.
- */
-export function sumRngHours(parts: readonly RngRangeHours[]): RngRangeHours {
-  let expectedHours = 0;
-  let variance = 0;
-  for (const part of parts) {
-    expectedHours += part.expectedHours;
-    // Spread reconstructed as (p90 - expected) / 1.35 so the summed p90 below (`expected + 1.35 * sigma`) is exact for one part.
-    const sigma = Math.max(0, (part.p90Hours - part.expectedHours) / 1.35);
-    variance += sigma * sigma;
-  }
-  const totalSigma = Math.sqrt(variance);
-  return {
-    expectedHours,
-    p50Hours: Math.max(0, expectedHours - 0.15 * totalSigma),
-    p90Hours: expectedHours + 1.35 * totalSigma,
-  };
+/** Skill/mastery levels require XP strictly above the table; fixed positive awards only. */
+export function awardsToExceed(current: number, threshold: number, gain: number): number {
+  if (current > threshold) return 0;
+  const whole = Math.floor((threshold - current) / gain);
+  // Division can round a nearly integral quotient up; check the credited XP itself.
+  return current + whole * gain > threshold ? whole : whole + 1;
 }
 
-/**
- * Inverse of `xpForLevel`: highest level in `1..99` whose cumulative XP is `<= xp`.
- */
-export function xpToLevel(xp: number): number {
+/** Add the means of non-overlapping work; independence is not required. */
+export function sumRngHours(parts: readonly ExpectedHours[]): ExpectedHours {
+  let expectedHours = 0;
+  for (const part of parts) expectedHours += part.expectedHours;
+  return { expectedHours };
+}
+
+/** Earned level from raw XP. Even fractional excess counts; equality does not. */
+export function xpToLevel(xp: number, cap = BASE_GAME_SKILL_CAP): number {
   let lo = 1;
-  let hi = BASE_GAME_SKILL_CAP;
+  let hi = Math.min(cap, XP_TABLE.length - 1);
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (xpForLevel(mid) <= xp) lo = mid;
+    if (XP_TABLE[mid]! < xp) lo = mid;
     else hi = mid - 1;
   }
   return lo;

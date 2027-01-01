@@ -9,12 +9,14 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test": "node scripts/run-tests.mjs",
+    "test:integration": "node scripts/run-tests.mjs --config vitest.integration.config.ts",
     "test:watch": "vitest",
     "build:web": "npm run -w @melvor-idle-mods/web build",
     "audit:web": "node packages/web/scripts/audit-bundle.mjs",
+    "audit:strategies": "node packages/web/src/strategy-audit/run.ts",
     "checkpoint:replay": "node packages/web/scripts/replay-checkpoint.mjs",
+    "profile:advice": "node packages/web/scripts/profile-advice.mjs",
     "ci": "npm run typecheck && npm test && npm run build:web && npm run audit:web && npm run -w @melvor-idle-mods/web build:checkpoints"
   },
   "devDependencies": {

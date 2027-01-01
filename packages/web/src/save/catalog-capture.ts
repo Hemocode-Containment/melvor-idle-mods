@@ -1,8 +1,9 @@
 /**
  * One-time static catalog capture for the Cape of Completion web app.
  *
- * The catalog is a frozen Melvor Idle v1.3.1 artifact containing only base-game
- * (`melvorD` / `melvorF`) static registries — no mod data and no character state.
+ * The frozen Melvor Idle v1.3.1 catalog keeps Base Game completion registries
+ * (`melvorD` / `melvorF`) separate from expansion evidence. It contains no mod
+ * data or character state.
  * Live game-object references (`*Ref`) are stripped: they are only identity
  * handles for capture calls, and `buildSnapshotFromSave` re-binds them to the
  * catalog entries when it reconstructs the Game-like adapter.
@@ -12,7 +13,7 @@
  *   1. `npm run -w @melvor-idle-mods/web build:catalog-capture`
  *   2. Paste `packages/web/dist-catalog-capture/catalog-capture.js` into DevTools.
  *   3. Run `CapeCatalogCapture.captureCapeCatalog()` to download `catalog.json`.
- *   4. Commit it at `packages/web/static/catalog.json`.
+ *   4. Gzip and base64-encode it as `packages/web/static/catalog.json.gz.b64`.
  *
  * The `data` payload is `buildStaticBaseCatalog(game)` — the exact read surface
  * `captureCompletionSnapshot` uses, so the catalog cannot drift from capture logic.
@@ -322,8 +323,99 @@ function isLiveRefKey(key: string): key is LiveRefKey {
   return Object.hasOwn(LIVE_REF_KEYS, key);
 }
 
+/** Static expansion evidence is kept out of the completion registries.
+ * None of these descriptors alone establishes an acquisition rate or eligibility. */
+export interface ExpansionCatalogV1 {
+  format: "cape-expansion-v1";
+  actions: Array<{
+    skillId: string;
+    action: SkillActionStaticTemplate;
+    pricingComplete: false;
+  }>;
+  digsites: Array<{
+    id: string;
+    name?: string;
+    level?: number;
+    poiId?: string;
+    baseXp?: number;
+    artefacts: Record<string, { totalWeight?: number; drops: Array<{ itemId: string; weight: number; minQty?: number; maxQty?: number }> }>;
+    mapCreationCost?: { gp?: number; currencies?: Array<{ id: string; quantity: number }>; items: Array<{ itemId: string; quantity: number }> };
+    mapUpgradeCost?: Array<{ gp?: number; currencies?: Array<{ id: string; quantity: number }>; items: Array<{ itemId: string; quantity: number }> }>;
+    pricingComplete: false;
+  }>;
+  archaeologyTools?: Array<{
+    id: string;
+    name?: string;
+    artefactType?: string;
+    level?: number;
+    upgradeChainId?: string;
+  }>;
+  museumRewards?: Array<{
+    id: string;
+    museumCount: number;
+    pets?: string[];
+    currencies?: Array<{ id: string; quantity: number }>;
+    items?: Array<{ itemId: string; quantity: number }>;
+    modifiers: ModEffectSpec[];
+  }>;
+  cartography?: {
+    paperRecipes: Array<{
+      id: string;
+      productId?: string;
+      baseQuantity?: number;
+      baseExperience?: number;
+      level?: number;
+      costs: { gp?: number; currencies?: Array<{ id: string; quantity: number }>; items: Array<{ itemId: string; quantity: number }> };
+    }>;
+    refinementSlotCosts: Array<{ gp?: number; currencies?: Array<{ id: string; quantity: number }>; items: Array<{ itemId: string; quantity: number }> }>;
+  };
+  consumables?: Array<{
+    id: string;
+    name?: string;
+    itemType?: string;
+    sellsForGp?: number;
+    uses?: number;
+    charges?: number;
+    consumesOn?: string[];
+    modifiers: ModEffectSpec[];
+  }>;
+  itemUpgrades?: Array<{
+    fromItemId: string;
+    toItemId: string;
+    upgradedQuantity: number;
+    itemCosts: Array<{ itemId: string; quantity: number }>;
+    currencyCosts: Array<{ id: string; quantity: number }>;
+  }>;
+  shopPurchases?: Array<{
+    id: string;
+    name?: string;
+    categoryId?: string;
+    defaultBuyLimit?: number;
+    items: Array<{ itemId: string; quantity: number }>;
+    itemCharges?: { itemId: string; quantity: number };
+    currencies: Array<{ currencyId: string; type: string; cost?: number; initial?: number; scaling?: number }>;
+    itemCosts: Array<{ itemId: string; quantity: number }>;
+    purchaseRequirements: string[];
+  }>;
+  encounters: Array<{
+    id: string;
+    name?: string;
+    barrierPercent?: number;
+    damageType?: string;
+    levels?: Record<string, number>;
+    equipmentStats?: Array<{ key: string; value: number; damageTypeId?: string }>;
+    passives?: Array<{ id: string; description?: string }>;
+    specialAttacks?: Array<{ id: string; chance: number }>;
+    lootChance?: number;
+    lootTable?: Array<{ itemId: string; weight: number; minQty?: number; maxQty?: number }>;
+    pricingComplete: false;
+  }>;
+}
+
 export interface CapeCatalogV2 {
   format: "cape-catalog-v2";
+  /** Older artifacts omit this. The shipped subset does not establish acquisition costs. */
+  expansion?: ExpansionCatalogV1;
   gameVersion: "v1.3.1";
   generatedAt: string;
   namespaces: ["melvorD", "melvorF"];
@@ -451,12 +543,16 @@ function captureAlternativeCosts(
 export function mapSkillAction(
   rawAction: unknown,
   skillId: string,
-  neutralSummoning: LiveRecord | undefined
+  neutralSummoning: LiveRecord | undefined,
+  scope: "base" | "expansion" = "base"
 ): SkillActionStaticTemplate | undefined {
   const a = asRecord(rawAction);
-  if (!a) return undefined;
-  if (typeof a.id !== "string") return undefined;
-  if (a.namespace !== undefined && a.namespace !== "melvorD" && a.namespace !== "melvorF") return undefined;
+  if (!a || typeof a.id !== "string") return undefined;
+  if (scope === "expansion") {
+    if (!isExpansionId(a.id)) return undefined;
+  } else if (isExpansionId(a.id) || (a.namespace !== undefined && a.namespace !== "melvorD" && a.namespace !== "melvorF")) {
+    return undefined;
+  }
 
   const product = asRecord(a.product);
   const perfectItem = asRecord(a.perfectItem);
@@ -1033,6 +1129,346 @@ function buildCombatTriangleSet(liveGame: LiveRecord): Record<string, CombatTria
   return out;
 }
 
+const isExpansionId = (id: unknown): id is string =>
+  typeof id === "string" && /^(melvorTotH|melvorAoD|melvorItA):/.test(id);
+
+function readFixedCosts(raw: unknown): {
+  gp?: number;
+  currencies?: Array<{ id: string; quantity: number }>;
+  items: Array<{ itemId: string; quantity: number }>;
+} {
+  const c = asRecord(raw);
+  const items: Array<{ itemId: string; quantity: number }> = [];
+  for (const entry of asArray(c?.items)) {
+    const rec = asRecord(entry);
+    const itemId = getPathId(rec?.item) ?? (typeof rec?.id === "string" ? rec.id : undefined);
+    const quantity = readNum(rec?.quantity);
+    if (itemId && quantity !== undefined) items.push({ itemId, quantity });
+  }
+  const currencies: Array<{ id: string; quantity: number }> = [];
+  for (const entry of asArray(c?.currencies)) {
+    const rec = asRecord(entry);
+    const id = getPathId(rec?.currency) ?? (typeof rec?.id === "string" ? rec.id : undefined);
+    const quantity = readNum(rec?.quantity);
+    if (id && quantity !== undefined) currencies.push({ id, quantity });
+  }
+  const gp = readNum(c?.gp) ?? currencies.find((x) => x.id === "melvorD:GP")?.quantity;
+  return {
+    ...(gp !== undefined ? { gp } : {}),
+    ...(currencies.length > 0 ? { currencies } : {}),
+    items,
+  };
+}
+
+/** Collect neutral static descriptors without adding expansion entries to Base Game totals. */
+export function buildExpansionCatalog(liveGame: LiveRecord): ExpansionCatalogV1 {
+  const actions: ExpansionCatalogV1["actions"] = [];
+  for (const rawSkill of asArray(asRecord(liveGame.skills)?.allObjects)) {
+    const skill = asRecord(rawSkill);
+    if (typeof skill?.id !== "string") continue;
+    for (const rawAction of asArray(asRecord(skill.actions)?.allObjects)) {
+      // NamespacedObject exposes id and other fields through prototype getters.
+      const mapped = mapSkillAction(rawAction, skill.id, undefined, "expansion");
+      if (mapped) actions.push({ skillId: skill.id, action: mapped, pricingComplete: false });
+    }
+  }
+  const digsites: ExpansionCatalogV1["digsites"] = [];
+  const arch = asRecord(liveGame.archaeology);
+  for (const raw of asArray(asRecord(arch?.actions)?.allObjects)) {
+    const site = asRecord(raw);
+    if (!site || !isExpansionId(site.id)) continue;
+    const artefacts: ExpansionCatalogV1["digsites"][number]["artefacts"] = {};
+    const tables = asRecord(site.artefacts);
+    for (const size of ["tiny", "small", "medium", "large"]) {
+      const table = asRecord(tables?.[size]);
+      if (!table) continue;
+      const drops = asArray(table.drops).flatMap((rawDrop) => {
+        const drop = asRecord(rawDrop);
+        const itemId = getPathId(drop?.item);
+        const weight = readNum(drop?.weight);
+        const minQty = readNum(drop?.minQuantity);
+        const maxQty = readNum(drop?.maxQuantity);
+        return itemId && weight !== undefined
+          ? [{
+              itemId, weight,
+              ...(minQty !== undefined ? { minQty } : {}),
+              ...(maxQty !== undefined ? { maxQty } : {}),
+            }]
+          : [];
+      });
+      const totalWeight = readNum(table.totalWeight);
+      artefacts[size] = { ...(totalWeight !== undefined ? { totalWeight } : {}), drops };
+    }
+    const level = readNum(site.level);
+    const poiId = getPathId(site.poi);
+    const baseXp = readNum(site.baseExperience);
+    const mapUpgradeCost = asArray(site.mapUpgradeCost).map(readFixedCosts);
+    digsites.push({
+      id: site.id,
+      ...(typeof site.name === "string" ? { name: site.name } : {}),
+      ...(level !== undefined ? { level } : {}),
+      ...(poiId ? { poiId } : {}),
+      ...(baseXp !== undefined ? { baseXp } : {}),
+      artefacts,
+      ...(site.mapCreationCost ? { mapCreationCost: readFixedCosts(site.mapCreationCost) } : {}),
+      ...(mapUpgradeCost.length > 0 ? { mapUpgradeCost } : {}),
+      pricingComplete: false,
+    });
+  }
+  const archaeologyTools: NonNullable<ExpansionCatalogV1["archaeologyTools"]> = [];
+  for (const rawTool of asArray(asRecord(arch?.tools)?.allObjects)) {
+    const tool = asRecord(rawTool);
+    if (!tool || typeof tool.id !== "string") continue;
+    const level = readNum(tool.level);
+    const upgradeChainId = getPathId(tool.upgradeChain);
+    archaeologyTools.push({
+      id: tool.id,
+      ...(typeof tool.name === "string" ? { name: tool.name } : {}),
+      ...(typeof tool.artefactType === "string" ? { artefactType: tool.artefactType } : {}),
+      ...(level !== undefined ? { level } : {}),
+      ...(upgradeChainId ? { upgradeChainId } : {}),
+    });
+  }
+  const museumRewards: NonNullable<ExpansionCatalogV1["museumRewards"]> = [];
+  for (const rawReward of asArray(asRecord(asRecord(arch?.museum)?.rewards)?.allObjects)) {
+    const reward = asRecord(rawReward);
+    const museumCount = readNum(reward?.museumCount);
+    if (!reward || typeof reward.id !== "string" || museumCount === undefined) continue;
+    const pets = asArray(reward.pets).flatMap((p) => { const id = getPathId(p); return id ? [id] : []; });
+    const currencies = asArray(reward.currencies).flatMap((c) => {
+      const rec = asRecord(c);
+      const id = getPathId(rec?.currency);
+      const quantity = readNum(rec?.quantity);
+      return id && quantity !== undefined ? [{ id, quantity }] : [];
+    });
+    const items = asArray(reward.items).flatMap((i) => {
+      const rec = asRecord(i);
+      const itemId = getPathId(rec?.item);
+      const quantity = readNum(rec?.quantity);
+      return itemId && quantity !== undefined ? [{ itemId, quantity }] : [];
+    });
+    museumRewards.push({
+      id: reward.id,
+      museumCount,
+      ...(pets.length > 0 ? { pets } : {}),
+      ...(currencies.length > 0 ? { currencies } : {}),
+      ...(items.length > 0 ? { items } : {}),
+      modifiers: mapModEffects(asRecord(reward.stats)?.modifiers),
+    });
+  }
+  const cart = asRecord(liveGame.cartography);
+  const paperRecipes: NonNullable<ExpansionCatalogV1["cartography"]>["paperRecipes"] = [];
+  for (const rawRecipe of asArray(asRecord(cart?.paperRecipes)?.allObjects)) {
+    const rec = asRecord(rawRecipe);
+    if (!rec || typeof rec.id !== "string") continue;
+    const productId = getPathId(rec.product);
+    const baseQuantity = readNum(rec.baseQuantity);
+    const baseExperience = readNum(rec.baseExperience);
+    const level = readNum(rec.level);
+    paperRecipes.push({
+      id: rec.id,
+      ...(productId ? { productId } : {}),
+      ...(baseQuantity !== undefined ? { baseQuantity } : {}),
+      ...(baseExperience !== undefined ? { baseExperience } : {}),
+      ...(level !== undefined ? { level } : {}),
+      costs: readFixedCosts(rec.costs),
+    });
+  }
+  const refinementSlotCosts = asArray(cart?.refinementSlotCosts).map(readFixedCosts);
+  const consumables: NonNullable<ExpansionCatalogV1["consumables"]> = [];
+  for (const rawItem of asArray(asRecord(liveGame.items)?.allObjects)) {
+    const item = asRecord(rawItem);
+    if (!item || !isExpansionId(item.id)) continue;
+    const consumesOn = asArray(item.consumesOn).flatMap((m) => {
+      const rec = asRecord(m);
+      return typeof rec?.type === "string" ? [rec.type] : [];
+    });
+    const uses = readNum(item.uses);
+    const charges = readNum(item.charges);
+    const isConsumableSlot = asArray(item.validSlots).some((s) => getPathId(s) === "melvorD:Consumable");
+    if (!consumesOn.length && uses === undefined && charges === undefined && !isConsumableSlot) continue;
+    const sellsForGp = readNum(asRecord(item.sellsFor)?.quantity) ?? readNum(item.sellsFor);
+    consumables.push({
+      id: item.id,
+      ...(typeof item.name === "string" ? { name: item.name } : {}),
+      ...(typeof item.itemType === "string" ? { itemType: item.itemType } : {}),
+      ...(sellsForGp !== undefined ? { sellsForGp } : {}),
+      ...(uses !== undefined ? { uses } : {}),
+      ...(charges !== undefined ? { charges } : {}),
+      ...(consumesOn.length > 0 ? { consumesOn } : {}),
+      modifiers: mapModEffects(item.modifiers),
+    });
+  }
+  const itemUpgrades: NonNullable<ExpansionCatalogV1["itemUpgrades"]> = [];
+  const rawUpgrades = asRecord(liveGame.bank)?.itemUpgrades;
+  if (rawUpgrades instanceof Map) {
+    for (const [fromObj, list] of rawUpgrades.entries()) {
+      const fromItemId = getPathId(fromObj);
+      if (!fromItemId) continue;
+      for (const rawU of asArray(list)) {
+        const u = asRecord(rawU);
+        const toItemId = getPathId(u?.upgradedItem);
+        const upgradedQuantity = readNum(u?.upgradedQuantity);
+        if (!toItemId || upgradedQuantity === undefined) continue;
+        if (!isExpansionId(fromItemId) && !isExpansionId(toItemId)) continue;
+        const itemCosts = asArray(u?.itemCosts).flatMap((entry) => {
+          const rec = asRecord(entry);
+          const itemId = getPathId(rec?.item);
+          const quantity = readNum(rec?.quantity);
+          return itemId && quantity !== undefined ? [{ itemId, quantity }] : [];
+        });
+        const currencyCosts = asArray(u?.currencyCosts).flatMap((entry) => {
+          const rec = asRecord(entry);
+          const id = getPathId(rec?.currency);
+          const quantity = readNum(rec?.quantity);
+          return id && quantity !== undefined ? [{ id, quantity }] : [];
+        });
+        itemUpgrades.push({ fromItemId, toItemId, upgradedQuantity, itemCosts, currencyCosts });
+      }
+    }
+  }
+  const shopPurchases: NonNullable<ExpansionCatalogV1["shopPurchases"]> = [];
+  const shopPurchasesReg = asRecord(liveGame.shop)?.purchases;
+  for (const rawShop of asArray(asRecord(shopPurchasesReg)?.allObjects ?? shopPurchasesReg)) {
+    const shop = asRecord(rawShop);
+    if (!shop || typeof shop.id !== "string") continue;
+    const categoryId = getPathId(shop.category);
+    const contains = asRecord(shop.contains);
+    const containsItems = asArray(contains?.items).flatMap((entry) => {
+      const rec = asRecord(entry);
+      const itemId = getPathId(rec?.item);
+      const quantity = readNum(rec?.quantity);
+      return itemId && quantity !== undefined ? [{ itemId, quantity }] : [];
+    });
+    const hasExpansionRef = isExpansionId(shop.id) || isExpansionId(categoryId) ||
+      containsItems.some((entry) => isExpansionId(entry.itemId));
+    if (!hasExpansionRef) continue;
+    // Melvor v1.3.1 ShopPurchase exposes `.costs` (plural), not `.cost`.
+    const cost = asRecord(shop.costs ?? shop.cost);
+    const currencies = asArray(cost?.currencies).flatMap((entry) => {
+      const rec = asRecord(entry);
+      const currencyId = getPathId(rec?.currency);
+      const type = typeof rec?.type === "string" ? rec.type : "";
+      if (!currencyId || !type) return [];
+      const fixed = readNum(rec?.cost);
+      const initial = readNum(rec?.initial);
+      const scaling = readNum(rec?.scaling);
+      return [{
+        currencyId, type,
+        ...(fixed !== undefined ? { cost: fixed } : {}),
+        ...(initial !== undefined ? { initial } : {}),
+        ...(scaling !== undefined ? { scaling } : {}),
+      }];
+    });
+    const itemCosts = asArray(cost?.items).flatMap((entry) => {
+      const rec = asRecord(entry);
+      const itemId = getPathId(rec?.item);
+      const quantity = readNum(rec?.quantity);
+      return itemId && quantity !== undefined ? [{ itemId, quantity }] : [];
+    });
+    const rawCharges = asRecord(contains?.itemCharges);
+    const chargeId = getPathId(rawCharges?.item);
+    const chargeQty = readNum(rawCharges?.quantity);
+    const reqs = asArray(shop.purchaseRequirements).flatMap((r) => {
+      const rec = asRecord(r);
+      const type = typeof rec?.type === "string" ? rec.type : "";
+      const skill = getPathId(rec?.skill);
+      const level = readNum(rec?.level);
+      const count = readNum(rec?.count);
+      const item = getPathId(rec?.item);
+      return type ? [JSON.stringify({ type, ...(skill ? { skill } : {}), ...(level !== undefined ? { level } : {}), ...(count !== undefined ? { count } : {}), ...(item ? { item } : {}) })] : [];
+    });
+    const defaultBuyLimit = readNum(shop.defaultBuyLimit);
+    shopPurchases.push({
+      id: shop.id,
+      ...(typeof shop.name === "string" ? { name: shop.name } : {}),
+      ...(categoryId ? { categoryId } : {}),
+      ...(defaultBuyLimit !== undefined ? { defaultBuyLimit } : {}),
+      items: containsItems,
+      ...(chargeId && chargeQty !== undefined ? { itemCharges: { itemId: chargeId, quantity: chargeQty } } : {}),
+      currencies,
+      itemCosts,
+      purchaseRequirements: reqs,
+    });
+  }
+  const encounters = asArray(asRecord(liveGame.monsters)?.allObjects).flatMap((raw) => {
+    const monster = asRecord(raw);
+    if (!monster || !isExpansionId(monster.id)) return [];
+    const barrierPercent = readNum(monster.barrierPercent);
+    const damageType = getPathId(monster.damageType);
+    const rawLevels = asRecord(monster.levels);
+    const levels: Record<string, number> = {};
+    for (const [key, value] of Object.entries(rawLevels ?? {})) {
+      const n = readNum(value);
+      if (n !== undefined) levels[key] = n;
+    }
+    const equipmentStats = asArray(monster.equipmentStats).flatMap((rawStat) => {
+      const st = asRecord(rawStat);
+      const key = typeof st?.key === "string" ? st.key : undefined;
+      const value = readNum(st?.value);
+      const damageTypeId = getPathId(st?.damageType);
+      return key && value !== undefined
+        ? [{ key, value, ...(damageTypeId ? { damageTypeId } : {}) }]
+        : [];
+    });
+    const passives = asArray(monster.passives).flatMap((rawP) => {
+      const p = asRecord(rawP);
+      const id = getPathId(rawP);
+      const description = typeof p?.description === "string" ? p.description : undefined;
+      return id ? [{ id, ...(description ? { description } : {}) }] : [];
+    });
+    const specialAttacks = asArray(monster.specialAttacks).flatMap((rawS) => {
+      const s = asRecord(rawS);
+      const id = getPathId(s?.attack);
+      const chance = readNum(s?.chance);
+      return id && chance !== undefined ? [{ id, chance }] : [];
+    });
+    const lootChance = readNum(monster.lootChance);
+    const rawLoot = asRecord(monster.lootTable);
+    const lootTable = asArray(rawLoot?.drops).flatMap((rawDrop) => {
+      const drop = asRecord(rawDrop);
+      const itemId = getPathId(drop?.item);
+      const weight = readNum(drop?.weight);
+      const minQty = readNum(drop?.minQuantity);
+      const maxQty = readNum(drop?.maxQuantity);
+      return itemId && weight !== undefined
+        ? [{
+            itemId, weight,
+            ...(minQty !== undefined ? { minQty } : {}),
+            ...(maxQty !== undefined ? { maxQty } : {}),
+          }]
+        : [];
+    });
+    return [{
+      id: monster.id,
+      ...(typeof monster.name === "string" ? { name: monster.name } : {}),
+      ...(barrierPercent !== undefined ? { barrierPercent } : {}),
+      ...(damageType ? { damageType } : {}),
+      ...(Object.keys(levels).length > 0 ? { levels } : {}),
+      ...(equipmentStats.length > 0 ? { equipmentStats } : {}),
+      ...(passives.length > 0 ? { passives } : {}),
+      ...(specialAttacks.length > 0 ? { specialAttacks } : {}),
+      ...(lootChance !== undefined ? { lootChance } : {}),
+      ...(lootTable.length > 0 ? { lootTable } : {}),
+      pricingComplete: false as const,
+    }];
+  });
+  return {
+    format: "cape-expansion-v1",
+    actions,
+    digsites,
+    ...(archaeologyTools.length > 0 ? { archaeologyTools } : {}),
+    ...(museumRewards.length > 0 ? { museumRewards } : {}),
+    ...(paperRecipes.length > 0 || refinementSlotCosts.length > 0
+      ? { cartography: { paperRecipes, refinementSlotCosts } }
+      : {}),
+    ...(consumables.length > 0 ? { consumables } : {}),
+    ...(itemUpgrades.length > 0 ? { itemUpgrades } : {}),
+    ...(shopPurchases.length > 0 ? { shopPurchases } : {}),
+    encounters,
+  };
+}
+
 function buildCartographyPois(liveGame: LiveRecord): Record<string, CartographyPoiStatic> {
   const out: Record<string, CartographyPoiStatic> = {};
   const worldMaps = asRecord(asRecord(liveGame.cartography)?.worldMaps);
@@ -1102,6 +1538,7 @@ export function buildCapeCatalog(nowIso: string = new Date().toISOString()): Cap
     gameVersion: "v1.3.1",
     generatedAt: nowIso,
     namespaces: ["melvorD", "melvorF"],
+    expansion: buildExpansionCatalog(liveRecord),
     data,
     skillTemplates: buildSkillTemplates(liveRecord, neutralSummoning),
     petModifiers: buildPetModifiers(liveRecord),
@@ -1132,7 +1569,12 @@ export function buildCapeCatalog(nowIso: string = new Date().toISOString()): Cap
     townshipBuildings: buildTownshipBuildings(liveRecord),
     townshipGpPerCitizen: readNum(asRecord(liveRecord.township)?.GP_PER_CITIZEN) ?? 15,
     townshipBaseTaxRate: readNum(asRecord(liveRecord.township)?.BASE_TAX_RATE) ?? 0,
-    townshipChanceForPet: readNum(asRecord(liveRecord.township)?.chanceForPet) ?? 1 / 120,
+    // At Character Select, Township defaults to TICK_LENGTH = 300 s (oneDayInTicks = 288);
+    // live hourly towns use TICK_LENGTH = 3600 s (1/120 per hourly tick).
+    townshipChanceForPet:
+      readNum(asRecord(liveRecord.township)?.TICK_LENGTH) === 3600
+        ? (readNum(asRecord(liveRecord.township)?.chanceForPet) ?? 1 / 120)
+        : 1 / 120,
     townshipSeasons: buildTownshipSeasons(liveRecord),
   };
 }

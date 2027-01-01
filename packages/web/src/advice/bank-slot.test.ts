@@ -3,7 +3,7 @@ import { computeBankSlotAdvice } from "./bank-slot.ts";
 import { createSyntheticParsedSave } from "../save/test-fixtures.ts";
 
 describe("computeBankSlotAdvice", () => {
-  it("Hardcore at 88/88 GP shop slots: GP shop unavailable and non-shop path recommended", () => {
+  it("withholds a recommendation at the Hardcore cap without a comparable alternative", () => {
     const parsed = createSyntheticParsedSave({
       gameMode: "melvorF:Hardcore",
       activeNamespaces: ["melvorD", "melvorF"],
@@ -15,9 +15,16 @@ describe("computeBankSlotAdvice", () => {
 
     expect(advice.current.isHardcore).toBe(true);
     expect(advice.current.atHardcoreShopCap).toBe(true);
-    expect(advice.nextShopSlot.available).toBe(false);
+    expect(advice.nextShopSlot).toEqual({ available: false, atHardcoreCap: true });
     expect(advice.tokenSources.some((s) => s.kind === "shop")).toBe(false);
+    expect(advice.recommended).toMatchObject({ id: "none", slotsGranted: 0 });
+    expect(advice.recommended).not.toHaveProperty("hoursEstimate");
     expect(advice.recommended.reason).toMatch(/Hardcore GP shop cap/i);
+    expect(advice.tokenSources.find((s) => s.kind === "dungeonChest")?.note).toMatch(/idle-safe/i);
+    for (const source of advice.tokenSources) {
+      expect(source).not.toHaveProperty("hoursEstimate");
+      expect(source).not.toHaveProperty("hoursPerSlot");
+    }
   });
 
   it("ranks unclaimed Bank_Slot_Token items already in the bank first (0h) and warns about VeryHard0", () => {
@@ -55,6 +62,113 @@ describe("computeBankSlotAdvice", () => {
     expect(advice.recommended.hoursEstimate).toBe(0);
   });
 
+  it("prices only the next GP deficit, even when unpriced alternatives grant more slots", () => {
+    const parsed = createSyntheticParsedSave({
+      gp: 1_000_000,
+      activeNamespaces: ["melvorD", "melvorF", "melvorItA", "melvorTotH", "melvorAoD"],
+      abyssalPieces: 4_999_999,
+    });
+    const advice = computeBankSlotAdvice(parsed, {
+      nextShopSlotCostGp: 5_000_000,
+      activeGpPerHour: 2_000_000,
+    });
+    expect(advice.nextShopSlot.hoursEstimate).toBe(2);
+    expect(advice.recommended).toMatchObject({ id: "melvorD:Extra_Bank_Slot", hoursEstimate: 2 });
+    expect(advice.tokenSources[0]).toMatchObject({ kind: "shop", hoursEstimate: 2, hoursPerSlot: 2 });
+    expect(advice.nextAbyssalShopSlot).toEqual({ available: true, atHardcoreCap: false, costAp: 5_000_000 });
+    expect(advice.tokenSources.find((s) => s.kind === "abyssalShop")?.note).toMatch(/AP earning rate/);
+    for (const source of advice.tokenSources.slice(1)) {
+      expect(source).not.toHaveProperty("hoursEstimate");
+      expect(source).not.toHaveProperty("hoursPerSlot");
+    }
+  });
+
+  it.each([undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+    "does not price a GP deficit at an unavailable active rate (%s)",
+    (activeGpPerHour) => {
+      const parsed = createSyntheticParsedSave({ gp: 0 });
+      const advice = computeBankSlotAdvice(parsed, {
+        nextShopSlotCostGp: 5_000_000,
+        ...(activeGpPerHour === undefined ? {} : { activeGpPerHour }),
+      });
+      expect(advice.nextShopSlot).toEqual({ available: true, atHardcoreCap: false, costGp: 5_000_000 });
+      expect(advice.recommended).toMatchObject({ id: "none", slotsGranted: 0 });
+      expect(advice.recommended.reason).toMatch(/active GP rate/);
+      expect(advice.recommended).not.toHaveProperty("hoursEstimate");
+      expect(advice.tokenSources.find((s) => s.kind === "shop")?.note).toMatch(/active GP rate/);
+    }
+  );
+
+  it("does not use a legacy passive GP rate to price the shop deficit", () => {
+    const parsed = createSyntheticParsedSave({ gp: 1_000_000 });
+    const options = { nextShopSlotCostGp: 5_000_000, activeGpPerHour: 2_000_000, passiveGpPerHour: 8_000_000 };
+    const advice = computeBankSlotAdvice(parsed, options);
+    expect(advice.nextShopSlot.hoursEstimate).toBe(2);
+    const passiveOnly = { nextShopSlotCostGp: 5_000_000, passiveGpPerHour: 8_000_000 };
+    expect(computeBankSlotAdvice(parsed, passiveOnly).recommended.id).toBe("none");
+  });
+
+  it("keeps incomplete pillar and Rosaniya requirements without inventing acquisition times", () => {
+    const parsed = createSyntheticParsedSave({
+      gameMode: "melvorF:Hardcore",
+      activeNamespaces: ["melvorD", "melvorF", "melvorTotH"],
+      gp: 50_000_000,
+      shopPurchased: { "melvorD:Extra_Bank_Slot": 88 },
+      bankItems: { "melvorD:Gold_Bar": 4_999, "melvorD:Silver_Bar": 5_000 },
+      skills: {
+        "melvorD:Agility": {
+          xp: 14_000_000,
+          skillSpecific: { courses: { "melvorD:Melvor": {
+            builtObstacles: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [i, `obstacle-${i}`])),
+            builtPillars: {},
+          } } },
+        },
+      },
+    });
+    const advice = computeBankSlotAdvice(parsed);
+    const pillar = advice.tokenSources.find((s) => s.id === "melvorF:PillarofGenerosity");
+    expect(pillar).toMatchObject({ claimableNow: false });
+    expect(pillar?.note).toMatch(/10 obstacle slots/);
+    expect(pillar).not.toHaveProperty("hoursEstimate");
+    const rosaniya = advice.tokenSources.find((s) => s.kind === "astrology");
+    expect(rosaniya).toMatchObject({ claimableNow: false });
+    expect(rosaniya).not.toHaveProperty("hoursEstimate");
+    expect(advice.recommended.id).toBe("none");
+  });
+
+  it("distinguishes an immediately affordable Abyssal slot from a capped purchase", () => {
+    const save = (apPurchases: number) => createSyntheticParsedSave({
+      gameMode: "melvorF:Hardcore",
+      activeNamespaces: ["melvorD", "melvorF", "melvorItA"],
+      abyssalPieces: 5_000_000,
+      shopPurchased: { "melvorD:Extra_Bank_Slot": 88, "melvorItA:Extra_Bank_Slot": apPurchases },
+    });
+    const ready = computeBankSlotAdvice(save(87));
+    expect(ready.nextAbyssalShopSlot?.hoursEstimate).toBe(0);
+    expect(ready.recommended).toMatchObject({ id: "melvorItA:Extra_Bank_Slot", hoursEstimate: 0 });
+    const capped = computeBankSlotAdvice(save(88));
+    expect(capped.nextAbyssalShopSlot).toEqual({ available: false, atHardcoreCap: true });
+    expect(capped.recommended.id).toBe("none");
+    expect(capped.recommended.reason).toMatch(/AP shop cap/);
+  });
+
+  it("credits recorded kills without assuming the remaining kills can be safely farmed", () => {
+    const parsed = createSyntheticParsedSave({
+      monsterStats: {
+        "melvorF:Ahrenia": { KilledByPlayer: 5 },
+        "melvorF:MalcsTheLeaderOfDragons": { KilledByPlayer: 499 },
+      },
+    });
+    const advice = computeBankSlotAdvice(parsed);
+    expect(advice.recommended).toMatchObject({
+      id: "melvorF:Bank_Slot_Token:melvorF:Elite17", slotsGranted: 3, hoursEstimate: 0,
+    });
+    const partial = advice.tokenSources.find((s) => s.taskId === "melvorF:Elite20");
+    expect(partial).toMatchObject({ progressLabel: "499 / 500 kills", claimableNow: false });
+    expect(partial?.note).toMatch(/idle-safe/);
+    expect(partial).not.toHaveProperty("hoursEstimate");
+  });
+
   it("does NOT recommend already-claimed Museum milestones or already-completed Township tasks", () => {
     const donated = Array.from({ length: 42 }, (_, i) => `melvorAoD:Artefact_${i}`);
     const parsed = createSyntheticParsedSave({
@@ -87,8 +201,14 @@ describe("computeBankSlotAdvice", () => {
     expect(advice.tokenSources.some((s) => s.taskId === "melvorAoD:AoD17")).toBe(false);
     expect(advice.completedSources.some((s) => s.id === "melvorF:Bank_Slot_Token:museum-40")).toBe(true);
     expect(advice.completedSources.some((s) => s.taskId === "melvorAoD:AoD17")).toBe(true);
-    // Next unclaimed museum milestone is 50 (8 donations away)
-    expect(advice.recommended.id).toBe("melvorF:Bank_Slot_Token:museum-50");
+    const next = advice.tokenSources.find((s) => s.id === "melvorF:Bank_Slot_Token:museum-50");
+    expect(next?.progressLabel).toBe("42 / 50 donations");
+    expect(next).not.toHaveProperty("hoursEstimate");
+    expect(advice.recommended.id).toBe("none");
+    for (const source of advice.completedSources) {
+      expect(source).not.toHaveProperty("hoursEstimate");
+      expect(source).not.toHaveProperty("hoursPerSlot");
+    }
   });
 
   it("flags unclaimed earned Museum milestones and turn-in-ready Township tasks as claimableNow", () => {
@@ -112,7 +232,7 @@ describe("computeBankSlotAdvice", () => {
     const museum10 = advice.tokenSources.find((s) => s.id === "melvorF:Bank_Slot_Token:museum-10");
     const aod11 = advice.tokenSources.find((s) => s.taskId === "melvorAoD:AoD11");
     expect(museum10?.claimableNow).toBe(true);
-    expect(aod11?.claimableNow).toBe(true);
+    expect(aod11).toMatchObject({ claimableNow: true, hoursEstimate: 0, hoursPerSlot: 0 });
     // AoD11 grants +3 slots vs Museum 10's +1 slot, so both are 0h and AoD11 wins tie-break!
     expect(advice.recommended.id).toContain("AoD11");
   });
@@ -188,6 +308,9 @@ describe("computeBankSlotAdvice", () => {
     expect(carto100?.claimableNow).toBe(true);
     expect(abyssalShop?.claimableNow).toBe(true);
     expect(advice.nextAbyssalShopSlot?.available).toBe(true);
+    for (const source of [pillar, rosaniya, carto100, abyssalShop]) {
+      expect(source).toMatchObject({ hoursEstimate: 0, hoursPerSlot: 0 });
+    }
   });
 
   it("does not credit a built pillar through an empty obstacle slot", () => {
@@ -251,15 +374,14 @@ describe("computeBankSlotAdvice", () => {
     const aod11 = advice.tokenSources.find((s) => s.taskId === "melvorAoD:AoD11")!;
     expect(aod11.claimableNow).toBe(false);
     expect(aod11.progressLabel).toBe("10 / 20 discovered · 2 surveyed ready");
-    // 10 remaining: 2 ready to travel (0.01h each) + 8 unsurveyed (0.18h each) = 1.46h.
-    expect(aod11.hoursEstimate).toBeCloseTo(2 * 0.01 + 8 * 0.18, 6);
+    expect(aod11).not.toHaveProperty("hoursEstimate");
     expect(aod11.note).toMatch(/hidden POIs/i);
 
     // Without catalog coordinates, surveyOrder still detects ready_low (not ready_mastered).
     const fallbackAdvice = computeBankSlotAdvice(parsed);
     const fallbackAod11 = fallbackAdvice.tokenSources.find((s) => s.taskId === "melvorAoD:AoD11")!;
     expect(fallbackAod11.progressLabel).toBe("10 / 20 discovered · 1 surveyed ready");
-    expect(fallbackAod11.hoursEstimate).toBeCloseTo(1 * 0.01 + 9 * 0.18, 6);
+    expect(fallbackAod11).not.toHaveProperty("hoursEstimate");
 
     // Even when discovered + surveyedReady >= target, task must stay claimableNow: false.
     const almostPois: Record<string, { discovered: boolean; surveyOrder?: number }> = {};
@@ -281,6 +403,6 @@ describe("computeBankSlotAdvice", () => {
       (s) => s.taskId === "melvorAoD:AoD11"
     )!;
     expect(almostAod11.claimableNow).toBe(false);
-    expect(almostAod11.hoursEstimate).toBeCloseTo(5 * 0.01, 6);
+    expect(almostAod11).not.toHaveProperty("hoursEstimate");
   });
 });

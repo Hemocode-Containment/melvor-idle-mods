@@ -1,3 +1,4 @@
+import { applySmithingCape } from "./smithing-cost.ts";
 import {
   BASE_GAME_MASTERY_CAP,
   BASE_PRESERVATION_CAP_PCT,
@@ -7,6 +8,9 @@ import {
   BLEED_GEAR,
   CONDITIONAL_GEAR,
   DOT_GEAR,
+  FISHING_BASE_INTERVALS,
+  miningGemChancePct,
+  modifyInterval,
 } from "./rates.ts";
 import type {
   AstrologyConstellationSnapshot,
@@ -273,6 +277,40 @@ function baseIntervalForLive(act: Record<string, unknown>, fallbackSkillBase = 0
   return Math.max(0, own > 0 ? own : fallbackSkillBase);
 }
 
+/** A Fishing catch samples whole ticks between separately modified bounds. */
+function readFishingInterval(
+  gameObj: Game,
+  skill: { getActionModifierQuery?: (action: unknown) => unknown },
+  action: Record<string, unknown>,
+  id: string
+): MasteryActionSnapshot["fishingInterval"] {
+  if (!SUPPORTED_GAMEMODES.has(gameObj.currentGamemode?.id ?? "") || !skill.getActionModifierQuery) return undefined;
+  let minMs: number;
+  let maxMs: number;
+  if ("baseMinInterval" in action || "baseMaxInterval" in action) {
+    minMs = num(action.baseMinInterval, NaN);
+    maxMs = num(action.baseMaxInterval, NaN);
+    if (!(minMs > 0 && maxMs >= minMs)) return undefined;
+  } else {
+    // The browser's raw action has the catalog mean, not its bounds. Do not
+    // attach the static bounds to an action with a different captured mean.
+    const bounds = FISHING_BASE_INTERVALS[id];
+    if (!bounds || action.baseInterval !== (bounds[0] + bounds[1]) / 2) return undefined;
+    [minMs, maxMs] = bounds;
+  }
+
+  const mods = gameObj.modifiers as unknown as { getValue?: (id: string, query: unknown) => number };
+  if (typeof mods?.getValue !== "function") return undefined;
+  return safeCall(() => {
+    const query = skill.getActionModifierQuery!(action);
+    if (query == null) return undefined;
+    const modifierPct = mods.getValue!("melvorD:skillInterval", query);
+    const flatMs = mods.getValue!("melvorD:flatSkillInterval", query);
+    if (!Number.isFinite(modifierPct) || !Number.isFinite(flatMs)) return undefined;
+    return { minMs, maxMs, modifierPct, flatMs };
+  }, undefined);
+}
+
 /** A currency query also scoped to Normal damage (all base-game monsters), for resistance-based payouts. */
 function normalResistanceQuery(gameObj: Game, currency: unknown, currencyQuery: object): object {
   const queryClass = currencyQuery.constructor;
@@ -369,12 +407,15 @@ function readAlternativeCosts(
   action: Record<string, unknown>
 ): Pick<MasteryActionSnapshot, "alternativeCosts"> {
   const rawAlternatives = action.alternativeCosts;
-  if (!Array.isArray(rawAlternatives)) return {};
+  if (rawAlternatives === undefined) return {};
+  const invalid: Pick<MasteryActionSnapshot, "alternativeCosts"> = { alternativeCosts: [] };
+  if (!Array.isArray(rawAlternatives)) return invalid;
+  if (!rawAlternatives.length) return {};
   const alternatives: NonNullable<MasteryActionSnapshot["alternativeCosts"]> = [];
   for (const rawAlt of rawAlternatives) {
-    if (!rawAlt || typeof rawAlt !== "object") return {};
+    if (!rawAlt || typeof rawAlt !== "object") return invalid;
     const alt = rawAlt as { itemCosts?: unknown; quantityMultiplier?: unknown };
-    if (!Array.isArray(alt.itemCosts)) return {};
+    if (!Array.isArray(alt.itemCosts) || !alt.itemCosts.length) return invalid;
     const itemCosts: Array<{ itemId: string; quantity: number }> = [];
     let baseOnly = true;
     for (const rawCost of alt.itemCosts) {
@@ -386,16 +427,39 @@ function readAlternativeCosts(
             ? cost.item.id
             : undefined;
       const rawQuantity = num(cost?.quantity, 0);
-      if (!itemId || !(rawQuantity > 0)) return {};
+      if (!itemId || !(rawQuantity > 0)) return invalid;
       if (!itemId.startsWith("melvorD:") && !itemId.startsWith("melvorF:")) baseOnly = false;
       itemCosts.push({ itemId, quantity: Math.max(1, rawQuantity) });
     }
     if (!baseOnly) continue;
     const quantityMultiplier = num(alt.quantityMultiplier, 0);
-    if (!(quantityMultiplier > 0)) return {};
+    if (!(quantityMultiplier > 0)) return invalid;
     alternatives.push({ itemCosts, quantityMultiplier });
   }
-  return alternatives.length > 0 ? { alternativeCosts: alternatives } : {};
+  return alternatives.length ? { alternativeCosts: alternatives } : invalid;
+}
+
+type Recipe = Pick<MasteryActionSnapshot, "id" | "inputs" | "productQty" | "alternativeCosts">;
+
+export function requiresAlternativeCost(action: Pick<Recipe, "id" | "alternativeCosts">): boolean {
+  return action.alternativeCosts !== undefined || action.id === "melvorF:Arrow_Shafts";
+}
+
+/** One complete basket per choice. An absent or invalid shaft capture supplies no recipe. */
+export function alternativeRecipes<T extends Recipe>(action: T): T[] {
+  const variants: T[] = [];
+  for (const option of action.alternativeCosts ?? []) {
+    if (!option.itemCosts.length || !Number.isFinite(option.quantityMultiplier) || !(option.quantityMultiplier > 0) ||
+        option.itemCosts.some((cost) => !cost.itemId || !Number.isFinite(cost.quantity) || !(cost.quantity > 0))) continue;
+    const inputs = [...action.inputs];
+    for (const cost of option.itemCosts) {
+      const index = inputs.findIndex((input) => input.itemId === cost.itemId);
+      if (index < 0) inputs.push(cost);
+      else inputs[index] = { itemId: cost.itemId, quantity: inputs[index]!.quantity + cost.quantity };
+    }
+    variants.push({ ...action, inputs, productQty: action.productQty * option.quantityMultiplier });
+  }
+  return variants;
 }
 
 /** Reads undiscounted Summoning inputs separately from the current action's cost modifiers. */
@@ -450,6 +514,9 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
     actionMastery?: Map<unknown, { xp?: number; level?: number }>;
     getMasteryLevel?: (a: unknown) => number;
     itemChance?: number;
+    getActionModifierQuery?: (a: unknown) => unknown;
+    getUncappedCostReduction?: (a: unknown, item: unknown) => number;
+    getFlatCostReduction?: (a: unknown, item: unknown) => number;
   };
   const actions: MasteryActionSnapshot[] = [];
   const rawActions = swm.actions?.allObjects;
@@ -466,6 +533,11 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
     typeof swm.itemChance === "number" && Number.isFinite(swm.itemChance)
       ? Math.max(0, Math.min(1, swm.itemChance / 100))
       : 0.75;
+  const gameSettings = gameObj && "settings" in gameObj && typeof gameObj.settings === "object" && gameObj.settings !== null
+    ? gameObj.settings
+    : undefined;
+  const perfectCookingEnabled = gameSettings && "enablePerfectCooking" in gameSettings &&
+    typeof gameSettings.enablePerfectCooking === "boolean" ? gameSettings.enablePerfectCooking : undefined;
   const cookingObj = (gameObj as unknown as {
     cooking?: {
       getRecipePerfectChance?: (r: unknown) => number;
@@ -473,8 +545,11 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
     };
   } | undefined)?.cooking;
 
+  const smithing = skill.id === "melvorD:Smithing";
+
   for (const raw of rawActions) {
     const act = raw as Record<string, unknown>;
+    if (act.hasMastery === false) continue;
     const ns = typeof act.namespace === "string" ? act.namespace : undefined;
     if (!isBaseNamespace(ns)) continue;
     const id = String(act.id ?? "");
@@ -516,10 +591,19 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
     const skillWithInterval = skill as unknown as {
       modifyInterval?: (interval: number, action?: unknown) => number;
     };
+    const liveBaseInterval = baseIntervalForLive(act, skillBaseInterval);
+    const fishingInterval = skill.id === "melvorD:Fishing" && gameObj
+      ? readFishingInterval(gameObj, swm, act, id)
+      : undefined;
     let currentIntervalMs: number | undefined;
-    if (typeof skillWithInterval.modifyInterval === "function" && baseIntervalForLive(act, skillBaseInterval) > 0) {
+    if (fishingInterval) {
+      const { minMs, maxMs, modifierPct, flatMs } = fishingInterval;
+      const halve = readModifierNumber(gameObj?.modifiers, "halveSkillInterval") > 0;
+      currentIntervalMs = (modifyInterval(minMs, modifierPct, flatMs, halve) +
+        modifyInterval(maxMs, modifierPct, flatMs, halve)) / 2;
+    } else if (typeof skillWithInterval.modifyInterval === "function" && liveBaseInterval > 0) {
       try {
-        const live = num(skillWithInterval.modifyInterval(baseIntervalForLive(act, skillBaseInterval), raw), 0);
+        const live = num(skillWithInterval.modifyInterval(liveBaseInterval, raw), 0);
         if (live > 0) currentIntervalMs = live;
       } catch {
         currentIntervalMs = undefined;
@@ -535,7 +619,7 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
     const baseIntervalMs =
       baseMin > 0 && baseMax > 0
         ? (baseMin + baseMax) / 2
-        : Math.max(250, baseIntervalForLive(act, skillBaseInterval) || 3000);
+        : Math.max(250, liveBaseInterval || 3000);
 
     const currencyDrops = act.currencyDrops as Array<{ currency?: { id?: string }; quantity?: number }> | undefined;
     const maxCurrencyGp = Array.isArray(currencyDrops)
@@ -562,7 +646,13 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
     const perfectItem = act.perfectItem as { id?: string } | undefined;
     let perfectChancePct: number | undefined;
     let successChancePct: number | undefined;
+    let cookingBaseSuccessPct: number | undefined;
     if (skill.id === "melvorD:Cooking") {
+      const modifiers = gameObj?.modifiers as unknown as { getValue?: (id: string, query: unknown) => number } | undefined;
+      if (swm.getActionModifierQuery && modifiers?.getValue) {
+        const bonus = safeCall(() => modifiers.getValue!("melvorD:successfulCookChance", swm.getActionModifierQuery!(raw)), NaN);
+        if (Number.isFinite(bonus)) cookingBaseSuccessPct = 70 + bonus - 0.6 * masteryLevel;
+      }
       const livePerf = safeCall(() => cookingObj?.getRecipePerfectChance?.(raw), undefined);
       if (typeof livePerf === "number" && Number.isFinite(livePerf)) {
         perfectChancePct = Math.max(0, Math.min(100, livePerf));
@@ -570,6 +660,41 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
       const liveSucc = safeCall(() => cookingObj?.getRecipeSuccessChance?.(raw), undefined);
       if (typeof liveSucc === "number" && Number.isFinite(liveSucc)) {
         successChancePct = Math.max(0, Math.min(100, liveSucc));
+      }
+    }
+    let smithingModifiers: MasteryActionSnapshot["smithingModifiers"];
+    if (smithing) {
+      const mods = gameObj?.modifiers as unknown as { getValue?: (id: string, query: unknown) => number } | undefined;
+      const query = swm.getActionModifierQuery?.(raw);
+      const read = (key: string) => safeCall(
+        () => num(mods?.getValue?.(`melvorD:${key}`, query), readModifierNumber(gameObj?.modifiers, key)),
+        readModifierNumber(gameObj?.modifiers, key)
+      );
+      const coalCostPct = read("smithingCoalCost");
+      const flatCoalCost = read("flatSmithingCoalCost");
+      const removeCoalCosts = read("removeSmithingCoalCosts") > 0;
+      const skillCostReductionPct = read("skillCostReduction");
+      // Live cost getters already include the coal reductions. Only the residual is unexplained.
+      const itemCostModified = itemCosts?.some(({ item }) => {
+        if (!item) return false;
+        const coal = item.id === "melvorD:Coal_Ore";
+        return safeCall(() => num(swm.getUncappedCostReduction?.(raw, item)), 0) !== (coal ? -coalCostPct : 0) ||
+          safeCall(() => num(swm.getFlatCostReduction?.(raw, item)), 0) !== (coal ? -flatCoalCost : 0);
+      }) ?? false;
+      const additionalProductChancePct = read("additionalPrimaryProductChance");
+      const usesCoal = inputs.some((input) => input.itemId === "melvorD:Coal_Ore");
+      if (skillCostReductionPct || itemCostModified || additionalProductChancePct || (usesCoal && (coalCostPct || flatCoalCost || removeCoalCosts))) {
+        smithingModifiers = {
+          coalCostPct: usesCoal ? coalCostPct : 0,
+          flatCoalCost: usesCoal ? flatCoalCost : 0,
+          removeCoalCosts: usesCoal && removeCoalCosts,
+          skillCostReductionPct,
+          itemCostModified,
+          additionalProductChancePct,
+        };
+        const level = "virtualLevel" in skill && typeof skill.virtualLevel === "number" ? skill.virtualLevel : skill.level;
+        if (gameObj?.currentGamemode?.id === "melvorD:Standard" &&
+            applySmithingCape(id, level, inputs, smithingModifiers)) smithingModifiers.pricedCape = true;
       }
     }
     const bonfireXpBonusPct =
@@ -583,12 +708,14 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
       levelReq: Math.max(1, num(act.level, 1)),
       masteryLevel,
       masteryXp,
+      capturedMasteryLevel: masteryLevel,
       baseIntervalMs,
       baseXp: Math.max(0, num(act.baseExperience, 0)),
       productId: product?.id,
       productQty: Math.max(1, num(act.baseQuantity, 1)),
       inputs,
       ...readAlternativeCosts(act),
+      ...(smithingModifiers ? { smithingModifiers } : {}),
       ...(skill.id === "melvorD:Summoning" ? readSummoningCosts(act, skill, gameObj) : {}),
       category: typeof (act.category as { id?: string } | undefined)?.id === "string"
         ? (act.category as { id: string }).id
@@ -599,6 +726,7 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
         ? act.baseInterval
         : undefined,
       currentIntervalMs,
+      ...(fishingInterval ? { fishingInterval } : {}),
       potionIds: potionIds && potionIds.length > 0 ? potionIds : undefined,
       ...(typeof maxCurrencyGp === "number" ? { maxCurrencyGp } : {}),
       ...(skill.id === "melvorD:Thieving" ? readThievingGpBonuses(skill, raw, gameObj) : {}),
@@ -609,6 +737,10 @@ function extractMasteryActions(skill: AnySkill, gameObj?: Game): MasteryActionSn
       ...(perfectItem?.id ? { perfectProductId: perfectItem.id } : {}),
       ...(typeof perfectChancePct === "number" ? { perfectChancePct } : {}),
       ...(typeof successChancePct === "number" ? { successChancePct } : {}),
+      ...(skill.id === "melvorD:Cooking" ? {
+        cookingBaseSuccessPct,
+        perfectCookingEnabled,
+      } : {}),
       ...(typeof act.hasMastery === "boolean" ? { hasMastery: act.hasMastery } : {}),
       ...(seedCost?.item?.id ? { seedItemId: seedCost.item.id, seedCostQty: Math.max(1, num(seedCost.quantity, 1)) } : {}),
       ...(typeof act.tier === "number" ? { tier: act.tier } : {}),
@@ -674,6 +806,7 @@ function buildSkillsSnapshot(gameObj: Game): Record<string, SkillSnapshot> {
       getTrueTotalMasteryActionsInRealm?: (r: unknown) => number;
       totalUnlockedMasteryActionsInRealm?: { get?: (r: unknown) => number | undefined };
       getTotalCurrentMasteryLevelInRealm?: (r: unknown) => number;
+      realmMasteryUnlockLevels?: readonly number[];
       masteryTokenChance?: number;
       getMasteryLevel?: (a: unknown) => number;
     };
@@ -687,6 +820,12 @@ function buildSkillsSnapshot(gameObj: Game): Record<string, SkillSnapshot> {
         : 0;
     const basePoolCap = realmPoolCap > 0 ? realmPoolCap : fallbackPoolCap;
     const masteryPoolXp = hasMastery && defaultRealm ? num(swm._masteryPoolXP?.get?.(defaultRealm), 0) : 0;
+    if ((skill.id === "melvorD:Summoning" || skill.id === "melvorD:Agility") && basePoolCap > 0) {
+      for (const action of masteryActions) {
+        action.capturedMasteryLevel = action.masteryLevel;
+        action.capturedPoolPct = 100 * masteryPoolXp / basePoolCap;
+      }
+    }
     const effectivePoolCap =
       hasMastery && defaultRealm && typeof swm.getMasteryPoolCap === "function"
         ? safeCall(() => num(swm.getMasteryPoolCap!(defaultRealm), basePoolCap), basePoolCap)
@@ -705,7 +844,7 @@ function buildSkillsSnapshot(gameObj: Game): Record<string, SkillSnapshot> {
     const realmUnlockedMasteryActions =
       realmUnlockedRaw > 0
         ? realmUnlockedRaw
-        : masteryActions.filter((a) => a.levelReq <= currentLevelGuard).length;
+        : masteryActions.reduce((n, a) => a.levelReq <= currentLevelGuard ? n + 1 : n, 0);
     const realmCurrentRaw =
       hasMastery && defaultRealm && typeof swm.getTotalCurrentMasteryLevelInRealm === "function"
         ? safeCall(() => num(swm.getTotalCurrentMasteryLevelInRealm!(defaultRealm), 0), 0)
@@ -792,7 +931,7 @@ function buildSkillsSnapshot(gameObj: Game): Record<string, SkillSnapshot> {
     result[skill.id] = {
       id: skill.id,
       name: String(skill.name ?? skill.id),
-      level: Math.min(99, Math.max(1, num(skill.level, 1))),
+      level: skill.id === "melvorD:Hitpoints" ? Math.max(1, num(skill.level, 1)) : currentLevelGuard,
       virtualLevel: Math.max(1, num((skill as unknown as { virtualLevel?: number }).virtualLevel ?? skill.level, 1)),
       xp: num(skill.xp, 0),
       unlocked: Boolean((skill as unknown as { isUnlocked?: boolean }).isUnlocked ?? true),
@@ -817,6 +956,7 @@ function buildSkillsSnapshot(gameObj: Game): Record<string, SkillSnapshot> {
       realmTotalMasteryActions,
       realmUnlockedMasteryActions,
       realmCurrentMasteryLevels,
+      ...(swm.realmMasteryUnlockLevels ? { realmMasteryUnlockLevels: swm.realmMasteryUnlockLevels } : {}),
       masteryTokenChancePct,
       ...(masteryModifiedIntervalMs !== undefined ? { masteryModifiedIntervalMs } : {}),
       ...(hasMastery && typeof (swm as { getMasteryPoolBonusesInRealm?: (r: unknown) => Array<{ percent?: number; modifiers?: unknown }> }).getMasteryPoolBonusesInRealm === "function"
@@ -868,6 +1008,8 @@ function collectBaseItemSources(gameObj: Game): Map<string, DropSourceSnapshot[]
     for (const act of actions) {
       if (!isBaseNamespace(act.namespace as string | undefined)) continue;
       const actId = String(act.id ?? "");
+      // Level and inputs alone cannot establish the prior finds and Cooking masteries needed to bake Lemon Cake.
+      if (skill.id === "melvorD:Cooking" && actId === "melvorF:Lemon_Cake") continue;
       const actName = String(act.name ?? actId);
       const reqLevel = Math.max(1, num(act.level, 1));
       const inputs: Array<{ itemId: string; quantity: number }> = [];
@@ -880,17 +1022,24 @@ function collectBaseItemSources(gameObj: Game): Map<string, DropSourceSnapshot[]
       if ((act.primaryItem as { id?: string } | undefined)?.id) {
         inputs.push({ itemId: (act.primaryItem as { id: string }).id, quantity: 1 });
       }
-      if ((act.product as { id?: string } | undefined)?.id) {
-        addItemSource(sources, (act.product as { id: string }).id, {
-          kind: "skill",
-          sourceId: skill.id,
-          sourceName: `${skill.name}: ${actName}`,
-          probability: 1,
-          quantity: Math.max(1, num(act.baseQuantity, 1)),
-          inputs: inputs.length > 0 ? inputs : undefined,
-          requiresSkillId: skill.id,
-          requiresLevel: reqLevel,
-        });
+      const product = act.product;
+      const productId = product && typeof product === "object" && "id" in product && typeof product.id === "string"
+        ? product.id : undefined;
+      if (productId) {
+        const recipe = { id: actId, inputs, productQty: Math.max(1, num(act.baseQuantity, 1)), ...readAlternativeCosts(act) };
+        const variants = requiresAlternativeCost(recipe) ? alternativeRecipes(recipe) : [recipe];
+        for (const variant of variants) {
+          addItemSource(sources, productId, {
+            kind: "skill",
+            sourceId: skill.id,
+            sourceName: `${skill.name}: ${actName}`,
+            probability: 1,
+            quantity: variant.productQty,
+            inputs: variant.inputs.length > 0 ? variant.inputs : undefined,
+            requiresSkillId: skill.id,
+            requiresLevel: reqLevel,
+          });
+        }
       }
       // Cooking Perfect food variant (static base probability here; live chance overlaid in buildItemsSnapshot)
       const perfectItem = act.perfectItem as { id?: string } | undefined;
@@ -3292,7 +3441,7 @@ function buildItemsSnapshot(
   // active-action getters (such as mining.getRockGemChance, which reads this.activeRock).
   const miningGemBonus = readModifierNumber(gameObj.modifiers, "miningGemChance");
   const offItemPct = readModifierNumber(gameObj.modifiers, "offItemChance");
-  const liveMiningGemMult = Math.max(0.01, (1 + miningGemBonus) * (1 + offItemPct / 100));
+  const liveMiningGemMult = miningGemChancePct(miningGemBonus, offItemPct);
 
   const thievObj = gameObj.thieving as unknown as {
     baseAreaUniqueChance?: number;
@@ -3347,14 +3496,19 @@ function buildItemsSnapshot(
     });
   }
 
-  const cookingPerfectProbByItem = new Map<string, number>();
+  // Item acquisition also considers static skill sources independently of current methods.
+  let modifiedSmithingProducts: Map<string, MasteryActionSnapshot> | undefined;
+  for (const act of skills["melvorD:Smithing"]?.masteryActions ?? []) {
+    if (act.smithingModifiers && act.productId) (modifiedSmithingProducts ??= new Map()).set(act.productId, act);
+  }
+
+  const cookingProbByItem = new Map<string, number>();
   for (const act of skills["melvorD:Cooking"]?.masteryActions ?? []) {
-    if (act.perfectProductId && typeof act.perfectChancePct === "number") {
-      cookingPerfectProbByItem.set(
-        act.perfectProductId,
-        Math.max(0.05, Math.min(1, act.perfectChancePct / 100))
-      );
-    }
+    if (act.successChancePct === undefined) continue;
+    const success = act.successChancePct / 100;
+    const perfect = act.perfectProductId && act.perfectCookingEnabled !== false ? (act.perfectChancePct ?? 0) / 100 : 0;
+    if (act.productId) cookingProbByItem.set(act.productId, success * (1 - perfect));
+    if (act.perfectProductId) cookingProbByItem.set(act.perfectProductId, success * perfect);
   }
 
   for (const tpl of catalog.items) {
@@ -3370,6 +3524,24 @@ function buildItemsSnapshot(
     }
 
     let sources = tpl.sources;
+    // The shipped web catalog predates the split into individual log baskets.
+    if (tpl.id === "melvorF:Arrow_Shafts") {
+      const action = skills["melvorD:Fletching"]?.masteryActions.find((act) => act.productId === tpl.id);
+      const source = sources.find((entry) => entry.kind === "skill" && entry.sourceId === "melvorD:Fletching");
+      sources = sources.filter((entry) => entry.kind !== "skill" || entry.sourceId !== "melvorD:Fletching");
+      if (source && action) {
+        sources = [...sources, ...alternativeRecipes(action).map((recipe) => ({
+          ...source, inputs: recipe.inputs, quantity: recipe.productQty,
+        }))];
+      }
+    }
+    const smithing = modifiedSmithingProducts?.get(tpl.id);
+    if (smithing) {
+      sources = smithing.smithingModifiers?.pricedCape
+        ? sources.map((source) => source.kind === "skill" && source.sourceId === "melvorD:Smithing"
+          ? { ...source, inputs: smithing.inputs } : source)
+        : sources.filter((source) => source.kind !== "skill" || source.sourceId !== "melvorD:Smithing");
+    }
     const hasDynamicSource =
       sources.length > 0 &&
       sources.some(
@@ -3379,12 +3551,12 @@ function buildItemsSnapshot(
           s.sourceName === "Fishing: Junk Table" ||
           s.sourceName === "Woodcutting: Random product" ||
           s.sourceName.startsWith("Thieving Area (") ||
-          s.sourceName.startsWith("Cooking Perfect:")
+          s.sourceId === "melvorD:Cooking"
       );
     if (hasDynamicSource) {
       sources = sources.map((s) => {
         if (s.sourceName === "Mining: Gem drop") {
-          return { ...s, probability: Math.max(1e-6, Math.min(1, s.probability * liveMiningGemMult)) };
+          return { ...s, probability: s.probability * liveMiningGemMult };
         }
         if (s.sourceName.startsWith("Thieving Area (")) {
           return { ...s, probability: Math.max(1e-6, Math.min(1, s.probability * liveThievAreaMult)) };
@@ -3399,9 +3571,8 @@ function buildItemsSnapshot(
           const liveWc = wcLiveProducts.get(tpl.id);
           return liveWc ? { ...s, probability: liveWc.prob, quantity: liveWc.qty } : s;
         }
-        if (s.sourceName.startsWith("Cooking Perfect:")) {
-          const livePerf = cookingPerfectProbByItem.get(tpl.id);
-          return livePerf !== undefined ? { ...s, probability: livePerf } : s;
+        if (s.sourceId === "melvorD:Cooking") {
+          return { ...s, probability: cookingProbByItem.get(tpl.id) ?? 0 };
         }
         return s;
       });
@@ -3667,9 +3838,27 @@ export function captureCompletionSnapshot(
 
   const player = gameObj.combat?.player;
   const pStats = player?.stats;
-  const maxHp = Math.max(100, num(pStats?.maxHitpoints, 100));
+  const liveNumberMultiplier = readLiveNumberMultiplier();
+  const maxHp = Math.max(liveNumberMultiplier, num(pStats?.maxHitpoints, 100));
   const autoEatThresholdPct = readModifierNumber(gameObj.modifiers, "autoEatThreshold");
   const autoEatEfficiencyPct = readModifierNumber(gameObj.modifiers, "autoEatEfficiency");
+  const autoEatHPLimitPct = readModifierNumber(gameObj.modifiers, "autoEatHPLimit");
+  const rawFoodSlots = (player as unknown as { food?: { slots?: unknown } } | undefined)?.food?.slots;
+  const equippedFood: Array<{ itemId: string; quantity: number }> = [];
+  if (Array.isArray(rawFoodSlots)) {
+    for (const slot of rawFoodSlots) {
+      const rec = slot as { item?: { id?: unknown }; itemId?: unknown; quantity?: unknown } | undefined;
+      const itemId = typeof rec?.item?.id === "string"
+        ? rec.item.id
+        : typeof rec?.itemId === "string"
+          ? rec.itemId
+          : undefined;
+      const quantity = num(rec?.quantity, 0);
+      if (itemId && itemId !== "melvorD:Empty_Food" && quantity > 0) {
+        equippedFood.push({ itemId, quantity });
+      }
+    }
+  }
   const drPct = typeof pStats?.getResistance === "function" && gameObj.normalDamage
     ? safeCall(() => num(pStats.getResistance!(gameObj.normalDamage), 0), 0)
     : 0;
@@ -3680,10 +3869,13 @@ export function captureCompletionSnapshot(
   });
 
   const agilityBuiltObstacleIds: string[] = [];
+  const builtSlots: Record<string, number> = {};
   let agilityBuiltPillarId: string | undefined;
   const course = getBaseAgilityCourse(gameObj);
-  course?.builtObstacles?.forEach?.((obs) => {
-    if (obs?.id) agilityBuiltObstacleIds.push(obs.id);
+  course?.builtObstacles?.forEach?.((obs, slot) => {
+    if (!obs?.id) return;
+    agilityBuiltObstacleIds.push(obs.id);
+    if (typeof slot === "number") builtSlots[obs.id] = slot;
   });
   course?.builtPillars?.forEach?.((pillar) => {
     if (pillar?.id) agilityBuiltPillarId = pillar.id;
@@ -3885,11 +4077,29 @@ export function captureCompletionSnapshot(
     activeSummoningSynergyKey = undefined;
   }
 
+  const cookingGlove = activeSetEquippedItems.find((item) => item.id === "melvorD:Cooking_Gloves");
+  const chargeRegistry = (gameObj as unknown as {
+    itemCharges?: { getCharges?: (item: EquipmentItem) => number };
+  }).itemCharges;
+  const cookingGloveCharges = cookingGlove && chargeRegistry?.getCharges
+    ? Math.max(0, num(safeCall(() => chargeRegistry.getCharges!(cookingGlove), 0), 0))
+    : undefined;
+  const activeCookingTablets: Record<string, number> = {};
+  if (activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig") {
+    for (const equipped of player?.equipment?.equippedArray ?? []) {
+      const item = equipped.item;
+      if (equipped.occupiedBy === undefined && item &&
+        (item.id === "melvorF:Summoning_Familiar_Pig" || item.id === "melvorF:Summoning_Familiar_Mole")) {
+        const quantity = "quantity" in equipped ? equipped.quantity : 0;
+        activeCookingTablets[item.id] = Math.max(0, num(quantity, 0));
+      }
+    }
+  }
+
   const fishingSecretAreaUnlocked = Boolean(
     (gameObj.fishing as unknown as { secretAreaUnlocked?: boolean } | undefined)?.secretAreaUnlocked
   );
 
-  const liveNumberMultiplier = readLiveNumberMultiplier();
   const tsRaw = gameObj.township as unknown as {
     currentPopulation?: number;
     currentEducation?: number;
@@ -3898,6 +4108,7 @@ export function captureCompletionSnapshot(
     baseXPRate?: number;
     /** Probability of a Township pet per 3,600 s passive tick (`1 / (oneDayInTicks * 5)`). */
     chanceForPet?: number;
+    savedClock?: CompletionSnapshot["townshipSavedClock"];
     totalBuildings?: number;
     townData?: { population?: number; health?: number };
     getGPGainRate?: () => number;
@@ -3937,6 +4148,10 @@ export function captureCompletionSnapshot(
     typeof tsRaw?.getGPGainRate === "function"
       ? safeCall(() => Math.max(0, num(tsRaw.getGPGainRate!(), 0)), undefined)
       : undefined;
+  const cats = tsRaw?.buildings?.getObjectByID?.("melvorF:Malcs_Cats");
+  const townshipMalcsCats = cats && typeof tsRaw?.countNumberOfBuildings === "function"
+    ? safeCall(() => tsRaw.countNumberOfBuildings!(cats), undefined)
+    : undefined;
   const hallBuilding = tsRaw?.buildings?.getObjectByID?.("melvorF:Town_Hall");
   const townHallCount =
     hallBuilding && typeof tsRaw?.countNumberOfBuildings === "function"
@@ -3944,21 +4159,33 @@ export function captureCompletionSnapshot(
       : undefined;
   let farmingPlotCount = 0;
   const farmingPlotsByCategory = { allotment: 0, herb: 0, tree: 0 };
-  for (const p of gameObj.farming?.plots?.allObjects ?? []) {
-    const rawPlot = p as unknown as { state?: number; category?: { id?: string } };
-    if (rawPlot.state === 0) continue;
+  const farmingEmptyPlotsByCategory = { allotment: 0, herb: 0, tree: 0 };
+  const farmingSavedPlots: NonNullable<CompletionSnapshot["farmingSavedPlots"]> = [];
+  const farmingPlots = gameObj.farming?.plots?.allObjects;
+  for (const p of farmingPlots ?? []) {
+    const rawPlot = p as unknown as {
+      id?: string; state?: number; category?: { id?: string };
+      savedPlot?: Omit<NonNullable<CompletionSnapshot["farmingSavedPlots"]>[number], "id" | "state">;
+    };
+    if (rawPlot.state === undefined || rawPlot.state === 0) continue;
+    if (rawPlot.id && rawPlot.savedPlot && (rawPlot.state >= 2 || rawPlot.id === "melvorD:AllotmentPlot1")) {
+      farmingSavedPlots.push({ id: rawPlot.id, state: rawPlot.state, ...rawPlot.savedPlot });
+    }
     farmingPlotCount += 1;
     const catId = rawPlot.category?.id;
-    if (catId === "melvorD:Allotment") farmingPlotsByCategory.allotment += 1;
-    else if (catId === "melvorD:Herb") farmingPlotsByCategory.herb += 1;
-    else if (catId === "melvorD:Tree") farmingPlotsByCategory.tree += 1;
+    const key = catId === "melvorD:Allotment" ? "allotment" :
+      catId === "melvorD:Herb" ? "herb" : catId === "melvorD:Tree" ? "tree" : undefined;
+    if (key) {
+      farmingPlotsByCategory[key] += 1;
+      if (rawPlot.state === 1) farmingEmptyPlotsByCategory[key] += 1;
+    }
   }
 
   const comp = gameObj.completion;
   const skillLevelsCurrent = num(comp?.skillLevelProgress?.currentCount?.getCompValue?.("melvorBaseGame"), 0);
   const skillLevelsMax = Math.max(1, num(comp?.skillLevelProgress?.maximumCount?.getCompValue?.("melvorBaseGame"), 2376));
   const masteryCurrent = num(comp?.masteryProgress?.currentCount?.getCompValue?.("melvorBaseGame"), 0);
-  const masteryMax = Math.max(1, num(comp?.masteryProgress?.maximumCount?.getCompValue?.("melvorBaseGame"), 55044));
+  const masteryMax = Math.max(1, num(comp?.masteryProgress?.maximumCount?.getCompValue?.("melvorBaseGame"), 54_945));
   const itemsCurrent = num(comp?.itemProgress?.currentCount?.getCompValue?.("melvorBaseGame"), 0);
   const itemsMax = Math.max(1, num(comp?.itemProgress?.maximumCount?.getCompValue?.("melvorBaseGame"), 1281));
   const monstersCurrent = num(comp?.monsterProgress?.currentCount?.getCompValue?.("melvorBaseGame"), 0);
@@ -3978,8 +4205,10 @@ export function captureCompletionSnapshot(
         typeof agLive?.getObstacleBuildCosts === "function"
           ? safeCall(() => extractCostsObj(agLive.getObstacleBuildCosts!(tpl.obsRef)), fallback)
           : fallback;
+      const slot = builtSlots[tpl.base.id];
       return {
         ...tpl.base,
+        ...(slot !== undefined && slot !== tpl.base.category ? { builtSlot: slot } : {}),
         liveGpCost: liveCosts.gp,
         ...(liveCosts.sc > 0 ? { liveScCost: liveCosts.sc } : {}),
         liveItemCosts: liveCosts.items,
@@ -4111,6 +4340,13 @@ export function captureCompletionSnapshot(
       }
     }
   }
+  const thievingSkill = gameObj.skills?.allObjects?.find((skill) => skill.id === "melvorD:Thieving");
+  // Query with Thieving's Melvor-realm scope so pool stealth and Melvor gear/stun bonuses apply
+  // without leaking Abyssal-only modifiers or per-NPC mastery stealth.
+  const readThievingMod = (key: string, prop: string): number =>
+    thievingSkill && typeof gmAny?.getValue === "function" && "modQuery" in thievingSkill && thievingSkill.modQuery !== undefined
+      ? querySkillMod(gameObj, key, thievingSkill)
+      : readModifierNumber(gameObj.modifiers, prop);
 
   return {
     gamemodeId: gmId,
@@ -4128,6 +4364,8 @@ export function captureCompletionSnapshot(
         : {}),
       autoEatThresholdPct,
       autoEatEfficiencyPct,
+      autoEatHPLimitPct,
+      ...(equippedFood.length > 0 ? { equippedFood } : {}),
       activeWastefulRing: activeSetEquippedItems.some((item) => item.id === "melvorF:Wasteful_Ring"),
       damageReductionPct: drPct,
       damageReductionCapPct: Math.max(1, num((gameObj as unknown as { normalDamage?: { resistancCap?: number } }).normalDamage?.resistancCap, 95)),
@@ -4183,6 +4421,8 @@ export function captureCompletionSnapshot(
     ...(summoningMarks.length > 0 ? { summoningMarks } : {}),
     unlockedSummoningSynergies,
     activeSummoningSynergyKey,
+    ...(cookingGloveCharges !== undefined ? { activeCookingGloveCharges: cookingGloveCharges } : {}),
+    ...(activeSummoningSynergyKey === "melvorF:Mole|melvorF:Pig" ? { activeCookingTablets } : {}),
     // Active set only, like the live modifiers that already include its flat Thieving GP.
     leprechaunEquipped: Boolean(
       (gameObj.combat?.player as unknown as { equipment?: { equippedArray?: Array<{ item?: { id?: string } }> } } | undefined)
@@ -4193,19 +4433,23 @@ export function captureCompletionSnapshot(
     fishingSecretAreaUnlocked,
     townshipTasksCompleted: tsTasksCompleted,
     townshipBuildingCount: tsBuildingCount,
+    ...(townshipMalcsCats !== undefined ? { townshipMalcsCats } : {}),
     ...(tsPetChancePerTick !== undefined ? { townshipPetChancePerTick: tsPetChancePerTick } : {}),
     numberMultiplier: liveNumberMultiplier,
     ...(townshipPopulation !== undefined ? { townshipPopulation } : {}),
     ...(townshipGpPerHour !== undefined ? { townshipGpPerHour } : {}),
+    ...(tsRaw?.savedClock ? { townshipSavedClock: tsRaw.savedClock } : {}),
     ...(townHallCount !== undefined ? { townHallCount } : {}),
     farmingPlotCount,
-    ...(farmingPlotCount > 0 ? { farmingPlotsByCategory } : {}),
+    ...(farmingPlots ? { farmingPlotsByCategory, farmingEmptyPlotsByCategory } : {}),
+    ...(farmingSavedPlots.length ? { farmingSavedPlots } : {}),
     globalModifiers: {
       halveSkillInterval: readModifierNumber(gameObj.modifiers, "halveSkillInterval") > 0,
       halveSkillXp: readModifierNumber(gameObj.modifiers, "halveSkillXP") > 0,
       halveMasteryXp: readModifierNumber(gameObj.modifiers, "halveMasteryXP") > 0,
       globalDoublingPct: readModifierNumber(gameObj.modifiers, "globalItemDoublingChance"),
       offItemChancePct: readModifierNumber(gameObj.modifiers, "offItemChance"),
+      miningGemChanceBonusPct: readModifierNumber(gameObj.modifiers, "miningGemChance"),
       combatLootDoublingPct: readModifierNumber(gameObj.modifiers, "combatLootDoublingChance"),
       currencyGainPct: liveCurrencyGainPct,
       allowSignetDrops: readModifierNumber(gameObj.modifiers, "allowSignetDrops") > 0,
@@ -4213,10 +4457,10 @@ export function captureCompletionSnapshot(
       cannotFishJunk: readModifierNumber(gameObj.modifiers, "cannotFishJunk") > 0,
       fishingSpecialShiftPct: readModifierNumber(gameObj.modifiers, "fishingSpecialChance"),
       fishingExtraSpecialPct: readModifierNumber(gameObj.modifiers, "fishingAdditionalSpecialItemChance"),
-      thievingStealth: readModifierNumber(gameObj.modifiers, "thievingStealth"),
-      thievingStunIntervalPct: readModifierNumber(gameObj.modifiers, "thievingStunInterval"),
-      thievingStunAvoidancePct: readModifierNumber(gameObj.modifiers, "thievingStunAvoidanceChance"),
-      thievingAreaUniquePct: readModifierNumber(gameObj.modifiers, "thievingAreaUniqueChancePercent"),
+      thievingStealth: readThievingMod("melvorD:thievingStealth", "thievingStealth"),
+      thievingStunIntervalPct: readThievingMod("melvorD:thievingStunInterval", "thievingStunInterval"),
+      thievingStunAvoidancePct: readThievingMod("melvorD:thievingStunAvoidanceChance", "thievingStunAvoidanceChance"),
+      thievingAreaUniquePct: readThievingMod("melvorD:thievingAreaUniqueChancePercent", "thievingAreaUniqueChancePercent"),
       flatMiningNodeHp: readModifierNumber(gameObj.modifiers, "flatMiningNodeHP"),
       noMiningNodeDamagePct: baseNoMiningDmg,
       noMiningNodeDamageOrePct,

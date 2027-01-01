@@ -117,7 +117,7 @@ function makeSnapshot(
   overrides: Partial<CompletionSnapshot> = {}
 ): CompletionSnapshot {
   return {
-    gp: 0,
+    gp: 1_000_000,
     slayerCoins: 0,
     skills,
     items,
@@ -254,7 +254,8 @@ function fishermanFixture(bankShards = 0) {
     },
     {
       "melvorF:Summoning_Shard": makeItem("melvorF:Summoning_Shard", { bankQty: bankShards, gpCost: 200 }),
-      "melvorD:Shrimp": makeItem("melvorD:Shrimp"),
+      // The source below replenishes food; the saved item makes it a selectable food plan.
+      "melvorD:Shrimp": makeItem("melvorD:Shrimp", { bankQty: 1 }),
       "melvorD:Banked_Sword": makeItem("melvorD:Banked_Sword", { bankQty: 100, sellsForGp: 1000 }),
     },
     { unlockedSummoningSynergies: ["melvorF:Leprechaun|melvorF:Monkey"] }
@@ -334,7 +335,142 @@ function fixedPlanMethods(
   };
 }
 
+describe("Standard Woodcutting log sales", () => {
+  const wood = "melvorD:Woodcutting";
+  const oak = "melvorD:Oak_Logs";
+  const normal = "melvorD:Normal_Logs";
+  const prices = [
+    ["Normal", 1, 1, 3], ["Oak", 5, 7, 15], ["Willow", 10, 15, 30],
+    ["Teak", 20, 30, 60], ["Maple", 35, 52, 105], ["Mahogany", 50, 75, 150],
+    ["Yew", 75, 112, 225], ["Magic", 400, 600, 1200], ["Redwood", 25, 37, 75],
+  ] as const;
+
+  function woodSnapshot(masteryPoolXp: number) {
+    const items: Record<string, BaseItemSnapshot> = {};
+    for (const [tree, sellsForGp] of prices) {
+      const id = `melvorD:${tree}_Logs`;
+      items[id] = makeItem(id, { sellsForGp });
+    }
+    return makeSnapshot({
+      [wood]: makeSkill(wood, "Woodcutting", 98, {
+        masteryPoolXp, baseMasteryPoolCap: 10_000_000, effectiveMasteryPoolCap: 12_000_000,
+      }),
+    }, items, { gamemodeId: "melvorD:Standard", gp: 0 });
+  }
+
+  it("quotes one and two logs per stack below, at and above 50% of base capacity", () => {
+    for (const pool of [4_999_999.5, 5_000_000, 6_500_000]) {
+      const methods = indexCurrentMethods(woodSnapshot(pool), []);
+      for (const [tree, base, one, two] of prices) {
+        const id = `melvorD:${tree}_Logs`;
+        expect(methods.saleValue({ [id]: 1 }), tree).toBe(pool < 5_000_000 ? base : one);
+        expect(methods.saleValue({ [id]: 2 }), tree).toBe(pool < 5_000_000 ? base * 2 : two);
+      }
+    }
+  });
+
+  it("rounds each species separately and does not quote fractional stacks or boost other items", () => {
+    const snap = woodSnapshot(5_000_000);
+    const other = "melvorTotH:Carrion_Logs";
+    snap.items[other] = makeItem(other, { sellsForGp: 9 });
+    const methods = indexCurrentMethods(snap, []);
+    expect(methods.saleValue({ [oak]: 1, [normal]: 1, [other]: 1 })).toBe(17);
+    expect(methods.saleValue({ [oak]: 1.05, [normal]: 2 })).toBe(3);
+    expect(methods.saleValue({ [oak]: 1.05, [normal]: 2 }, "recurring")).toBeCloseTo(10.875);
+    const hardcore = indexCurrentMethods({ ...snap, gamemodeId: "melvorD:Hardcore" }, []);
+    expect(hardcore.saleValue({ [oak]: 2 })).toBe(10);
+  });
+
+  it("discloses parity uncertainty when the log value comes from opening a chest", () => {
+    const snap = woodSnapshot(5_000_000);
+    const chest = "melvorD:Chest";
+    snap.items[chest] = makeItem(chest, { sellsForGp: 1 });
+    snap.items[oak]!.sources = [{
+      kind: "chest", sourceId: chest, sourceName: "Open chest", probability: 0.5, quantity: 1,
+    }];
+    const farm = makeMethod("chest-farm", { leadSkillIds: [wood], outputs: { [chest]: 1 } });
+    const result = compareGp(snap, indexCurrentMethods(snap, [farm]));
+    expect(result.active?.pick.gpPerHour).toBe(3.75);
+    expect(result.active?.pick.setup.join(" ")).toContain("stack parity distribution");
+  });
+
+  it("ranks pooled sales without spending expected logs on the first purchase", () => {
+    const snap = woodSnapshot(5_000_000);
+    const cut = makeMethod("cut", {
+      leadSkillIds: [wood], outputs: { [oak]: 1.05 }, guaranteedOutputs: { [oak]: 1 }, gpCost: 1,
+    });
+    const blocked = compareGp(snap, indexCurrentMethods(snap, [cut]));
+    expect(blocked.active).toBeUndefined();
+    expect(blocked.comparison.rows.find((row) => row.skillId === wood)?.reason).toBe("Insufficient startup GP");
+    const funded = { ...snap, gp: 1 };
+    const result = compareGp(funded, indexCurrentMethods(funded, [cut]));
+    expect(result.active?.pick.gpPerHour).toBeCloseTo(6.875);
+    expect(result.active?.pick.setup.join(" ")).toContain("Sell logs in bulk");
+  });
+});
+
 describe("Step 2 GP comparison", () => {
+  it("requires the whole charge-pack purchase but uses saved charges before buying", () => {
+    const mining = "melvorD:Mining";
+    const snap = makeSnapshot({ [mining]: makeSkill(mining, "Mining") }, {}, { gp: 499_999 });
+    const glove = makeMethod("glove", {
+      leadSkillIds: [mining], gp: 1000, inputs: { "charge:melvorD:Gem_Gloves": 1 },
+    });
+    const indexed = indexCurrentMethods(snap, [glove]);
+    const blocked = compareGp(snap, indexed);
+    expect(blocked.active).toBeUndefined();
+    expect(blocked.comparison.rows.find((row) => row.skillId === mining)?.reason).toBe("Insufficient startup GP");
+
+    const funded = { ...snap, gp: 500_000 };
+    const result = compareGp(funded, indexCurrentMethods(funded, [glove]));
+    expect(result.active?.pick.gpPerHour).toBe(750);
+    const owned = { ...snap, gp: 0, gemGloveCharges: 1 };
+    expect(compareGp(owned, indexCurrentMethods(owned, [glove])).active).toBeUndefined();
+    const enoughToReplace = { ...snap, gp: 500_000, gemGloveCharges: 1 };
+    const stocked = compareGp(enoughToReplace, indexCurrentMethods(enoughToReplace, [glove]));
+    expect(stocked.active?.pick.gpPerHour).toBe(750);
+  });
+
+  it("prices recurring Mining Gloves in whole 500-charge packs", () => {
+    const mining = "melvorD:Mining";
+    const snap = makeSnapshot({ [mining]: makeSkill(mining, "Mining") }, {}, {
+      gp: 74_999, miningGloveCharges: 1,
+    });
+    const glove = makeMethod("mining-glove", {
+      leadSkillIds: [mining], gp: 1000, inputs: { "charge:melvorD:Mining_Gloves": 1 },
+    });
+    expect(compareGp(snap, indexCurrentMethods(snap, [glove])).active).toBeUndefined();
+    const funded = { ...snap, gp: 75_000 };
+    expect(compareGp(funded, indexCurrentMethods(funded, [glove])).active?.pick.gpPerHour).toBe(850);
+  });
+
+  it("never ranks manual combat repeats or blocked passive supply", () => {
+    const snap = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") });
+    const safe = makeMethod("safe", { leadSkillIds: [FISHING], gp: 100 });
+    const manualCombat = makeMethod("combat:boss", {
+      leadSkillIds: [FISHING], gp: 1000, idleSafe: false, sourceKind: "dungeon",
+    });
+    const blocked = makeMethod("passive:blocked", {
+      leadSkillIds: [FISHING], gp: 2000, lane: "passive", progressionBlocker: "Unverified tick",
+    });
+    const result = compareGp(snap, indexCurrentMethods(snap, [safe, manualCombat, blocked]));
+    expect(result.active?.method.id).toBe("safe");
+    expect(result.manual).toBeUndefined();
+    expect(result.passive).toBeUndefined();
+  });
+  it("keeps partial snapshots detached while continuing the same ranking", () => {
+    const { snapshot, methods } = fishermanFixture();
+    const job = createGpComparisonJob(snapshot, methods, DEFAULT_ESTIMATOR_CONFIG);
+    job.stepBatch(0);
+    const early = job.snapshot();
+    const saved = structuredClone(early);
+    expect(early.comparison.searchStopped).toBeDefined();
+    job.stepBatch(Infinity);
+    expect(early).toEqual(saved);
+    expect(job.snapshot()).toEqual(compareGp(snapshot, methods));
+    expect(job.revision).toBeGreaterThan(0);
+  });
+
   it("reports searched method counts when stopped early", () => {
     const { snapshot, methods } = fishermanFixture();
     expect(methods.candidates.length).toBeGreaterThan(0);
@@ -497,6 +633,195 @@ describe("Step 2 GP comparison", () => {
     expect(manualRow.reason).toBe("No profitable method");
   });
 
+  it("skips an entire dominated supplier tree but keeps the exact frontier available to other callers", () => {
+    const snapshot = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") });
+    const winner = makeMethod("winner", { gp: 200, leadSkillIds: [FISHING] });
+    const ore = makeMethod("ore", { outputs: { ore: 1 }, gp: 10 });
+    const bar = makeMethod("bar", { outputs: { bar: 1 }, inputs: { ore: 2 } });
+    const root = makeMethod("root", { inputs: { bar: 1 }, gp: 120, leadSkillIds: [FISHING] });
+    const index = indexCurrentMethods(snapshot, [winner, ore, bar, root]);
+    const solved: string[] = [];
+    const bounded = compareGp(snapshot, { ...index, *solve(method, options) {
+      solved.push(method.id);
+      return yield* index.solve(method, options);
+    } });
+    expect(solved).not.toContain(root.id);
+    const full = indexCurrentMethods(snapshot, [winner, ore, bar, root]);
+    expect(bounded).toEqual(compareGp(snapshot, { ...full, gpSuppliers: undefined }));
+    const search = index.solve(root, { economy: true });
+    let step = search.next();
+    while (!step.done) step = search.next();
+    expect(step.value[0]!.steps.map(({ method }) => method.id)).toEqual(["ore", "bar", "root"]);
+  });
+
+  it("keeps a new indirect row, manual supplier, zero-hour joint loot and a stable rate tie", () => {
+    const snapshot = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing"),
+      [SUMMONING]: makeSkill(SUMMONING, "Summoning") }, { loot: makeItem("loot", { sellsForGp: 500 }) });
+    const winner = makeMethod("winner", { gp: 200, leadSkillIds: [FISHING] });
+    const root = makeMethod("root", { inputs: { bar: 1 }, gp: 100, leadSkillIds: [FISHING] });
+    const bar = makeMethod("bar", { inputs: { ore: 1 }, outputs: { bar: 1 } });
+    for (const ore of [
+      makeMethod("support", { outputs: { ore: 1 }, xp: { [SUMMONING]: 1 } }),
+      makeMethod("manual", { outputs: { ore: 1 }, idleSafe: false, xp: { [SUMMONING]: 1 } }),
+      makeMethod("joint", { outputs: { ore: 1, loot: 1 }, hours: 0, sourceKind: "shop" }),
+    ]) {
+      const all = [winner, root, bar, ore];
+      const index = indexCurrentMethods(snapshot, all);
+      const full = indexCurrentMethods(snapshot, all);
+      const cfg = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: true };
+      const bounded = compareGp(snapshot, index, cfg);
+      expect(bounded).toEqual(compareGp(snapshot, { ...full, gpSuppliers: undefined }, cfg));
+      if (ore.id === "support") expect(bounded.comparison.rows.find(r => r.skillId === SUMMONING)?.best?.name).toBe("root");
+      if (ore.id === "manual") expect(bounded.comparison.rows.find(r => r.skillId === SUMMONING)?.manual?.name).toBe("root");
+      if (ore.id === "joint") expect(bounded.active?.pick.gpPerHour).toBe(300);
+    }
+    const tie = makeMethod("a", { inputs: { bar: 1 }, gp: 200, leadSkillIds: [FISHING] });
+    const prior = makeMethod("z", { inputs: { bar: 1 }, gp: 200, leadSkillIds: [FISHING] });
+    const supplier = makeMethod("provider", { outputs: { bar: 1 }, gp: 200 });
+    const result = compareGp(snapshot, indexCurrentMethods(snapshot, [prior, tie, supplier]));
+    expect(result.comparison.rows.find(r => r.skillId === FISHING)?.direct)
+      .toMatchObject({ name: "a", gpPerHour: 200 });
+  });
+
+  it("bounds full supplier proceeds while retaining indirect, manual and equal-rate winners", () => {
+    const mining = "melvorD:Mining";
+    const snapshot = makeSnapshot({
+      [FISHING]: makeSkill(FISHING, "Fishing"),
+      [mining]: makeSkill(mining, "Mining"),
+    });
+    const target = makeMethod("target", { leadSkillIds: [FISHING], gp: 1 });
+    const miner = makeMethod("miner", { xp: { [mining]: 1 } });
+    const manualSupplier = makeMethod("manual", { idleSafe: false });
+    const plans = [
+      supplyPlan([target], 1, 90),
+      { ...supplyPlan([miner, target], 1, 20), stock: { byproduct: 90 } },
+      { ...supplyPlan([manualSupplier, target], 1, 120), idleSafe: false },
+      { ...supplyPlan([target], 1, 120), idleSafe: false },
+    ];
+    const methods = fixedPlanMethods([target], { [target.id]: plans });
+    methods.saleValue = (stock) => stock.byproduct ?? 0;
+    const reference = compareGp(snapshot, methods);
+    let invoices = 0;
+    const counted = {
+      ...snapshot,
+      get gemGloveCharges() { invoices++; return snapshot.gemGloveCharges; },
+    };
+    const optimized = compareGp(counted, { ...methods, hasAcyclicOpeningPrices: () => true });
+    expect(optimized).toEqual(reference);
+    expect(invoices).toBe(2);
+    expect(optimized.active?.pick.gpPerHour).toBe(110);
+    expect(optimized.comparison.rows.find((row) => row.skillId === mining)?.best?.gpPerHour).toBe(110);
+    expect(optimized.comparison.rows.find((row) => row.skillId === mining)?.direct).toBeUndefined();
+    expect(optimized.manual?.supply.steps.map(({ method }) => method.id)).toEqual(["target"]);
+    const noManual = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears: false };
+    const withoutManual = compareGp(snapshot, { ...methods, hasAcyclicOpeningPrices: () => true }, noManual);
+    expect(withoutManual).toEqual(compareGp(snapshot, methods, noManual));
+    expect(withoutManual.manual).toBeUndefined();
+  });
+
+  it("keeps an indirect skill winner below the overall and direct incumbents", () => {
+    const mining = "melvorD:Mining";
+    const snapshot = makeSnapshot({
+      [FISHING]: makeSkill(FISHING, "Fishing"),
+      [mining]: makeSkill(mining, "Mining"),
+    });
+    const faster = makeMethod("faster", { leadSkillIds: [FISHING], gp: 200 });
+    const target = makeMethod("target", { leadSkillIds: [FISHING], gp: 1 });
+    const miner = makeMethod("miner", { xp: { [mining]: 1 }, gp: 60 });
+    const methods = fixedPlanMethods([faster, target], {
+      [faster.id]: [supplyPlan([faster], 1, 200)],
+      [target.id]: [supplyPlan([target], 1, 50), supplyPlan([miner, target], 1, 110)],
+    });
+    const result = compareGp(snapshot, { ...methods, hasAcyclicOpeningPrices: () => true });
+    expect(result).toEqual(compareGp(snapshot, methods));
+    expect(result.active?.method.id).toBe("faster");
+    expect(result.comparison.rows.find((row) => row.skillId === FISHING)?.direct?.gpPerHour).toBe(200);
+    expect(result.comparison.rows.find((row) => row.skillId === mining)?.best?.gpPerHour).toBe(110);
+  });
+
+  it("falls back from unresolved and unaffordable leaders without losing classifications", () => {
+    const snapshot = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") }, {}, { gp: 10 });
+    const target = makeMethod("target", { leadSkillIds: [FISHING], gp: 1 });
+    const broken = makeMethod("broken", { inputs: { "unresolved:ingredient": 1 } });
+    const shop = makeMethod("shop", { sourceKind: "shop", gpCost: 11 });
+    const resolved = supplyPlan([target], 1, 20);
+    const missing = supplyPlan([broken, target], 1, 100);
+    const unfunded = supplyPlan([shop, target], 1, 80);
+    const losingUnfunded = supplyPlan([shop, target], 1, 0);
+    for (const paths of [[missing, unfunded, resolved], [missing, unfunded], [unfunded], [losingUnfunded]]) {
+      const methods = fixedPlanMethods([target], { [target.id]: paths });
+      const expected = compareGp(snapshot, methods);
+      const actual = compareGp(snapshot, { ...methods, hasAcyclicOpeningPrices: () => true });
+      expect(actual).toEqual(expected);
+      const row = actual.comparison.rows.find((entry) => entry.skillId === FISHING)!;
+      if (paths.includes(resolved)) expect(row.best?.gpPerHour).toBe(20);
+      else expect(row.reason).toBe(paths.includes(missing) ? "Missing supply data" : "Insufficient startup GP");
+    }
+  });
+
+  it("checks whole charge-pack startup when the optimistic winner is unaffordable", () => {
+    const snapshot = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") }, {}, {
+      gp: 499_999, gemGloveCharges: 1,
+    });
+    const target = makeMethod("target", { leadSkillIds: [FISHING], gp: 1 });
+    const glove = makeMethod("glove", { inputs: { "charge:melvorD:Gem_Gloves": 1 } });
+    const fallback = supplyPlan([target], 1, 20);
+    const leader = supplyPlan([glove, target], 1, 100);
+    const methods = fixedPlanMethods([target], { [target.id]: [leader, fallback] });
+    const optimized = { ...methods, hasAcyclicOpeningPrices: () => true };
+    expect(compareGp(snapshot, optimized)).toEqual(compareGp(snapshot, methods));
+    expect(compareGp(snapshot, optimized).active?.pick.gpPerHour).toBe(20);
+    const funded = { ...snapshot, gp: 500_000 };
+    expect(compareGp(funded, optimized).active?.pick.gpPerHour).toBe(100);
+  });
+
+  it("matches the ordered scan across mixed safety, funding and diagnostic frontiers", () => {
+    const snapshot = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") }, {}, { gp: 10 });
+    for (let seed = 0; seed < 40; seed++) {
+      const target = makeMethod("target", {
+        leadSkillIds: [FISHING], gp: 1, lane: seed % 2 ? "passive" : "active",
+      });
+      const steps = [
+        makeMethod("safe"),
+        makeMethod("unresolved", { inputs: { "unresolved:x": 1 } }),
+        makeMethod("shop", { sourceKind: "shop", gpCost: 11 }),
+        makeMethod("manual", { idleSafe: false }),
+      ];
+      const paths = Array.from({ length: 6 }, (_, i) => {
+        const kind = (seed + i * 3) % steps.length;
+        return {
+          ...supplyPlan([steps[kind]!, target], 1, (seed * 7 + i * 11) % 5 * 10),
+          idleSafe: kind !== 3,
+        };
+      });
+      const methods = fixedPlanMethods([target], { [target.id]: paths });
+      for (const allowManualBossClears of [false, true]) {
+        const config = { ...DEFAULT_ESTIMATOR_CONFIG, allowManualBossClears };
+        expect(compareGp(snapshot, { ...methods, hasAcyclicOpeningPrices: () => true }, config))
+          .toEqual(compareGp(snapshot, methods, config));
+      }
+    }
+  });
+
+  it("preserves ordered pricing for unknown or cyclic chest values", () => {
+    const snapshot = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") });
+    const target = makeMethod("target", { leadSkillIds: [FISHING], gp: 1 });
+    const bad = makeMethod("bad", { inputs: { "unresolved:ingredient": 1 } });
+    const paths = [
+      { ...supplyPlan([bad, target], 1, 1), stock: { chest: 1 } },
+      { ...supplyPlan([target], 1, 1), stock: { chest: 1 } },
+    ];
+    function priced() {
+      let quotes = 0;
+      const methods = fixedPlanMethods([target], { [target.id]: paths });
+      methods.saleValue = (stock) => stock.chest ? ++quotes : 0;
+      return methods;
+    }
+    const expected = compareGp(snapshot, priced());
+    expect(compareGp(snapshot, { ...priced(), hasAcyclicOpeningPrices: () => false })).toEqual(expected);
+    expect(expected.active?.pick.gpPerHour).toBe(2);
+  });
+
   it("Step 2 breaks equal net GP/h by fewer steps and then stable method IDs", () => {
     const shortcut = makeMethod("target:shortcut", {
       leadSkillIds: [FISHING],
@@ -508,10 +833,12 @@ describe("Step 2 GP comparison", () => {
       supplyPlan([longSupplier, shortcut], 1, 1000),
       supplyPlan([shortcut], 1, 1000),
     ];
-    const shortcutResult = compareGp(
-      makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") }),
-      fixedPlanMethods([shortcut], { [shortcut.id]: shortcutPlans })
-    );
+    const shortcutSnapshot = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") });
+    const shortcutMethods = fixedPlanMethods([shortcut], { [shortcut.id]: shortcutPlans });
+    const shortcutResult = compareGp(shortcutSnapshot, {
+      ...shortcutMethods, hasAcyclicOpeningPrices: () => true,
+    });
+    expect(shortcutResult).toEqual(compareGp(shortcutSnapshot, shortcutMethods));
     expect(shortcutResult.active?.pick.gpPerHour).toBe(1000);
     expect(shortcutResult.active?.supply.steps.map(({ method }) => method.id)).toEqual([
       "target:shortcut",
@@ -528,10 +855,12 @@ describe("Step 2 GP comparison", () => {
       supplyPlan([supplierZ, stable], 1, 2000),
       supplyPlan([supplierA, stable], 1, 2000),
     ];
-    const stableResult = compareGp(
-      makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") }),
-      fixedPlanMethods([stable], { [stable.id]: stablePlans })
-    );
+    const stableSnapshot = makeSnapshot({ [FISHING]: makeSkill(FISHING, "Fishing") });
+    const stableMethods = fixedPlanMethods([stable], { [stable.id]: stablePlans });
+    const stableResult = compareGp(stableSnapshot, {
+      ...stableMethods, hasAcyclicOpeningPrices: () => true,
+    });
+    expect(stableResult).toEqual(compareGp(stableSnapshot, stableMethods));
     expect(stableResult.active?.supply.steps.map(({ method }) => method.id)).toEqual([
       "a:supplier",
       "target:stable",

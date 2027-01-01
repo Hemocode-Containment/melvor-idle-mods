@@ -27,13 +27,15 @@ import {
 } from "./dom.ts";
 
 export interface AnalysisFinding {
+  stable?: boolean;
   status: "running" | "paused" | "complete" | "incomplete" | "error";
   result?: AnalysisResult;
-  pausedBy?: "cancel" | "time";
+  pausedBy?: "cancel";
   error?: string;
 }
 
 export interface DashboardAnalysis {
+  paused?: boolean;
   enabled: boolean;
   active?: { goal: AnalysisGoal; status: "running" | "paused" };
   findings: ReadonlyMap<string, AnalysisFinding>;
@@ -114,13 +116,13 @@ function buildSectionStatus(label: string, running: boolean): HTMLElement {
 }
 
 /** Distinguish an unstarted phase, a running phase and an incomplete comparison. */
-function buildPhaseStatus(phase: OverviewPhase, state: PhaseState): HTMLElement | null {
+function buildPhaseStatus(phase: OverviewPhase, state: PhaseState, hasPick = false): HTMLElement | null {
   if (state === "complete") return null;
   const { name, running } = OVERVIEW_PHASE_LABELS[phase];
   const label = {
     pending: "Waiting",
-    running,
-    partial: `Search incomplete: ${name}.`,
+    running: hasPick ? "Best route found so far · Looking for a better route…" : running,
+    partial: `${hasPick ? "Best route found so far · " : ""}Search incomplete: ${name}.`,
     notRun: `${name.charAt(0).toUpperCase()}${name.slice(1)} not evaluated within the minute.`,
   }[state];
   return el("p", { className: "muted", "data-phase-status": phase },
@@ -169,14 +171,40 @@ function updateOverviewStatus(pill: HTMLElement, phases: OverviewResult["phases"
   pill.classList.toggle("pill-done", !pending);
 }
 
+/** A partial route has no comparable total, even if an earlier checkpoint had one. */
+function capeStatus(plan: CompletionEstimatePlan): "blocked" | "pending" | "ready" {
+  if (plan.blockers?.length) return "blocked";
+  if (plan.capePending) return "pending";
+  return Number.isFinite(plan.totalExpectedHours) && Number.isFinite(plan.totalActiveHours)
+    && Number.isFinite(plan.totalConcurrentWallHours) ? "ready" : "blocked";
+}
+
+/** Show the funded stretch independently of the availability of a full Cape route. */
+function buildNextStretch(stretch: NonNullable<CompletionEstimatePlan["nextStretch"]>): HTMLElement {
+  return el("section", { className: "cape-stretch" },
+    el("h3", undefined, `Next stretch: ${fmt(stretch.quantity, 0)} × ${stretch.action}`),
+    el("p", undefined, el("strong", undefined, "Upfront: "), `${fmt(stretch.upfrontGp, 0)} GP`),
+    stretch.setup.length ? el("p", undefined, el("strong", undefined, "Setup: "), stretch.setup.join("; ")) : null,
+    stretch.inputs.length ? el("p", undefined, el("strong", undefined, "Inputs for this stretch: "), stretch.inputs.join("; ")) : null,
+    el("p", undefined, el("strong", undefined, "Stop or switch: "), stretch.stop)
+  );
+}
+
+/** Compare only fields that can change the summary, not the ongoing advice searches. */
+function summaryFields({ plan, snapshot }: DashboardRenderData) {
+  return [
+    snapshot.gp, snapshot.passiveSlotUnlocked, plan.isSupportedMode, plan.unsupportedReason, plan.gamemodeName,
+    plan.isComplete, plan.isComplete && plan.assumptionsNote, plan.progressPercent, plan.fidelityTier, plan.unlocksPending,
+    plan.totalExpectedHours, plan.totalActiveHours, plan.totalConcurrentWallHours, plan.capePending, plan.blockers,
+    plan.nextStretch, plan.categories,
+  ];
+}
+
 function buildSummaryPanel(data: DashboardRenderData): HTMLElement {
-  const { plan, snapshot } = data;
+  const { snapshot } = data;
   const panel = el("section", { className: "summary-panel", "aria-label": "Completion summary" });
   const pill = el("span", { className: "pill", "data-overview-status": "" });
   updateOverviewStatus(pill, data.phases);
-  const fidelity = createCard("Fidelity", plan.fidelityTier ?? (plan.unlocksPending ? "baseline" : "—"));
-  fidelity.querySelector(".value")!.setAttribute("data-fidelity", "");
-
   const titleRow = el(
     "div",
     { className: "summary-title-row" },
@@ -187,7 +215,22 @@ function buildSummaryPanel(data: DashboardRenderData): HTMLElement {
     ),
     pill
   );
-  panel.appendChild(titleRow);
+  panel.append(titleRow, buildSummaryBody(data));
+  return panel;
+}
+
+/** Replace catalog IDs in completion blockers with their display names. */
+function explain(reason: string, names: DisplayNameMaps): string {
+  return reason.replace(/\bmelvor[A-Za-z]+:[A-Za-z0-9_]+/g, id =>
+    names.items[id] ?? names.skills[id] ?? names.monsters[id] ?? names.dungeons[id] ?? humanizeId(id));
+}
+
+/** Render the same set of cards and explanations on the baseline and every revision. */
+function buildSummaryBody({ plan, snapshot, names }: DashboardRenderData): HTMLElement {
+  const panel = el("div", { "data-cape-summary": "" });
+  const status = capeStatus(plan);
+  const fidelity = createCard("Fidelity", plan.fidelityTier ?? (plan.unlocksPending ? "baseline" : "—"));
+  fidelity.querySelector(".value")!.setAttribute("data-fidelity", "");
 
   if (!plan.isSupportedMode) {
     panel.appendChild(
@@ -206,8 +249,7 @@ function buildSummaryPanel(data: DashboardRenderData): HTMLElement {
       el(
         "div",
         { className: "banner banner-success" },
-        el("strong", undefined, "Base Game 100% Complete: "),
-        plan.assumptionsNote ?? "Ready to purchase the Cape of Completion."
+        plan.assumptionsNote || "Base Game 100% complete."
       )
     );
   }
@@ -216,13 +258,9 @@ function buildSummaryPanel(data: DashboardRenderData): HTMLElement {
     "div",
     { className: "grid" },
     createCard("Progress", `${fmt(plan.progressPercent, 1)}%`),
-    createCard("Expected hours", `${fmt(plan.totalExpectedHours, 1)} h`),
-    createCard("Active hours", `${fmt(plan.totalActiveHours, 1)} h`),
-    createCard("Concurrent wall", `${fmt(plan.totalConcurrentWallHours, 1)} h`),
-    createCard(
-      "RNG P50 / P90",
-      `${fmt(plan.rngRange.p50Hours, 0)} / ${fmt(plan.rngRange.p90Hours, 0)} h`
-    ),
+    status === "ready" && createCard("Average time to Cape", `${fmt(plan.totalExpectedHours, 1)} h`),
+    status === "ready" && createCard("Average active time", `${fmt(plan.totalActiveHours, 1)} h`),
+    status === "ready" && createCard("Average concurrent time", `${fmt(plan.totalConcurrentWallHours, 1)} h`),
     createCard(
       "Gamemode",
       plan.gamemodeName,
@@ -233,8 +271,25 @@ function buildSummaryPanel(data: DashboardRenderData): HTMLElement {
   );
   panel.appendChild(cards);
 
+  const reasons = new Set(plan.blockers);
+  if (!plan.isSupportedMode && plan.unsupportedReason) reasons.delete(plan.unsupportedReason);
+  if (status === "pending") {
+    panel.appendChild(el("p", { className: "banner banner-info" }, "Cape time pending. The route is still being calculated."));
+  }
+  if (status === "blocked") {
+    panel.appendChild(el("div", { className: "banner banner-warn" },
+      el("strong", undefined, "Cape time unavailable."),
+      reasons.size ? el("ul", undefined, ...Array.from(reasons, (reason) => el("li", undefined, explain(reason, names))))
+        : " A complete route could not be verified."
+    ));
+  }
+  if (plan.nextStretch) panel.appendChild(buildNextStretch(plan.nextStretch));
+  panel.appendChild(el("p", { className: "muted" }, "Times are averages, not guarantees."));
+
   if (plan.categories.length > 0) {
-    const catRows = plan.categories.map((cat) => {
+    const notes = plan.categories.map(({ notes }) => notes && !reasons.has(notes) ? explain(notes, names) : "");
+    const hasNotes = notes.some(Boolean);
+    const catRows = plan.categories.map((cat, index) => {
       const pct = cat.maximum > 0 ? (cat.current / cat.maximum) * 100 : 100;
       return [
         cat.label,
@@ -242,11 +297,12 @@ function buildSummaryPanel(data: DashboardRenderData): HTMLElement {
         `${fmt(pct, 1)}%`,
         fmt(cat.remainingActiveHours, 1),
         fmt(cat.remainingWallHours, 1),
+        ...(hasNotes ? [notes[index]!] : []),
       ];
     });
     panel.appendChild(
       createTable(
-        ["Category", "Progress", "%", "Active h", "Wall h"],
+        ["Category", "Progress", "%", "Avg. active h", "Avg. wall h", ...(hasNotes ? ["Notes"] : [])],
         catRows,
         "None.",
         { numericCols: [2, 3, 4] }
@@ -368,22 +424,34 @@ function buildAnalysisStatus(
   kind: AnalysisGoal["kind"],
   status: "running" | "paused" | undefined,
   finding: AnalysisFinding | undefined,
+  suspended: boolean,
 ): HTMLElement | null {
   let label: string;
-  if (status === "running") {
-    label = kind === "skill" ? "Analyzing training…" : "Finding supplies…";
+  const result = finding?.result;
+  const hasPick = result?.kind === "supplies" ? result.options.length > 0
+    : result?.targets.some((target) => target.stretches.length || target.stock.currentStock?.steps.length);
+  if (status === "running" && suspended) {
+    label = "Search paused.";
+  } else if (status === "running") {
+    label = hasPick ? "Looking for a better route…"
+      : kind === "skill" ? "Analyzing training…" : "Finding supplies…";
   } else if (status === "paused") {
-    label = finding?.pausedBy === "time" ? "Search paused at the time limit." : "Search paused.";
+    label = "Search paused.";
   } else if (finding?.status === "incomplete" || finding?.status === "paused") {
     label = "Search incomplete";
   } else if (finding?.status === "error") {
     label = finding.error ?? "Search failed.";
+  } else if (finding?.stable) {
+    label = "Unchanged for another round. Search incomplete.";
   } else if (finding?.status === "complete") {
     label = kind === "skill" ? "Analysis complete." : "Supply search complete.";
   } else {
     return null;
   }
-  return buildSectionStatus(label, status === "running");
+  const node = buildSectionStatus(label, status === "running" && !suspended);
+  if (hasPick && (status || finding?.stable)) node.prepend("Best route found so far · ");
+  node.setAttribute("role", "status");
+  return node;
 }
 
 /** Scope every action to its selected skill or stretch, with a single resumable goal. */
@@ -395,13 +463,13 @@ function buildAnalysisAction(
   const key = analysisGoalKey(goal);
   const status = activeAnalysisStatus(analysis, key);
   const paused = status === "paused";
-  const label = paused ? "Continue for up to 1 min"
-    : goal.kind === "skill" ? "Analyze · up to 1 min" : "Find these supplies";
+  const label = paused ? "Resume"
+    : goal.kind === "skill" ? "Analyze" : "Find these supplies";
   const button = el("button", {
     type: "button",
     className: "btn-secondary",
     "aria-label": `${label}: ${context}`,
-    disabled: !analysis.enabled || analysis.active?.status === "running",
+    disabled: !analysis.enabled || analysis.paused || analysis.active?.status === "running",
     ...(paused ? { "data-analysis-resume": "" }
       : goal.kind === "skill" ? { "data-analyze": goal.skillId } : { "data-find-supplies": key }),
   }, label);
@@ -410,7 +478,7 @@ function buildAnalysisAction(
     else analysis.analyze(goal);
   });
   return el("div", { className: "analysis-action", "data-analysis-action": key },
-    button, buildAnalysisStatus(goal.kind, status, analysis.findings.get(key))
+    button, buildAnalysisStatus(goal.kind, status, analysis.findings.get(key), Boolean(analysis.paused))
   );
 }
 
@@ -423,18 +491,45 @@ function buildSupplyFindings(
   const finding = data.analysis.findings.get(key);
   const result = finding?.result?.kind === "supplies" ? finding.result : undefined;
   const options = result?.options ?? [];
-  return el("div", {
+  const container = el("div", {
     "data-supply-findings": key,
-    "aria-busy": activeAnalysisStatus(data.analysis, key) === "running" ? "true" : undefined,
-  },
-    options.length > 0 && finding?.status !== "complete"
-      ? el("p", { className: "muted" }, "Best found so far")
-      : null,
-    ...options.map((option, index) => buildCapeRouteDetails(`Preparation option ${index + 1}`, option, data, "supplies")),
-    options.length === 0 && result && finding?.status === "complete"
-      ? el("p", { className: "muted" }, result.reason ?? "No modeled source with this setup.")
-      : null
-  );
+    "aria-busy": !data.analysis.paused && activeAnalysisStatus(data.analysis, key) === "running" ? "true" : undefined,
+  });
+  if (!options.length) {
+    if (result && finding?.status === "complete") {
+      container.append(el("p", { className: "muted" }, result.reason ?? "No modeled source with this setup."));
+    }
+    return container;
+  }
+
+  // A single basket can have thousands of alternatives. Keep the worker's
+  // ranking intact without mounting a table and ResizeObserver for each one.
+  const pageSize = 5;
+  const results = el("div");
+  const previous = el("button", { type: "button", className: "btn-secondary" }, "Previous options");
+  const next = el("button", { type: "button", className: "btn-secondary" }, "Next options");
+  const range = el("span", { role: "status" });
+  let start = 0;
+  function showPage(offset: number): void {
+    start = offset;
+    const end = Math.min(start + pageSize, options.length);
+    disposeScrollCues(results);
+    results.replaceChildren();
+    for (let index = start; index < end; index++) {
+      results.append(buildCapeRouteDetails(`Preparation option ${index + 1}`, options[index]!, data, "supplies"));
+    }
+    range.textContent = `${start + 1}–${end} of ${options.length}`;
+    previous.disabled = start === 0;
+    next.disabled = end === options.length;
+  }
+  if (options.length > pageSize) {
+    previous.addEventListener("click", () => showPage(start - pageSize));
+    next.addEventListener("click", () => showPage(start + pageSize));
+    container.append(el("div", { className: "controls" }, previous, range, next));
+  }
+  container.append(results);
+  showPage(0);
+  return container;
 }
 
 /** Explain the next stretch without implying a time to reach the target. */
@@ -535,7 +630,7 @@ function buildSkillcapeRow(skill: SkillcapeSkillAdvice, data: DashboardRenderDat
       ),
       el("div", {
         "data-skill-analysis-results": key,
-        "aria-busy": activeAnalysisStatus(data.analysis, key) === "running" ? "true" : undefined,
+        "aria-busy": !data.analysis.paused && activeAnalysisStatus(data.analysis, key) === "running" ? "true" : undefined,
       }, ...targets.map(({ level, stock, analysis }) => buildCapeTarget(skill, level, stock, analysis, data)))
     ),
     skill.locked || skill.reached || targets.every(({ stock }) => stock?.reached)
@@ -651,10 +746,17 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
   const { plan, names } = data;
   const wrap = el("div", { className: "tab-content" });
   const summary = plan.combatSummary;
-
+  const xp = plan.combatXpDetail;
+  const priced = capeStatus(plan) === "ready" && !xp?.blockers?.length;
+  if (xp?.blockers?.length) {
+    wrap.appendChild(el("div", { className: "banner banner-warn" },
+      el("strong", undefined, "Combat time unavailable."),
+      el("ul", undefined, ...xp.blockers.map(reason => el("li", undefined, explain(reason, names))))
+    ));
+  }
   const renderLoadouts = (entries: NonNullable<typeof summary>["ownedLoadouts"]) =>
     createTable(
-      ["Style", "Mode", "Weapon", "Slots", "Max hit", "Accuracy", "DR %", "Speed ms", "Upkeep h"],
+      ["Style", "Mode", "Weapon", "Slots", "Max hit", "Accuracy", "DR %", "Speed ms", ...(priced ? ["Avg. upkeep h"] : [])],
       entries.map((e) => [
         e.style,
         e.mode,
@@ -664,7 +766,7 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
         fmt(e.accuracyRating, 0),
         fmt(e.damageReductionPct, 1),
         fmt(e.attackSpeedMs, 0),
-        fmt(e.upkeepHours, 2),
+        ...(priced ? [fmt(e.upkeepHours, 2)] : []),
       ]),
       "None.",
       { numericCols: [3, 4, 5, 6, 7, 8] }
@@ -675,9 +777,9 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
       el(
         "div",
         { className: "grid" },
-        createCard("Combat skill hours", `${fmt(summary.combatSkillsHours, 1)} h`),
+        priced && createCard("Average combat skill time", `${fmt(summary.combatSkillsHours, 1)} h`),
         createCard("Slayer coins / h", fmt(summary.slayerCoinsPerHour, 0)),
-        createCard("Upkeep hours", `${fmt(summary.upkeepHours, 1)} h`)
+        priced && createCard("Average upkeep time", `${fmt(summary.upkeepHours, 1)} h`)
       ),
       el("h3", undefined, "Owned loadouts"),
       renderLoadouts(summary.ownedLoadouts),
@@ -686,22 +788,21 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
     );
   }
 
-  const xp = plan.combatXpDetail;
   const xpRows = xp
-    ? Object.entries(xp.bySkillHours).map(([skillId, hours]) => [
+    ? Object.entries(xp.remainingXpBySkill).map(([skillId, remaining]) => [
         humanizeId(skillId, names.skills),
-        fmt(hours, 2),
-        fmt(xp.remainingXpBySkill[skillId], 0),
+        ...(priced ? [fmt(xp.bySkillHours[skillId], 2)] : []),
+        fmt(remaining, 3),
       ])
     : [];
   wrap.append(
     el("h3", undefined, "Combat XP by skill"),
-    createTable(["Skill", "Hours", "Remaining XP"], xpRows, "None.", { numericCols: [1, 2] })
+    createTable(["Skill", ...(priced ? ["Avg. hours"] : []), "XP to level 99 threshold"], xpRows, "None.", { numericCols: [1, 2] })
   );
 
   const segRows = (xp?.xpSegments ?? []).map((seg) => [
     seg.label,
-    fmt(seg.hours, 2),
+    ...(priced ? [fmt(seg.hours, 2)] : []),
     seg.concurrent ? "concurrent" : "solo",
     fmt(seg.attackXp, 0),
     fmt(seg.strengthXp, 0),
@@ -717,7 +818,7 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
     createTable(
       [
         "Segment",
-        "Hours",
+        ...(priced ? ["Avg. hours"] : []),
         "Kind",
         "Attack",
         "Strength",
@@ -729,8 +830,8 @@ function buildCombatTab(data: DashboardRenderData): HTMLElement {
         "Slayer",
       ],
       segRows,
-      "None.",
-      { numericCols: [1, 3, 4, 5, 6, 7, 8, 9, 10] }
+      xp?.blockers?.length ? "Unavailable." : "None.",
+      { numericCols: priced ? [1, 3, 4, 5, 6, 7, 8, 9, 10] : [2, 3, 4, 5, 6, 7, 8, 9] }
     )
   );
 
@@ -816,7 +917,7 @@ function buildPetFarmCard(
     )),
     pick ? el("p", undefined, pick.method) : null,
     pick
-      ? el("p", undefined, `~${fmt(pick.expectedHours, 2)} h expected elapsed hours (modeled, not a guarantee).`)
+      ? el("p", undefined, `~${fmt(pick.expectedHours, 2)} h average elapsed time (modeled, not a guarantee).`)
       : !searchStopped && emptyText ? el("p", undefined, emptyText) : null,
     ...(pick?.setup ?? []).map((step) => el("p", { className: "muted" }, `Setup: ${step}`))
   );
@@ -830,7 +931,7 @@ function buildPetAdvice(plan: CompletionEstimatePlan, phase: PhaseState): HTMLEl
     "data-pet-advice": "",
     "aria-busy": phase === "running" ? "true" : undefined,
   },
-    buildPhaseStatus("pets", phase),
+    buildPhaseStatus("pets", phase, Boolean(petFarms?.active || petFarms?.passive || petFarms?.manual)),
     petFarms || phase === "complete" ? el("div", { className: "rec-grid" },
       buildPetFarmCard(
         partial || petFarms?.searchStopped ? "Quickest active pet farm found so far" : "Quickest active pet farm now",
@@ -855,22 +956,19 @@ function buildPetAdvice(plan: CompletionEstimatePlan, phase: PhaseState): HTMLEl
 const petContents = new WeakMap<HTMLElement, { content: HTMLElement; message: HTMLElement }>();
 
 /** Separates farms available now from the remaining pet contributions in the Cape plan. */
-function buildPetsTab({ plan, phases, petsTableState }: DashboardRenderData): HTMLElement {
+function buildPetsTab({ plan, phases, petsTableState, names }: DashboardRenderData): HTMLElement {
   const progress = plan.categories.find((category) => category.key === "pets");
   const allUnlocked = Boolean(progress && progress.maximum > 0 && progress.current >= progress.maximum);
   const advice = buildPetAdvice(plan, allUnlocked ? "complete" : phases.pets);
-  const rows = (plan.petRows ?? []).map((row) => {
-    const passiveOnly =
-      row.wallHours !== undefined && row.expectedHours === 0 && row.p50Hours === 0 && row.p90Hours === 0;
-    const times = [
-      passiveOnly ? undefined : row.expectedHours,
-      passiveOnly ? undefined : row.p50Hours,
-      passiveOnly ? undefined : row.p90Hours,
-      row.wallHours,
-    ].map((hours) => (Number.isFinite(hours) ? hours : undefined));
+  const pets = plan.petRows ?? [];
+  const hasNotes = pets.some((row) => row.blocker !== undefined);
+  const rows = pets.map((row) => {
+    const times = [row.expectedHours, row.wallHours]
+      .map((hours) => (Number.isFinite(hours) ? hours : undefined));
+    const note = row.blocker === undefined ? undefined : `Unavailable: ${explain(row.blocker, names)}`;
     return {
-      cells: [row.petName, row.sourceKind, ...times.map((hours) => fmt(hours, 2))],
-      sortValues: [row.petName, row.sourceKind, ...times],
+      cells: [row.petName, row.sourceKind, ...times.map((hours) => fmt(hours, 2)), ...(hasNotes ? [note ?? ""] : [])],
+      sortValues: [row.petName, row.sourceKind, ...times, note],
     };
   });
   const content = el(
@@ -881,14 +979,14 @@ function buildPetsTab({ plan, phases, petsTableState }: DashboardRenderData): HT
     el(
       "p",
       { className: "muted" },
-      "The completion plan credits rolls from scheduled training and item grinds before estimating remaining pet time. Expected, P50 and P90 are active hours; concurrent time is shown separately as wall hours."
+      "Times are averages. Wall hours can overlap with active play."
     ),
     createFilterableTable({
-      headers: ["Pet", "Source", "Expected active h", "P50 active h", "P90 active h", "Wall h"],
+      headers: ["Pet", "Source", "Avg. active h", "Avg. wall h", ...(hasNotes ? ["Notes"] : [])],
       rows,
       placeholder: "Filter pets or sources…",
-      emptyMessage: "No remaining pet time is listed in this completion plan.",
-      numericCols: [2, 3, 4, 5],
+      emptyMessage: "No remaining pets are listed in this completion plan.",
+      numericCols: [2, 3],
       sortable: true,
       state: petsTableState,
     })
@@ -960,50 +1058,25 @@ function buildGpAdvice(plan: CompletionEstimatePlan, phase: PhaseState): HTMLEle
   return row;
 }
 
-/** The baseline Town Hall projection is available independently of the GP ranking. */
+/** The save's construction status does not depend on Cape or GP search progress. */
 function buildTownHallAdvice(plan: CompletionEstimatePlan): HTMLElement | null {
-  const eco = plan.economySummary;
-  if (!eco?.townHallAdvice) return null;
-  const advice = eco.townHallAdvice;
-  const next = `Town Hall ${advice.builtHalls + 1} of ${advice.maxHalls}`;
-  const [value, text] = {
-    build: [`Build ${next}`, "Expected to repay its cost before you finish the Cape."],
-    save: ["Save your GP", `${next} is not expected to repay its cost before you finish the Cape.`],
-    covered: ["No Town Hall needed", "Your projected income already covers the remaining Cape costs."],
-    locked: ["Unlock Town Halls", "Requires Township level 80 and 40,000 population."],
-    complete: ["All Town Halls built", `${advice.maxHalls} of ${advice.maxHalls} built.`],
-    unknown: ["Not enough Township data", "The save does not provide enough data to estimate Town Hall income."],
-  }[advice.status] as [string, string];
+  const advice = plan.economySummary?.townHallAdvice;
+  if (!advice) return null;
+  const title = {
+    locked: "Town Halls locked",
+    complete: "All Town Halls built",
+    unknown: "Payback unknown",
+  }[advice.status];
   const hallCard = el(
     "div",
     { className: "card rec-card" },
-    el("span", { className: "label" }, "Next passive GP step"),
-    el("div", { className: "value" }, value),
-    el("p", undefined, text)
+    el("span", { className: "label" }, "Town Hall status"),
+    el("div", { className: "value" }, title)
   );
-  const { gpPerHourPerHall, paybackHours } = advice;
-  if (gpPerHourPerHall !== undefined && paybackHours !== undefined) {
-    hallCard.appendChild(
-      el(
-        "p",
-        { className: "muted" },
-        `+${fmt(gpPerHourPerHall, 0)} GP/h · ${fmt(advice.hallCostGp, 0)} GP · pays back in ~${fmt(paybackHours, 0)} h · ~${fmt(advice.earningHours, 0)} h of earning time assumed`
-      )
-    );
+  if (advice.builtHalls !== undefined) {
+    hallCard.appendChild(el("p", undefined, `${advice.builtHalls} of ${advice.maxHalls} built.`));
   }
-  if (advice.status === "build") {
-    const gpShort = advice.hallCostGp - eco.currentGp;
-    if (gpShort > 0) {
-      hallCard.appendChild(el("p", { className: "muted" }, `You need ${fmt(gpShort, 0)} more GP first.`));
-    }
-    hallCard.appendChild(
-      el(
-        "p",
-        { className: "muted" },
-        "Also costs Township resources: 100,000 each of Wood, Stone and Bar, 50,000 each of Herbs and Potions, before cost reductions."
-      )
-    );
-  }
+  if (advice.status !== "complete") hallCard.appendChild(el("p", undefined, advice.reason));
   return el("div", { className: "rec-grid" }, hallCard);
 }
 
@@ -1035,7 +1108,7 @@ function buildGpComparison(comparison: GpComparison, partial: boolean): HTMLElem
     ),
     searchStopped
       ? el("p", { className: "muted" },
-        `Searched ${fmt(searchStopped.evaluatedMethods, 0)} of ${fmt(searchStopped.totalMethods, 0)} methods before the budget ran out; rates are the best found so far.`
+        `Searched ${fmt(searchStopped.evaluatedMethods, 0)} of ${fmt(searchStopped.totalMethods, 0)} methods; rates are the best found so far.`
       )
       : partial ? el("p", { className: "muted" }, "Best found so far") : null
   );
@@ -1103,20 +1176,99 @@ function buildGpSection(data: DashboardRenderData): HTMLElement {
   const gp = el("section", {
     "data-gp-advice": "",
     "aria-busy": phases.gp === "running" ? "true" : undefined,
-  }, buildPhaseStatus("gp", phases.gp));
+  }, buildPhaseStatus("gp", phases.gp, Boolean(plan.gpComparison?.active || plan.gpComparison?.passive || plan.gpComparison?.manual)));
   if (plan.gpComparison || phases.gp === "complete") gp.appendChild(buildGpAdvice(plan, phases.gp));
   if (plan.gpComparison) gp.appendChild(buildGpComparison(plan.gpComparison, phases.gp !== "complete"));
   return gp;
 }
 
+/** Build the standalone conditional section, omitted when the plan has no Cave Fish estimate. */
+function buildCaveFishDiscovery(plan: CompletionEstimatePlan): HTMLElement | null {
+  const discovery = plan.caveFishDiscovery;
+  if (!discovery) return null;
+  const { blockers, routes } = discovery;
+  const section = el("section", {
+    className: "cave-fish-discovery",
+    "data-cave-fish-discovery": "",
+    "aria-label": "Raw Cave Fish first discovery",
+  },
+    el("h3", undefined, "Raw Cave Fish first discovery"),
+    el("p", { className: "muted" },
+      "Average active time to the first banked Cave Fish at your saved rates, held constant. Includes stun time and any dynamic food-budget Fishing fallback; excludes setup, restocking, and bank/check-in time."
+    )
+  );
+  if (blockers.length > 0) {
+    section.appendChild(
+      el("div", { className: "banner banner-warn", "data-cave-fish-blockers": "" },
+        el("strong", undefined, "Blockers"),
+        el("ul", undefined, ...blockers.map((blocker) => el("li", undefined, blocker)))
+      )
+    );
+  }
+  if (routes.length === 0) {
+    section.appendChild(el("p", { className: "muted" }, "Neither route can be priced for this setup."));
+    return section;
+  }
+  section.appendChild(
+    el("div", { className: "rec-grid" },
+      ...routes.map((route) => {
+        const { conditions } = route;
+        return el("div", { className: "card rec-card", "data-cave-fish-route": route.id },
+          el("strong", undefined, route.label),
+          el("p", undefined,
+            el("strong", undefined, "Average active time: "), `${fmt(route.expectedSeconds, 1)} s`
+          ),
+          el("p", undefined,
+            el("strong", undefined, "Per-attempt chance: "), `${fmt(route.perAttemptSuccess * 100, 2)}%`
+          ),
+          route.attemptCap !== undefined && route.budgetedFoodQty !== undefined && route.worstCaseFoodPerFail !== undefined
+            ? el("p", undefined,
+              el("strong", undefined, "Safe food cap: "),
+              `${fmt(route.attemptCap, 0)} ${route.attemptCap === 1 ? "attempt" : "attempts"} ` +
+              `(${fmt(route.budgetedFoodQty, 0)} × ${route.foodItemName ?? route.foodItemId ?? "food"} ` +
+              `${route.foodSource === "bank" ? "from bank" : "equipped"}, up to ${fmt(route.worstCaseFoodPerFail, 0)} per failure` +
+              `${route.fallbackProbability !== undefined ? `; ${fmt(route.fallbackProbability * 100, 4)}% fallback chance` : ""}).`
+            )
+            : null,
+          conditions.length > 0
+            ? el("div", undefined,
+              el("p", undefined,
+                el("span", { className: "muted" }, "Assumptions and conditions")
+              ),
+              el("ul", undefined, ...conditions.map((condition) => el("li", undefined, condition)))
+            )
+            : null
+        );
+      })
+    )
+  );
+  return section;
+}
+
 function buildItemsTab(data: DashboardRenderData): HTMLElement {
-  const { plan, names } = data;
-  const wrap = el("div", { className: "tab-content" });
+  return el("div", { className: "tab-content" },
+    buildGpSection(data),
+    buildCaveFishDiscovery(data.plan),
+    buildItemDetails(data)
+  );
+}
+
+/** Cape-dependent costs and item times can change without replacing independent GP advice. */
+function buildItemDetails({ plan, names }: DashboardRenderData): HTMLElement {
+  const wrap = el("div", { "data-item-details": "" });
   const eco = plan.economySummary;
-  wrap.appendChild(buildGpSection(data));
+  const priced = capeStatus(plan) === "ready";
+  const itemCategory = plan.categories.find((category) => category.key === "items");
+  const itemTimesAvailable = priced && !itemCategory?.notes && itemCategory?.remainingActiveHours !== undefined;
   const townHall = buildTownHallAdvice(plan);
   if (townHall) wrap.appendChild(townHall);
   if (eco) {
+    wrap.appendChild(el("p", { className: "muted", "data-township-tax": "" },
+      eco.passiveGpPerHour === undefined
+        ? "Current Township tax: unavailable."
+        : `Current Township tax: ${fmt(eco.passiveGpPerHour, 0)} GP per update. Future payouts are not projected.`));
+  }
+  if (eco && priced) {
     wrap.appendChild(
       el(
         "div",
@@ -1126,35 +1278,34 @@ function buildItemsTab(data: DashboardRenderData): HTMLElement {
         createCard("GP deficit", fmt(eco.gpDeficit, 0)),
         createCard("Projected best GP method", eco.bestGpMethodName),
         createCard("Projected active GP / h", fmt(eco.activeGpPerHour, 0)),
-        createCard("Projected Township GP / h", fmt(eco.passiveGpPerHour, 0)),
-        createCard("GP grind hours", `${fmt(eco.gpGrindHours, 1)} h`),
+        createCard("Average GP grind time", `${fmt(eco.gpGrindHours, 1)} h`),
         createCard(
           "Slayer coins",
           `${fmt(eco.currentSlayerCoins, 0)} / ${fmt(eco.slayerCoinsNeeded, 0)}`
         ),
-        createCard("SC grind hours", `${fmt(eco.scGrindHours, 1)} h`)
+        createCard("Average SC grind time", `${fmt(eco.scGrindHours, 1)} h`)
       )
     );
   }
 
-  const rows = [...(plan.itemDemandRows ?? [])]
-    .sort((a, b) => b.hours - a.hours)
-    .map((row) => ({
-      cells: [
-        row.itemName,
-        formatItemSource(row.source, names),
-        fmt(row.hours, 2),
-        row.notes ?? "",
-      ],
-    }));
+  const itemRows = [...(plan.itemDemandRows ?? [])];
+  if (itemTimesAvailable) itemRows.sort((a, b) => (b.hours ?? 0) - (a.hours ?? 0));
+  const rows = itemRows.map((row) => ({
+    cells: [
+      row.itemName,
+      formatItemSource(row.source, names),
+      ...(itemTimesAvailable ? [fmt(row.hours, 2)] : []),
+      row.notes ?? "",
+    ],
+  }));
 
   wrap.appendChild(
     createFilterableTable({
-      headers: ["Item", "Source", "Hours", "Notes"],
+      headers: ["Item", "Source", ...(itemTimesAvailable ? ["Avg. hours"] : []), "Notes"],
       rows,
       placeholder: "Search missing items or sources…",
       emptyMessage: "All base-game items discovered.",
-      numericCols: [2],
+      numericCols: itemTimesAvailable ? [2] : [],
     })
   );
   return wrap;
@@ -1164,7 +1315,17 @@ function buildRoadmapTab(data: DashboardRenderData): HTMLElement {
   const { plan } = data;
   const wrap = el("div", { className: "tab-content", "aria-busy": data.phases.roadmap === "running" ? "true" : undefined });
 
-  const status = buildPhaseStatus("roadmap", data.phases.roadmap);
+  const cape = capeStatus(plan);
+  if (cape !== "ready") {
+    wrap.appendChild(el("p", { className: "muted" },
+      cape === "pending"
+        ? "Unlock comparisons are waiting for a complete Cape route."
+        : "Unlock comparisons cannot be ranked without a verified Cape route."
+    ));
+    setBusy(wrap, false);
+    return wrap;
+  }
+  const status = buildPhaseStatus("roadmap", data.phases.roadmap, Boolean(plan.bestLongTermUnlock || plan.bestRoiUnlock));
   if (status) wrap.appendChild(status);
 
   const renderRecCard = (
@@ -1181,7 +1342,7 @@ function buildRoadmapTab(data: DashboardRenderData): HTMLElement {
       el(
         "p",
         { className: "muted" },
-        `Acquisition: ${fmt(rec.acquisitionHours, 2)} h · Early penalty: ${fmt(rec.earlyPenaltyHours, 2)} h · Net saved: ${fmt(rec.netTimeSavedHours, 2)} h`
+        `Average acquisition: ${fmt(rec.acquisitionHours, 2)} h · Early penalty: ${fmt(rec.earlyPenaltyHours, 2)} h · Net saved: ${fmt(rec.netTimeSavedHours, 2)} h`
       ),
       el("p", { className: "muted" }, `Prerequisites: ${prereq}`)
     );
@@ -1220,22 +1381,20 @@ function buildRoadmapTab(data: DashboardRenderData): HTMLElement {
   if (data.phases.roadmap !== "complete" && roadmapRows.length > 0) {
     wrap.appendChild(el("p", { className: "muted" }, "Best found so far"));
   }
-  wrap.appendChild(
-    createTable(
-      ["Step", "Unlock", "Category", "Acquire h", "Net saved h", "Cumulative h", "Projected h", "Rationale"],
+  if (roadmapRows.length > 0 || data.phases.roadmap === "complete") {
+    wrap.appendChild(createTable(
+      ["Step", "Unlock", "Category", "Avg. acquire h", "Avg. net saved h", "Avg. cumulative h", "Avg. projected h", "Rationale"],
       roadmapRows,
-      data.phases.roadmap === "complete" ? "No beneficial unlocks remaining."
-        : data.phases.roadmap === "pending" || data.phases.roadmap === "running" ? "Waiting"
-        : "Not evaluated within the minute.",
+      "No time savings found among the unlocks compared.",
       { numericCols: [0, 3, 4, 5, 6] }
-    )
-  );
+    ));
+  }
 
   if (plan.runnerUpUnlocks.length > 0) {
     wrap.append(
       el("h3", undefined, "Runner-ups"),
       createTable(
-        ["Unlock", "Category", "Acquisition h", "Net saved h", "ROI"],
+        ["Unlock", "Category", "Avg. acquisition h", "Avg. net saved h", "ROI"],
         plan.runnerUpUnlocks.map((rec) => [
           rec.name,
           rec.category,
@@ -1273,7 +1432,7 @@ function buildBankSources(initial: BankSlotRecommendation["tokenSources"]): HTML
   const render = () => {
     const rows = sources.map((source) => [
       source.label, BANK_KIND_LABELS[source.kind], `+${source.slotsGranted}`, source.progressLabel ?? "",
-      source.claimableNow ? "Claimable now (0h)" : Number.isFinite(source.hoursEstimate) ? `${source.hoursEstimate.toFixed(1)} h` : "—",
+      source.claimableNow ? "Claimable now (0h)" : source.hoursEstimate !== undefined ? `${source.hoursEstimate.toFixed(1)} h` : "Not verified",
       source.note ?? "",
     ]);
     const needle = input.value.trim().toLowerCase();
@@ -1333,7 +1492,7 @@ function buildBankTab(advice: BankSlotRecommendation): HTMLElement {
     el(
       "div",
       { className: "banner banner-info" },
-      el("strong", undefined, `Recommended next path: ${advice.recommended.label}`),
+      el("strong", undefined, advice.recommended.id === "none" ? advice.recommended.label : `Recommended next path: ${advice.recommended.label}`),
       el("div", undefined, advice.recommended.reason)
     )
   );
@@ -1395,10 +1554,34 @@ function buildBankTab(advice: BankSlotRecommendation): HTMLElement {
 
 /** Replace a changed result subtree, retaining disclosure and table scroll state. */
 function replaceResult(oldNode: HTMLElement, newNode: HTMLElement): void {
+  const focusedHeader = document.activeElement instanceof HTMLButtonElement
+    ? document.activeElement.closest<HTMLTableCellElement>("th[aria-sort]")
+    : null;
+  const focusedColumn = focusedHeader && oldNode.contains(focusedHeader) ? focusedHeader.cellIndex : undefined;
+  // GP comparisons can improve while a player is typing. Match filters by
+  // purpose, not position: a new lane can appear before the focused lane.
+  let refocus: HTMLInputElement | undefined;
+  for (const input of oldNode.querySelectorAll<HTMLInputElement>(".table-filter")) {
+    const next = Array.from(newNode.querySelectorAll<HTMLInputElement>(".table-filter"))
+      .find((candidate) => candidate.placeholder === input.placeholder);
+    if (!next) continue;
+    if (next.value !== input.value) {
+      next.value = input.value;
+      next.dispatchEvent(new Event("input"));
+    }
+    if (input === document.activeElement) {
+      refocus = next;
+      next.setSelectionRange(input.selectionStart, input.selectionEnd, input.selectionDirection ?? "none");
+    }
+  }
   const details = Array.from(oldNode.querySelectorAll<HTMLDetailsElement>("details"), (node) => node.open);
   const scroll = Array.from(oldNode.querySelectorAll<HTMLElement>(".table-wrap"), (node) => [node.scrollLeft, node.scrollTop] as const);
   disposeScrollCues(oldNode);
   oldNode.replaceWith(newNode);
+  if (refocus) refocus.focus({ preventScroll: true });
+  else if (focusedColumn !== undefined) {
+    newNode.querySelector<HTMLButtonElement>(`th:nth-child(${focusedColumn + 1})[aria-sort] button`)?.focus({ preventScroll: true });
+  }
   newNode.querySelectorAll<HTMLDetailsElement>("details").forEach((node, index) => {
     if (details[index] !== undefined) node.open = details[index]!;
   });
@@ -1434,7 +1617,7 @@ function updateSkillRow(row: HTMLElement, skill: SkillcapeSkillAdvice, previous:
   const name = summary.querySelector("strong")!;
   setText(name, skill.skillName);
   if (name.nextSibling) setText(name.nextSibling, description);
-  setBusy(results, activeAnalysisStatus(data.analysis, key) === "running");
+  setBusy(results, !data.analysis.paused && activeAnalysisStatus(data.analysis, key) === "running");
 
   for (const { level, stock, analysis } of targets) {
     let target = Array.from(results.querySelectorAll<HTMLElement>("[data-skill-target]"))
@@ -1490,7 +1673,7 @@ function updateSkillRow(row: HTMLElement, skill: SkillcapeSkillAdvice, previous:
       if (!sameViewData(before?.result, after?.result) || beforeComplete !== afterComplete) {
         replaceResult(findings, buildSupplyFindings(data, goal));
       } else {
-        setBusy(findings, activeAnalysisStatus(data.analysis, supplyKey) === "running");
+        setBusy(findings, !data.analysis.paused && activeAnalysisStatus(data.analysis, supplyKey) === "running");
       }
     }
   }
@@ -1545,12 +1728,22 @@ export interface RenderedDashboard {
   dispose: () => void;
 }
 
+/** A suspended job is waiting, not doing work. Keep its actual cursor state in the worker envelope. */
+function visibleDashboard(data: DashboardRenderData): DashboardRenderData {
+  if (!data.analysis.paused) return data;
+  const phases = { ...data.phases };
+  for (const phase of OVERVIEW_PHASE_ORDER) {
+    if (phases[phase] === "running") phases[phase] = "pending";
+  }
+  return { ...data, phases };
+}
+
 export function renderDashboard(
   initialData: DashboardRenderData,
   initialTab: TabKey = "roadmap",
   onSelectTab?: (tab: TabKey) => void
 ): RenderedDashboard {
-  let data = initialData;
+  let data = visibleDashboard(initialData);
   const root = el("div", { className: "dashboard" });
   root.appendChild(buildSummaryPanel(data));
 
@@ -1634,6 +1827,15 @@ export function renderDashboard(
         },
         spec.build()
       );
+      // Save-specific exclusions stay open while the recommendation above them refreshes.
+      const exclusions = data.snapshot.unavailableDetours;
+      if (key === "roadmap" && !data.plan.isComplete && exclusions?.length) {
+        panel.appendChild(el("details", { className: "skill-details" },
+          el("summary", undefined, "Expansion shortcuts not compared"),
+          el("p", { className: "muted" }, "These optional routes are not required for Base Game completion."),
+          el("ul", undefined, ...exclusions.map(reason => el("li", undefined, reason))),
+        ));
+      }
       builtPanels.set(key, panel);
     }
     panelHost.replaceChildren(panel);
@@ -1713,54 +1915,20 @@ export function renderDashboard(
   /** Refresh only already-built mutable sections, never selecting or eagerly building tabs. */
   const update = (next: DashboardRenderData) => {
     const oldData = data;
-    data = next;
+    data = visibleDashboard(next);
     const summary = root.querySelector<HTMLElement>(".summary-panel")!;
     updateOverviewStatus(summary.querySelector<HTMLElement>("[data-overview-status]")!, data.phases);
-    const cardValues: Record<string, string> = {
-      Progress: `${fmt(data.plan.progressPercent, 1)}%`,
-      "Expected hours": `${fmt(data.plan.totalExpectedHours, 1)} h`,
-      "Active hours": `${fmt(data.plan.totalActiveHours, 1)} h`,
-      "Concurrent wall": `${fmt(data.plan.totalConcurrentWallHours, 1)} h`,
-      "RNG P50 / P90": `${fmt(data.plan.rngRange.p50Hours, 0)} / ${fmt(data.plan.rngRange.p90Hours, 0)} h`,
-      Gamemode: data.plan.gamemodeName,
-      Fidelity: data.plan.fidelityTier ?? (data.plan.unlocksPending ? "baseline" : "—"),
-      GP: fmt(data.snapshot.gp, 0),
-    };
-    for (const card of summary.querySelectorAll<HTMLElement>(".grid > .card")) {
-      const label = card.querySelector(".label")?.textContent;
-      const value = card.querySelector(".value");
-      if (label && value && cardValues[label] !== undefined) setText(value, cardValues[label]!);
-    }
-    if (!sameViewData(oldData.plan.categories, data.plan.categories)) {
-      const tbody = summary.querySelector<HTMLElement>(".table-scroll-frame tbody");
-      if (tbody) {
-        const rows = Array.from(tbody.querySelectorAll<HTMLTableRowElement>("tr"));
-        data.plan.categories.forEach((category, index) => {
-          const pct = category.maximum > 0 ? (category.current / category.maximum) * 100 : 100;
-          const values = [category.label, `${category.current.toLocaleString()} / ${category.maximum.toLocaleString()}`,
-            `${fmt(pct, 1)}%`, fmt(category.remainingActiveHours, 1), fmt(category.remainingWallHours, 1)];
-          let row = rows[index];
-          if (!row) {
-            row = el("tr", undefined, ...values.map((_, cell) => el("td", { className: cell >= 2 ? "num" : undefined })));
-            tbody.appendChild(row);
-          }
-          const cells = row.querySelectorAll("td");
-          values.forEach((value, cell) => setText(cells[cell]!, value));
-        });
-        rows.slice(data.plan.categories.length).forEach((row) => row.remove());
-      } else if (data.plan.categories.length > 0) {
-        const nextSummary = buildSummaryPanel(data);
-        const nextTable = nextSummary.querySelector<HTMLElement>(".table-scroll-frame");
-        if (nextTable) summary.appendChild(nextTable);
-        disposeScrollCues(nextSummary);
+    if (oldData.plan !== data.plan || oldData.snapshot !== data.snapshot) {
+      if (!sameViewData(summaryFields(oldData), summaryFields(data))) {
+        replaceResult(summary.querySelector<HTMLElement>("[data-cape-summary]")!, buildSummaryBody(data));
       }
     }
     updateTabs();
 
     const roadmap = builtPanels.get("roadmap");
     if (roadmap && (oldData.phases.roadmap !== data.phases.roadmap || !sameViewData(
-      [oldData.plan.bestLongTermUnlock, oldData.plan.bestRoiUnlock, oldData.plan.unlockRoadmap, oldData.plan.runnerUpUnlocks, oldData.plan.assumptionsNote],
-      [data.plan.bestLongTermUnlock, data.plan.bestRoiUnlock, data.plan.unlockRoadmap, data.plan.runnerUpUnlocks, data.plan.assumptionsNote],
+      [capeStatus(oldData.plan), oldData.plan.bestLongTermUnlock, oldData.plan.bestRoiUnlock, oldData.plan.unlockRoadmap, oldData.plan.runnerUpUnlocks, oldData.plan.assumptionsNote],
+      [capeStatus(data.plan), data.plan.bestLongTermUnlock, data.plan.bestRoiUnlock, data.plan.unlockRoadmap, data.plan.runnerUpUnlocks, data.plan.assumptionsNote],
     ))) {
       replaceResult(roadmap.firstElementChild as HTMLElement, buildRoadmapTab(data));
     }
@@ -1770,8 +1938,41 @@ export function renderDashboard(
       || !sameViewData(oldData.plan.economySummary?.currentGpMethod, data.plan.economySummary?.currentGpMethod))) {
       replaceResult(items.querySelector<HTMLElement>("[data-gp-advice]")!, buildGpSection(data));
     }
+    if (items && !sameViewData(oldData.plan.caveFishDiscovery, data.plan.caveFishDiscovery)) {
+      const existing = items.querySelector<HTMLElement>("[data-cave-fish-discovery]");
+      const next = buildCaveFishDiscovery(data.plan);
+      if (existing && next) {
+        replaceResult(existing, next);
+      } else if (existing) {
+        existing.remove();
+      } else if (next) {
+        const details = items.querySelector<HTMLElement>("[data-item-details]");
+        if (details) items.insertBefore(next, details);
+        else items.appendChild(next);
+      }
+    }
+    if (items && !sameViewData(
+      [capeStatus(oldData.plan), oldData.plan.categories, oldData.plan.economySummary, oldData.plan.itemDemandRows],
+      [capeStatus(data.plan), data.plan.categories, data.plan.economySummary, data.plan.itemDemandRows],
+    )) {
+      replaceResult(items.querySelector<HTMLElement>("[data-item-details]")!, buildItemDetails(data));
+    }
+    const combat = builtPanels.get("combat");
+    if (combat && !sameViewData(
+      [capeStatus(oldData.plan), oldData.plan.combatSummary, oldData.plan.combatXpDetail, oldData.plan.grindCreditDetail],
+      [capeStatus(data.plan), data.plan.combatSummary, data.plan.combatXpDetail, data.plan.grindCreditDetail],
+    )) {
+      replaceResult(combat.firstElementChild as HTMLElement, buildCombatTab(data));
+    }
     const pets = builtPanels.get("pets");
-    const petWrap = pets?.firstElementChild as HTMLElement | undefined;
+    let petWrap = pets?.firstElementChild as HTMLElement | undefined;
+    if (petWrap && !sameViewData(oldData.plan.petRows, data.plan.petRows)) {
+      const nextPets = buildPetsTab(data);
+      const oldContent = petContents.get(petWrap)?.content;
+      replaceResult(petWrap, nextPets);
+      if (oldContent) disposeScrollCues(oldContent);
+      petWrap = nextPets;
+    }
     const petState = petWrap && petContents.get(petWrap);
     const petAdvice = petState?.content.querySelector<HTMLElement>("[data-pet-advice]");
     if (petWrap && petState && petAdvice) {

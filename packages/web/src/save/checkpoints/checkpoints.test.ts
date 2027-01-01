@@ -2,11 +2,14 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { buildCompletionEstimatePlan } from "@melvor-idle-mods/estimator-core";
+import { buildCompletionEstimatePlan, DEFAULT_ESTIMATOR_CONFIG } from "@melvor-idle-mods/estimator-core";
+import { currentSkillMethods } from "../../../../estimator-core/src/current-skill-methods.ts";
 import { xpToLevel } from "@melvor-idle-mods/save-parser";
 import { computeBankSlotAdvice } from "../../advice/bank-slot.ts";
-import { evaluateBestMonsterFight } from "../../../../estimator-core/src/combat-sim.ts";
+import { activeBuiltCourseIds } from "../../../../estimator-core/src/agility.ts";
+import { buildVirtualCombatLoadout, evaluateBestMonsterFight, evaluateDetailedMonsterFight } from "../../../../estimator-core/src/combat-sim.ts";
 import { emptySimModifiers } from "../../../../estimator-core/src/mastery-sim.ts";
+import { nextPassiveEvent } from "../../../../estimator-core/src/farming-township-sim.ts";
 import type { CapeCatalogV2 } from "../catalog-capture.ts";
 import { decodeSave } from "../decode.ts";
 import { buildSnapshotFromSave } from "../game-adapter.ts";
@@ -148,22 +151,193 @@ describe("Town Hall save reconstruction", () => {
     expect(snapshot.townshipGpPerHour).toBe(Math.floor(snapshot.townshipPopulation! * 1.5 * 1.25));
   });
 
-  it("does not report a tax or GP rate for a degraded Hall", () => {
+  it.each([
+    ["hall-single-worn", 126_035, 10, 189_052],
+    ["hall-double-low", 126_035, 10, 189_052],
+    ["hall-double-worn", 126_035, 19.4, 366_761],
+    ["hall-double-repair", 126_035, 19.4, 366_761],
+    ["hall-double-summer", 108_030, 19.4, 392_959],
+    ["gardens-worn", 125_494, 19.4, 365_187],
+    ["gardens-repair", 125_494, 19.4, 365_187],
+  ])("reconstructs the reimported %s Township start", (tag, population, tax, gp) => {
+    const parsed = decodeSave(readFileSync(resolve(process.cwd(), `fixtures/saves/${tag}.txt`), "utf8"));
+    const specific = parsed.skills["melvorD:Township"]!.skillSpecific as {
+      tickTimer: { ticksLeft: number; maxTicks: number; active: boolean };
+    };
+    expect(specific.tickTimer).toEqual({ ticksLeft: 2, maxTicks: 72_000, active: true });
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.townshipPopulation).toBe(population);
+    expect(snapshot.townshipSavedClock).toMatchObject({ ticksLeft: 2, maxTicks: 72_000, active: true });
+    expect(snapshot.townshipCatalog?.taxRate).toBe(tax);
+    expect(snapshot.townshipGpPerHour).toBe(gp);
+  });
+
+  it.each([
+    ["hall-after-repair", 23_500_000, 20, 378_105, 72],
+    ["gardens-after-repair", 24_998_125, 19.4, 366_761, 72],
+    ["hall-spring-end", 25_000_000, 19.4, 366_761, 1],
+  ])("reconstructs the one-tick %s control", (tag, gp, tax, payout, seasonTicks) => {
+    const parsed = decodeSave(readFileSync(resolve(process.cwd(), `fixtures/saves/${tag}.txt`), "utf8"));
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.gp).toBe(gp);
+    expect(snapshot.townshipPopulation).toBe(126_035);
+    expect(snapshot.townshipCatalog?.taxRate).toBe(tax);
+    expect(snapshot.townshipGpPerHour).toBe(payout);
+    expect(snapshot.townshipSavedClock).toMatchObject({
+      ticksLeft: 1, maxTicks: 72_000, active: true, seasonTicksRemaining: seasonTicks,
+    });
+    expect(nextPassiveEvent(snapshot, snapshot.skills["melvorD:Township"]!, emptySimModifiers()))
+      .toMatchObject({ kind: "township", wallHours: 50 / 3_600_000, xp: 126_035 });
+  });
+
+  it("does not invent tax for missing Hall efficiency", () => {
     const parsed = decodeSave(readCheckpoint("economy"));
     const specific = parsed.skills["melvorD:Township"]!.skillSpecific as {
       biomes: Record<string, { buildingsBuilt: Record<string, number>; buildingEfficiency: Record<string, number> }>;
     };
     const grasslands = specific.biomes["melvorF:Grasslands"]!;
     grasslands.buildingsBuilt["melvorF:Town_Hall"] = 1;
-    grasslands.buildingEfficiency["melvorF:Town_Hall"] = 50;
+    delete grasslands.buildingEfficiency["melvorF:Town_Hall"];
     const snapshot = buildSnapshotFromSave(parsed, catalog);
-    expect(snapshot.townHallCount).toBe(1);
     expect(snapshot.townshipCatalog?.taxRate).toBeUndefined();
     expect(snapshot.townshipGpPerHour).toBeUndefined();
+    expect(snapshot.townshipSavedClock?.populationKnown).toBe(false);
+    expect(nextPassiveEvent(snapshot, snapshot.skills["melvorD:Township"]!, emptySimModifiers())).toBeUndefined();
   });
 });
 
 describe("real save checkpoints", () => {
+  it.each([
+    ...[10, 20, 30, 40, 50, 60, 70, 80, 90, 99].map((level) => [`tier-${level}`, level - 1, 1.5] as const),
+    ...[10, 25, 50, 95].map((pct) => [`pool-${pct}`, 1, pct * 100_000 - 0.5] as const),
+  ])("reconstructs all nine single-tree cuts from wood-%s", (tag, level, pool) => {
+    const parsed = decodeSave(readFileSync(resolve(`fixtures/saves/wood-${tag}.txt`), "utf8"));
+    expect(parsed.diagnostics).toMatchObject({ exactEofMatch: true, warnings: [] });
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    const id = "melvorD:Woodcutting";
+    const wood = snapshot.skills[id]!;
+    expect(wood).toMatchObject({ level: 98, realmTotalMasteryActions: 20, realmUnlockedMasteryActions: 11,
+      realmCurrentMasteryLevels: 11 + 9 * level, masteryPoolXp: pool });
+    const methods = [...currentSkillMethods(snapshot, DEFAULT_ESTIMATOR_CONFIG, new Set([id]))];
+    expect(wood.masteryActions).toHaveLength(9);
+    for (const tree of wood.masteryActions) {
+      const cut = methods.find((method) => method.id === `skill:${id}:${tree.id}`)!;
+      expect(tree.masteryLevel).toBe(level);
+      const seconds = tree.baseIntervalMs / 1000;
+      const expected = (11 * (11 + 9 * level) / 1980 + level * 2) * seconds / 2 * (pool >= 1_000_000 ? 1.05 : 1);
+      expect(cut.masteryByAction![tree.id]).toBeCloseTo(expected, 8);
+      expect(cut.outputs[tree.productId!]).toBeCloseTo(1 + Math.floor(level / 10) * 0.05 + (pool >= 2_500_000 ? 0.05 : 0), 8);
+      expect(cut.guaranteedOutputs![tree.productId!]).toBe(1);
+      expect(cut.verifiedCrossing?.masteryLevels).toContain(level + 1);
+      if (tag.startsWith("pool-")) expect(cut.verifiedCrossing?.poolPcts).toContain(Number(tag.slice(5)));
+    }
+  });
+
+  it.each([
+    ["wood-10-pool-exact", 10, 1_154, 1.5],
+    ["wood-99-pool-short", 99, 13_034_431, 1],
+    ["wood-99-pool-exact", 99, 13_034_431, 1.5],
+  ])("keeps skill and Normal Tree mastery below the threshold level at equality in %s", (tag, level, threshold, pool) => {
+    const parsed = decodeSave(readFileSync(resolve(process.cwd(), `fixtures/saves/${tag}.txt`), "utf8"));
+    expect(parsed.diagnostics.exactEofMatch).toBe(true);
+    expect(parsed.diagnostics.warnings).toEqual([]);
+    const wood = parsed.skills["melvorD:Woodcutting"]!;
+    const mastery = wood.mastery!.actionMastery;
+    const normal = "melvorD:Normal";
+    const start = threshold - 0.5;
+    expect(wood.xp).toBe(start);
+    expect(mastery[normal]).toBe(start);
+
+    // Independent awards from the same parsed start, not cumulative training.
+    for (const gain of [0, 0.5, 0.75, 1.5]) {
+      wood.xp = start + gain;
+      mastery[normal] = start + gain;
+      const expected = gain > 0.5 ? level : level - 1;
+      expect(xpToLevel(wood.xp)).toBe(expected);
+      const snapshot = buildSnapshotFromSave(parsed, catalog);
+      const skill = snapshot.skills["melvorD:Woodcutting"]!;
+      expect(skill).toMatchObject({ level: expected, virtualLevel: expected, xp: start + gain, masteryPoolXp: pool });
+      expect(skill.masteryActions.find((a) => a.id === normal)).toMatchObject({
+        masteryLevel: expected, masteryXp: start + gain,
+      });
+      if (level === 10) expect(skill.realmUnlockedMasteryActions).toBe(expected === 10 ? 2 : 1);
+    }
+
+    for (const [skillXp, masteryXp] of [[threshold, threshold + 0.25], [threshold + 0.25, threshold]] as const) {
+      wood.xp = skillXp;
+      mastery[normal] = masteryXp;
+      const skill = buildSnapshotFromSave(parsed, catalog).skills["melvorD:Woodcutting"]!;
+      expect(skill.level).toBe(skillXp > threshold ? level : level - 1);
+      expect(skill.masteryActions.find((a) => a.id === normal)?.masteryLevel)
+        .toBe(masteryXp > threshold ? level : level - 1);
+    }
+  });
+
+  it.each([
+    ["gap", 2, 990, 0],
+    ["full", 10, 930, -200],
+  ])("reconstructs the %s course and isolates the Pillar of Combat respawn bonus", (course, count, hp, deltaMs) => {
+    const [plain, pillar] = ["plain", "pillar"].map((variant) => buildSnapshotFromSave(
+      decodeSave(readFileSync(resolve(process.cwd(), "fixtures/saves", `agility-${variant}-${course}.txt`), "utf8")),
+      catalog
+    ));
+    expect(plain).toBeDefined();
+    expect(pillar).toBeDefined();
+    for (const save of [plain!, pillar!]) {
+      expect(activeBuiltCourseIds(save).size).toBe(count);
+      expect(save.combat.maxHitpoints).toBe(hp);
+    }
+    expect(pillar!.agilityBuiltPillarId).toBe("melvorF:PillarofCombat");
+    expect(pillar!.combat.monsterRespawnMs - plain!.combat.monsterRespawnMs).toBe(deltaMs);
+  });
+
+  it.each([
+    ["hp99-none", 99, 990], ["hp99-shield", 99, 1020],
+    ["hp100-none", 100, 1000], ["hp100-shield", 100, 1030],
+    ["hp10-none", 10, 100], ["hp10-ring", 10, 70],
+    ["hp99-zon", 99, 1019], ["hp99-both", 99, 1050],
+    ["hp100-zon", 100, 1030], ["hp100-both", 100, 1060],
+    ["hp98-both", 98, 1040], ["hp97-both", 97, 1030],
+    ["hp10-course", 10, 20], ["hp10-floor", 10, 10],
+  ])("reconstructs observed %s HP from the exported synthetic save", (id, level, hp) => {
+    // .agents/references/hp-observations.md: live Standard max HP and Auto Eat III.
+    const parsed = decodeSave(readFileSync(resolve(process.cwd(), "fixtures/saves", `${id}.txt`), "utf8"));
+    expect(parsed.diagnostics.exactEofMatch).toBe(true);
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.skills["melvorD:Hitpoints"]?.level).toBe(level);
+    expect(snapshot.combat.baseMaxHitpoints).toBe(level * 10);
+    expect(snapshot.combat.maxHitpoints).toBe(hp);
+    expect(snapshot.currentProgress.skillLevelsCurrent).toBeLessThanOrEqual(snapshot.currentProgress.skillLevelsMax);
+
+    const mods = emptySimModifiers();
+    const loadout = buildVirtualCombatLoadout({ snapshot, mods, style: "melee", progressionMode: "owned" });
+    const active = parsed.combat.player.equipmentSets[parsed.combat.player.equipmentSet ?? 0]!.equipment
+      .filter((slot) => slot.equipped && slot.item)
+      .map((slot) => snapshot.combatCatalog?.equipment[slot.item!])
+      .filter((gear) => gear !== undefined);
+    const flatMaxHitpoints = (snapshot.combat.passiveModifiers?.flatMaxHitpoints ?? 0)
+      + active.reduce((sum, gear) => sum + (gear.flatMaxHitpoints ?? 0), 0);
+    const maxHitpointsPct = (snapshot.combat.passiveModifiers?.maxHitpointsPct ?? 0)
+      + active.reduce((sum, gear) => sum + (gear.maxHitpointsPct ?? 0), 0);
+    const fight = evaluateDetailedMonsterFight({
+      snapshot, mods, monster: snapshot.monsters["melvorD:Plant"]!,
+      loadout: { ...loadout, flatMaxHitpoints, maxHitpointsPct },
+    });
+    expect(fight.autoEatThresholdHp).toBeCloseTo(hp * 0.4);
+  });
+
+  it("keeps Base Game skill completion unchanged beyond level 99 HP", () => {
+    const snapshot = (id: string) => buildSnapshotFromSave(
+      decodeSave(readFileSync(resolve(process.cwd(), "fixtures/saves", `${id}.txt`), "utf8")),
+      catalog
+    );
+    const at99 = snapshot("hp99-none");
+    const at100 = snapshot("hp100-none");
+    expect(at100.currentProgress.skillLevelsCurrent).toBe(at99.currentProgress.skillLevelsCurrent);
+    expect(at100.currentProgress.skillLevelsMax).toBe(at99.currentProgress.skillLevelsMax);
+    expect(at100.combat.maxHitpoints).toBe(1000);
+  });
+
   it("applies unlocked HP pets once for the current and virtual Hitpoints level", () => {
     const capture = (pet?: string) => {
       const parsed = decodeSave(readCheckpoint("combat"));
@@ -186,6 +360,9 @@ describe("real save checkpoints", () => {
       expect(snapshot.combat.baseMaxHitpoints).toBe(990);
       expect(fight().autoEatThresholdHp).toBeCloseTo(currentHp * 0.4);
       expect(fight(99).autoEatThresholdHp).toBeCloseTo(currentHp * 0.4);
+      expect(fight(100).autoEatThresholdHp).toBeCloseTo(
+        (pet === "melvorItA:Zon" ? 1030 : currentHp + 10) * 0.4
+      );
       expect(fight(103).autoEatThresholdHp).toBeCloseTo(virtualHp * 0.4);
     }
   });
@@ -241,20 +418,21 @@ describe("real save checkpoints", () => {
       searchBudgetMs: 1_000,
     });
     expect(plan.isSupportedMode).toBe(true);
-    expect(Number.isFinite(plan.totalExpectedHours)).toBe(true);
-    expect(plan.totalExpectedHours).toBeGreaterThan(0);
+    expect(plan.totalExpectedHours).toBeUndefined();
+    expect(plan.blockers?.length).toBeGreaterThan(0);
+    expect(plan.capePending).toBe(false);
+    expect(plan.bestLongTermUnlock).toBeNull();
 
     const economy = plan.economySummary;
     expect(economy).toBeDefined();
     const bankAdvice = computeBankSlotAdvice(parsed, {
-      activeGpPerHour: economy?.activeGpPerHour,
-      passiveGpPerHour: economy?.passiveGpPerHour,
+      activeGpPerHour: plan.gpComparison?.searchStopped ? undefined : plan.gpComparison?.active?.gpPerHour,
     });
     expect(bankAdvice.recommended.id).toBeTruthy();
-    expect(bankAdvice.recommended.slotsGranted).toBeGreaterThan(0);
-    expect(Number.isFinite(bankAdvice.nextShopSlot.hoursEstimate)).toBe(true);
+    if (bankAdvice.recommended.id !== "none") expect(bankAdvice.recommended.slotsGranted).toBeGreaterThan(0);
     expect(bankAdvice.completedSources.length + bankAdvice.tokenSources.length).toBeGreaterThan(0);
-    expect((economy?.activeGpPerHour ?? 0) + (economy?.passiveGpPerHour ?? 0)).toBeGreaterThan(0);
+    expect(economy?.activeGpPerHour).toBeGreaterThan(0);
+    expect(economy?.passiveGpPerHour).toBe(snapshot.townshipGpPerHour);
 
     const bankEntries = parsed.bank.tabs.flatMap((tab) => Object.entries(tab));
     if (id === "fresh") {
@@ -272,9 +450,16 @@ describe("real save checkpoints", () => {
       ).toEqual({ "melvorD:Hitpoints": 10 });
       expect(bankEntries).toEqual([]);
       expect(snapshot.combat.passiveSlotUnlocked).toBe(false);
-      expect(economy?.townHallAdvice?.status).toBe("locked");
-      expect(economy?.townHallAdvice?.builtHalls).toBe(0);
-      expect(bankAdvice.nextShopSlot.hoursEstimate).toBeGreaterThan(0);
+      expect(economy?.townHallAdvice).toMatchObject({
+        status: "locked", builtHalls: 0, maxHalls: 8, reason: expect.stringContaining("Township level 1 is below 80"),
+      });
+      if (!bankAdvice.nextShopSlot.available) throw new Error("The Standard checkpoint has no shop cap");
+      const rate = plan.gpComparison?.active?.gpPerHour;
+      if (!rate || plan.gpComparison?.searchStopped) {
+        expect(bankAdvice.nextShopSlot.hoursEstimate).toBeUndefined();
+      } else {
+        expect(bankAdvice.nextShopSlot.hoursEstimate).toBeCloseTo(bankAdvice.nextShopSlot.costGp / rate, 8);
+      }
     } else if (id === "economy") {
       expect(
         Object.fromEntries(
@@ -288,10 +473,9 @@ describe("real save checkpoints", () => {
       expect(snapshot.items["melvorD:Lobster"]).toMatchObject({ bankQty: 500, discovered: true });
       expect(snapshot.townshipPopulation).toBe(126_035);
       expect(snapshot.townHallCount).toBe(0);
-      const townHall = economy?.townHallAdvice;
-      expect(townHall?.builtHalls).toBe(0);
-      expect(townHall?.gpPerHourPerHall).toBeGreaterThan(0);
-      expect(["build", "save", "covered"]).toContain(townHall?.status);
+      expect(economy?.townHallAdvice).toMatchObject({
+        status: "unknown", builtHalls: 0, maxHalls: 8, reason: expect.stringContaining("repair costs"),
+      });
     } else {
       expect(
         Object.fromEntries(

@@ -605,37 +605,7 @@ export function selectCurrentFoodPlans(
   return selectFoodPlans(createContext(snapshot, config, mods));
 }
 
-/** Selects the current-save food used to convert combat HP demand into exact item quantities. */
-export function selectCurrentFoodPlan(
-  snapshot: CompletionSnapshot,
-  mods: SimModifiers = emptySimModifiers(),
-  config: EstimatorConfig = DEFAULT_ESTIMATOR_CONFIG
-): FoodPlan | undefined {
-  return selectCurrentFoodPlans(snapshot, mods, config).primary;
-}
-
-/**
- * Converts expected food HP demand into item-keyed inputs. Positive demand is never dropped:
- * when no food healing is known it becomes an `unresolved:foodHp` requirement instead.
- */
-export function resolveCurrentFoodInput(
-  snapshot: CompletionSnapshot,
-  mods: SimModifiers = emptySimModifiers(),
-  foodHp = 0,
-  planOverride?: FoodPlan
-): Record<string, number> {
-  const inputs: Record<string, number> = {};
-  if (!(foodHp > SUPPLY_EPSILON) || !Number.isFinite(foodHp)) return inputs;
-  const plan = planOverride ?? selectCurrentFoodPlan(snapshot, mods);
-  if (plan && plan.heal > 0) {
-    addQuantity(inputs, plan.itemId, foodHp / plan.heal);
-  } else {
-    addUnresolved(inputs, "foodHp", foodHp);
-  }
-  return inputs;
-}
-
-function foodHealingById(snapshot: CompletionSnapshot): Map<string, number> {
+export function foodHealingById(snapshot: CompletionSnapshot): Map<string, number> {
   const cook = snapshot.skills["melvorD:Cooking"];
   const numberMultiplier = snapshot.numberMultiplier ?? NUMBER_MULTIPLIER;
   const heals = new Map<string, number>();
@@ -1044,6 +1014,11 @@ function loadoutMeetsSlayerRequirement(
   return Object.values(loadout.slots).some((item) => item.id === requiredItemId);
 }
 
+function hasDragonbreath(monster: MonsterSnapshot): boolean {
+  return Boolean(monster.specialSummary?.hasDragonbreath ||
+    monster.specialAttacks?.some((attack) => attack.chance > 0 && attack.isDragonbreath));
+}
+
 function evaluateMonsterPreset(
   ctx: CombatContext,
   monster: MonsterSnapshot,
@@ -1058,7 +1033,7 @@ function evaluateMonsterPreset(
     preferDefense,
     profile,
     monster.slayerAreaItemReq,
-    Boolean(monster.specialSummary?.hasDragonbreath),
+    hasDragonbreath(monster),
     onSlayerTask
   );
   if (!loadoutSupportsStyle(ctx.snapshot, loadout)) return undefined;
@@ -1094,27 +1069,9 @@ function dungeonWaves(
 ): MonsterSnapshot[] | undefined {
   const dungeon = snapshot.dungeons[dungeonId];
   if (!dungeon) return undefined;
+  // Event phases, carry-over effects, and equipment switches are not yet verified.
+  if (dungeonId === "melvorF:Into_the_Mist" || dungeonId === "melvorF:Impending_Darkness") return undefined;
   const waves: MonsterSnapshot[] = [];
-  if (dungeonId === "melvorF:Impending_Darkness") {
-    const areaIds: Record<string, true> = {
-      "melvorF:UnhallowedWasteland": true,
-      "melvorF:Dark_Waters": true,
-      "melvorF:Perilous_Peaks": true,
-      "melvorF:Shrouded_Badlands": true,
-    };
-    const areaMonsters = Object.values(snapshot.monsters).filter(
-      (m) => m.slayerAreaId !== undefined && areaIds[m.slayerAreaId] === true
-    );
-    const baneId = dungeon.monsterIds[dungeon.monsterIds.length - 1];
-    const bane = (baneId ? snapshot.monsters[baneId] : undefined) ?? snapshot.monsters["melvorF:Bane"];
-    if (areaMonsters.length > 0 || bane) {
-      for (let cycle = 0; cycle < 5; cycle += 1) {
-        for (const monster of areaMonsters) waves.push(monster);
-        if (bane) waves.push(bane);
-      }
-      return waves;
-    }
-  }
   for (const mid of dungeon.monsterIds) {
     const monster = snapshot.monsters[mid];
     if (!monster) return undefined;
@@ -1155,7 +1112,7 @@ function evaluateDungeonPreset(
   profile: SupplyProfile = "optimized"
 ): EvaluatedEngagement | undefined {
   const requiredSlayerItemId = firstSlayerRequirement(waves);
-  const anyDragonbreath = waves.some((wave) => wave.specialSummary?.hasDragonbreath);
+  const anyDragonbreath = waves.some(hasDragonbreath);
   const { supplies, loadout } = preparedPreset(ctx, style, preferDefense, profile, requiredSlayerItemId, anyDragonbreath, false);
   if (!loadoutSupportsStyle(ctx.snapshot, loadout)) return undefined;
   if (!wavesMeetSlayerRequirements(ctx, loadout, waves)) return undefined;
@@ -1167,15 +1124,24 @@ function evaluateDungeonPreset(
   let allViable = true;
   let worstEnemyHitAfterDr = 0;
   let minAutoEatThresholdHp = Infinity;
+  // One fixed preset, no carried wave state. Keep each occurrence in the original
+  // order for per-kill rewards, upkeep, rounding and the final-monster rule.
+  const evaluated = new Map<MonsterSnapshot, EvaluatedFight>();
   for (const monster of waves) {
-    const fight = evaluateDetailedMonsterFight({
-      snapshot: ctx.snapshot,
-      monster,
-      loadout,
-      mods: ctx.mods,
-      allowManualClears: true,
-    });
-    fights.push({ monsterId: monster.id, monster, count: 1, fight, seconds: fight.secondsPerKill });
+    let wave = evaluated.get(monster);
+    if (!wave) {
+      const fight = evaluateDetailedMonsterFight({
+        snapshot: ctx.snapshot,
+        monster,
+        loadout,
+        mods: ctx.mods,
+        allowManualClears: true,
+      });
+      wave = { monsterId: monster.id, monster, count: 1, fight, seconds: fight.secondsPerKill };
+      evaluated.set(monster, wave);
+    }
+    fights.push(wave);
+    const { fight } = wave;
     counts[monster.id] = (counts[monster.id] ?? 0) + 1;
     seconds += fight.secondsPerKill;
     if (!fight.isIdleSafe) allIdleSafe = false;
@@ -1213,12 +1179,13 @@ function evaluateStrongholdPreset(
   preferDefense: boolean,
   profile: SupplyProfile = "optimized"
 ): EvaluatedEngagement | undefined {
+  if (!stronghold.superiorPassives?.length) return undefined;
   const waves = stronghold.monsterIds.map((mid) => ctx.snapshot.monsters[mid]).filter(
     (monster): monster is MonsterSnapshot => monster !== undefined
   );
-  if (waves.length === 0) return undefined;
+  if (waves.length === 0 || waves.length !== stronghold.monsterIds.length) return undefined;
   const requiredSlayerItemId = firstSlayerRequirement(waves);
-  const anyDragonbreath = waves.some((wave) => wave.specialSummary?.hasDragonbreath);
+  const anyDragonbreath = waves.some(hasDragonbreath);
   const { supplies, loadout } = preparedPreset(ctx, style, preferDefense, profile, requiredSlayerItemId, anyDragonbreath, false);
   if (!loadoutSupportsStyle(ctx.snapshot, loadout)) return undefined;
   if (!wavesMeetSlayerRequirements(ctx, loadout, waves)) return undefined;
@@ -1677,6 +1644,7 @@ function buildMethod(
     hours,
     lane: "active",
     xp,
+    xpTransitionBlocker: "Combat XP rates do not establish the hit award or time of a level crossing.",
     outputs,
     inputs,
     gp,
@@ -1686,6 +1654,7 @@ function buildMethod(
     ...(metrics.skillPetRolls.length > 0 ? { skillPetRolls: metrics.skillPetRolls } : {}),
     sourceKind: source.kind,
     sourceId: source.id,
+    requiredEquipmentIds: Object.values(engagement.loadout.slots).map((item) => item.id),
     ...(Object.keys(minimumLevels).length > 0 ? { minimumLevels } : {}),
   };
 }
@@ -1767,7 +1736,9 @@ function* emitProfileVariants(
 ): Generator<CurrentMethod> {
   const safeCandidates = evaluations.filter(
     (evaluation): evaluation is EvaluatedEngagement =>
-      evaluation !== undefined && evaluation.allIdleSafe && evaluation.allViable
+      evaluation !== undefined && evaluation.allIdleSafe && evaluation.allViable &&
+      (evaluation.foodPlan !== undefined || evaluation.fights.every(({ fight }) => fight.enemyMaxHitAfterDr <= 0)) &&
+      !Object.keys(computeMetrics(ctx, source, style, evaluation).inputs).some((id) => id.startsWith("unresolved:"))
   );
   safeCandidates.sort(compareEvaluations);
   const bestSafe = safeCandidates[0];
@@ -1779,19 +1750,6 @@ function* emitProfileVariants(
     }
   }
 
-  if (!ctx.config.allowManualBossClears) return;
-  const manualCandidates = evaluations.filter(
-    (evaluation): evaluation is EvaluatedEngagement =>
-      evaluation !== undefined && !evaluation.allIdleSafe && evaluation.allViable
-  );
-  manualCandidates.sort(compareEvaluations);
-  const bestManual = manualCandidates[0];
-  if (!bestManual) return;
-  const signature = engagementModeledSupplySignature(ctx, style, bestManual);
-  if (profile === "optimized" || !seenSignatures.manual.has(signature)) {
-    seenSignatures.manual.add(signature);
-    yield* buildMethodVariants(ctx, source, style, bestManual, "manual", profile);
-  }
 }
 
 function* buildSourceStyleMethods(
@@ -1906,7 +1864,9 @@ function eligibleSlayerTaskTargets(
     if (seen.has(monsterId)) continue;
     seen.add(monsterId);
     const monster = ctx.snapshot.monsters[monsterId];
-    if (!monster || !isBaseId(monster.id) || !monsterAccessible(ctx, monster)) continue;
+    // A missing random target cannot be removed from the distribution as though it were safe.
+    if (!monster) return [];
+    if (!isBaseId(monster.id) || !monsterAccessible(ctx, monster)) continue;
     targets.push(monster);
   }
   return targets.sort((a, b) => a.id.localeCompare(b.id));
@@ -2050,6 +2010,7 @@ function buildSlayerTaskMethod(
     hours,
     lane: "active",
     xp,
+    xpTransitionBlocker: "Random Slayer tasks and damage awards do not establish a timed level crossing.",
     outputs,
     inputs,
     ...(Object.keys(firstBatchInputs).length > 0 ? { firstBatchInputs } : {}),
@@ -2167,20 +2128,20 @@ function* emitSlayerTaskProfile(
   seenSignatures: { safe: Set<string>; manual: Set<string> }
 ): Generator<CurrentMethod> {
   const safeSelected: EvaluatedEngagement[] = [];
-  const viableSelected: EvaluatedEngagement[] = [];
   let allSafe = true;
-  let allViable = true;
   for (const entry of perTarget) {
     const choices = [entry.offensive, entry.defensive];
     const safe = selectBestEvaluation(
       choices,
-      (evaluation) => evaluation.allIdleSafe && evaluation.allViable
+      (evaluation) => evaluation.allIdleSafe && evaluation.allViable &&
+        (evaluation.foodPlan !== undefined || evaluation.fights.every(({ fight }) => fight.enemyMaxHitAfterDr <= 0)) &&
+        !Object.keys(computeMetrics(
+          ctx, { kind: "monster", id: entry.target.id, name: entry.target.name }, style, evaluation,
+          { onSlayerTask: true, slayerCategory: category }
+        ).inputs).some((id) => id.startsWith("unresolved:"))
     );
     if (safe) safeSelected.push(safe);
     else allSafe = false;
-    const viable = selectBestEvaluation(choices, (evaluation) => evaluation.allViable);
-    if (viable) viableSelected.push(viable);
-    else allViable = false;
   }
 
   if (allSafe) {
@@ -2201,27 +2162,6 @@ function* emitSlayerTaskProfile(
     }
   }
 
-  const unsafeSelected = viableSelected.filter((evaluation) => !evaluation.allIdleSafe);
-  if (!allViable || unsafeSelected.length === 0 || !ctx.config.allowManualBossClears) return;
-  const manualReason = `Manual eating required for random Slayer targets: incoming max hit ${Math.ceil(
-    Math.max(...unsafeSelected.map((evaluation) => evaluation.worstEnemyHitAfterDr))
-  )} exceeds auto-eat threshold ${Math.floor(
-    Math.min(...unsafeSelected.map((evaluation) => evaluation.minAutoEatThresholdHp))
-  )}`;
-  const signature = slayerEvaluationVectorSignature(ctx, style, viableSelected);
-  if (profile !== "optimized" && seenSignatures.manual.has(signature)) return;
-  seenSignatures.manual.add(signature);
-  yield* emitSlayerTaskVariants(
-    ctx,
-    category,
-    targets,
-    style,
-    viableSelected,
-    "manual",
-    tierInfo,
-    manualReason,
-    profile
-  );
 }
 
 function* buildSlayerTaskTierMethods(
@@ -2331,7 +2271,7 @@ function* buildSlayerTaskMethods(ctx: CombatContext): Generator<CurrentMethod> {
  *
  * Each candidate's `sourceKind` and `sourceId` correspond directly to entries in `pets` and
  * item `sources`, so callers can attribute pet rolls, drops and replacements to the same fight.
- * Safe and viable manual (not idle-safe) setups are emitted as separate variants.
+ * Only verified idle-safe and priced setups are emitted for repeatable activities.
  */
 export function* currentCombatMethods(
   snapshot: CompletionSnapshot,
