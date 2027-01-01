@@ -1130,6 +1130,23 @@ describe("current-save supplies", () => {
     }
   });
 
+  it("preserves fractional stocked cycles and their ordered byproduct alternatives", () => {
+    const fuel = "melvorD:Cycle_Fuel";
+    const convert = activity("convert", { inputs: { [coal]: 0.5, [fuel]: 0.25 }, outputs: { [logs]: 1, [ore]: 1 } });
+    const recover = activity("recover", { inputs: { [logs]: 1 }, outputs: { [coal]: 0.5 } });
+    const mine = activity("mine", { hours: 2, outputs: { [coal]: 0.5 } });
+    const gather = activity("gather", { outputs: { [logs]: 1 } });
+    const consumer = activity("consumer", { inputs: { [logs]: 2, [coal]: 0.5 } });
+    const plans = finishSupplySearch(indexCurrentMethods(makeBaseSnapshot(), [convert, recover, mine, gather])
+      .solve(consumer, { stock: { [logs]: 1, [coal]: 0.5, [fuel]: 0.75 }, discrete: true, reserve: new Set([ore]) }));
+    expect(plans.map((plan) => [plan.steps.map(({ method }) => method.id), plan.stock, plan.batchHours])).toEqual([
+      [["convert", "recover", "convert", "recover", "convert", "mine", "consumer"], { [ore]: 3 }, 8],
+      [["convert", "recover", "convert", "mine", "consumer"], { [ore]: 2, [fuel]: 0.25 }, 6],
+      [["convert", "mine", "consumer"], { [ore]: 1, [fuel]: 0.5 }, 4],
+      [["gather", "consumer"], { [fuel]: 0.75 }, 2],
+    ]);
+  });
+
   it("finishes deep residual demand after a joint supply consumes a filled ingredient", () => {
     // Only one batch fits initially, so the first conversion must use the ore
     // breakpoint. Each conversion/recovery pair then gains just one log and one ore.
