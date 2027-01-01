@@ -600,15 +600,21 @@ function buildTownship(
     (populationRaw + get("melvorD:flatTownshipPopulation")) * (1 + happiness / 100)
   );
   const currentPopulation = Math.floor((townPopulation * health) / 100);
-  const taxRate = Math.min(catalog.townshipBaseTaxRate + get("melvorD:townshipTaxPerCitizen"), 80);
-  const gpGainRate = Math.floor(
+  const hallBuilding = { id: "melvorF:Town_Hall" };
+  const hallsFullyEfficient = Object.values(specific?.biomes ?? {}).every(
+    (biome) => !((biome.buildingsBuilt?.[hallBuilding.id] ?? 0) > 0) ||
+      biome.buildingEfficiency?.[hallBuilding.id] === 100
+  );
+  const taxRate = hallsFullyEfficient
+    ? Math.min(catalog.townshipBaseTaxRate + get("melvorD:townshipTaxPerCitizen") +
+        (buildingCounts.get(hallBuilding.id) ?? 0) * 10, 80)
+    : undefined;
+  const gpGainRate = taxRate === undefined ? undefined : Math.floor(
     currentPopulation *
       catalog.townshipGpPerCitizen *
       (taxRate / 100) *
       (1 + get("melvorD:townshipGPProduction") / 100)
   );
-
-  const hallBuilding = { id: "melvorF:Town_Hall" };
   return {
     townData: { health },
     currentPopulation,
@@ -617,7 +623,7 @@ function buildTownship(
     taxRate,
     baseXPRate: currentPopulation,
     chanceForPet: catalog.townshipChanceForPet,
-    getGPGainRate: () => gpGainRate,
+    ...(gpGainRate !== undefined ? { getGPGainRate: () => gpGainRate } : {}),
     tasks: {
       completedTasks,
       tasksCompleted: completed.size,

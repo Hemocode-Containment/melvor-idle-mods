@@ -111,6 +111,58 @@ function collectFallbackIds(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
+describe("Town Hall save reconstruction", () => {
+  it.each([
+    [0, 0, 0],
+    [1, 10, 189_052],
+    [8, 80, 1_512_420],
+  ])("reconstructs %i fully efficient Halls", (halls, taxRate, gpPerHour) => {
+    const parsed = decodeSave(readCheckpoint("economy"));
+    const specific = parsed.skills["melvorD:Township"]!.skillSpecific as {
+      biomes: Record<string, { buildingsBuilt: Record<string, number>; buildingEfficiency: Record<string, number> }>;
+    };
+    const grasslands = specific.biomes["melvorF:Grasslands"]!;
+    if (halls > 0) {
+      grasslands.buildingsBuilt["melvorF:Town_Hall"] = halls;
+      grasslands.buildingEfficiency["melvorF:Town_Hall"] = 100;
+    }
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.townshipPopulation).toBe(126_035);
+    expect(snapshot.townHallCount).toBe(halls);
+    expect(snapshot.townshipCatalog?.taxRate).toBe(taxRate);
+    expect(snapshot.townshipGpPerHour).toBe(gpPerHour);
+  });
+
+  it("retains Township GP production modifiers for fully efficient Halls", () => {
+    const parsed = decodeSave(readCheckpoint("economy"));
+    const specific = parsed.skills["melvorD:Township"]!.skillSpecific as {
+      townData: { season: string };
+      biomes: Record<string, { buildingsBuilt: Record<string, number>; buildingEfficiency: Record<string, number> }>;
+    };
+    specific.townData.season = "melvorF:Summer";
+    const grasslands = specific.biomes["melvorF:Grasslands"]!;
+    grasslands.buildingsBuilt["melvorF:Town_Hall"] = 1;
+    grasslands.buildingEfficiency["melvorF:Town_Hall"] = 100;
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.townshipCatalog?.taxRate).toBe(10);
+    expect(snapshot.townshipGpPerHour).toBe(Math.floor(snapshot.townshipPopulation! * 1.5 * 1.25));
+  });
+
+  it("does not report a tax or GP rate for a degraded Hall", () => {
+    const parsed = decodeSave(readCheckpoint("economy"));
+    const specific = parsed.skills["melvorD:Township"]!.skillSpecific as {
+      biomes: Record<string, { buildingsBuilt: Record<string, number>; buildingEfficiency: Record<string, number> }>;
+    };
+    const grasslands = specific.biomes["melvorF:Grasslands"]!;
+    grasslands.buildingsBuilt["melvorF:Town_Hall"] = 1;
+    grasslands.buildingEfficiency["melvorF:Town_Hall"] = 50;
+    const snapshot = buildSnapshotFromSave(parsed, catalog);
+    expect(snapshot.townHallCount).toBe(1);
+    expect(snapshot.townshipCatalog?.taxRate).toBeUndefined();
+    expect(snapshot.townshipGpPerHour).toBeUndefined();
+  });
+});
+
 describe("real save checkpoints", () => {
   it("applies unlocked HP pets once for the current and virtual Hitpoints level", () => {
     const capture = (pet?: string) => {
